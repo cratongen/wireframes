@@ -28,6 +28,16 @@ wireframes-boolean = { path = "crates/boolean" }
 wireframes-query = { path = "crates/query" }
 wireframes-build = { path = "crates/build" }
 
+# The exact boolean tests in crates/boolean/tests time out unoptimized.
+[profile.dev.package.wireframes-boolean]
+opt-level = 3
+
+[profile.dev.package.wireframes-core]
+opt-level = 3
+
+[profile.dev.package.wireframes-ops]
+opt-level = 3
+
 [workspace.lints.clippy]
 needless_range_loop = "allow"
 type_complexity = "allow"
