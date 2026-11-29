@@ -9,6 +9,8 @@ pub mod common;
 pub mod datamine_csv;
 pub mod dxf;
 pub mod grid;
+pub mod medit;
+pub mod msh;
 pub mod obj;
 pub mod off;
 pub mod ply;
@@ -42,6 +44,8 @@ pub enum Format {
     Vtu,
     Vtp,
     DatamineCsv,
+    Msh,
+    Medit,
 }
 
 /// Labels set on every returned object.
@@ -60,7 +64,7 @@ pub enum DxfEntity {
 
 #[derive(Clone, Debug, Default)]
 pub struct WriteOptions {
-    /// OBJ, OFF, DXF and Datamine are always text.
+    /// OBJ, OFF, DXF, Datamine and Medit are always text.
     pub ascii: bool,
     pub dxf_entity: DxfEntity,
     /// VTU only.
@@ -85,6 +89,8 @@ pub fn detect(path: &Path) -> Result<Format> {
         "vtk" => Format::Vtk,
         "vtu" => Format::Vtu,
         "vtp" => Format::Vtp,
+        "msh" => Format::Msh,
+        "mesh" => Format::Medit,
         "csv" if name.ends_with("_tr.csv") || name.ends_with("_pt.csv") => Format::DatamineCsv,
         "csv" => {
             return Err(Error::Unsupported(format!(
@@ -95,8 +101,8 @@ pub fn detect(path: &Path) -> Result<Format> {
         _ => {
             return Err(Error::Unsupported(format!(
                 "{}: unknown file extension {ext:?}; wireframes reads and writes .obj, .ply, \
-                 .off, .stl, .dxf, .vtk, .vtu, .vtp and datamine pairs named <name>_tr.csv \
-                 and <name>_pt.csv",
+                 .off, .stl, .dxf, .vtk, .vtu, .vtp, .msh, .mesh and datamine pairs named \
+                 <name>_tr.csv and <name>_pt.csv",
                 path.display()
             )));
         }
@@ -172,6 +178,8 @@ pub fn read_with(path: impl AsRef<Path>, opts: &ReadOptions) -> Result<Data> {
                 Format::Dxf => dxf::read(&bytes),
                 Format::Vtk => vtk::read(&bytes),
                 Format::Vtu | Format::Vtp => vtu::read(&bytes),
+                Format::Msh => msh::read(&bytes),
+                Format::Medit => medit::read(&bytes),
                 Format::DatamineCsv => unreachable!("read as a pair above"),
             }
         }
@@ -207,6 +215,8 @@ pub fn write_with(path: impl AsRef<Path>, data: &Data, opts: &WriteOptions) -> R
         Format::Vtk => vtk::write(data, opts)?,
         Format::Vtu => vtu::write(data, opts)?,
         Format::Vtp => vtu::write_vtp(data, opts)?,
+        Format::Msh => msh::write(data, opts)?,
+        Format::Medit => medit::write(data, opts)?,
         Format::DatamineCsv => {
             let (pt_bytes, tr_bytes) = datamine_csv::write(data, opts)?;
             let (pt, tr) = datamine_pair(path);

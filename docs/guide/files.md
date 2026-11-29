@@ -15,11 +15,13 @@ the extension picks the format.
 | VTK legacy | `.vtk` | polydata and unstructured grids | numeric point and cell data |
 | VTK XML | `.vtu`, `.vtp` | as VTK, with zlib compression | numeric point and cell data |
 | Datamine wireframe | `<name>_tr.csv` and `<name>_pt.csv` | triangles | extra point and triangle columns |
+| Gmsh | `.msh` | triangles and quadrangles; reads 4.1 and 2.x, ASCII or binary; writes 4.1 | face `physical`, numeric vertex and face columns |
+| Medit | `.mesh` | triangles and quadrilaterals, ASCII | vertex and face `ref` |
 
 Text formats write floats in their shortest round-trip form, so a write and a read return the same bits. STL
 stores 32-bit floats: at a northing of 7.5 million their spacing is half a metre, so keep STL for local
 coordinates. Readers fan polygons from their first corner and record a face column `polygon`; writers that know
-polygons (OBJ, PLY, OFF, VTK, VTU) rebuild them.
+polygons (OBJ, PLY, OFF, VTK, VTU) rebuild them, and Gmsh and Medit write four-corner polygons as quadrangles.
 
 ```python
 import wireframes as wf
@@ -34,7 +36,7 @@ mesh = wf.read_mesh("lens_pt.csv")  # either file of a Datamine pair
 
 Options of `write`:
 
-- `ascii=True` writes text PLY, STL and VTK.
+- `ascii=True` writes text PLY, STL, VTK and Gmsh MSH.
 - `dxf_entity` is `"3dface"` or `"polyface"`.
 - `zlib=True` compresses VTU arrays.
 - `skip_unsupported_columns=True` leaves out columns the format cannot store; without it they raise.
@@ -84,3 +86,16 @@ does store, for example `mesh.with_face_column("layer", mesh["ZONE"])` before wr
 The full examples, with the output of each step: [example 01](../examples/01-files/README.md) writes and reads
 every format, and [example 08](../examples/08-files-repair/README.md) reads a Datamine pair and a DXF as other
 packages write them, repairs both and converts them while keeping their attributes.
+
+A Gmsh file keeps its triangles and quadrangles; for second-order and higher elements you get the corner nodes.
+The reader counts point, line and volume elements in `warnings` and keeps every node, so the nodes of a volume mesh
+come back as vertices that no face uses. Physical groups become the face column `physical`, holding the group
+name or, for an unnamed group, its tag. `$NodeData` and `$ElementData` become `Float64` columns, one per
+component (`name_0`, `name_1` and so on), null where the file gives no value. The writer writes version 4.1 with
+one surface entity per group, numeric columns as data with nulls left out, and refuses text columns other than
+`physical` unless you pass `skip_unsupported_columns=True`. Integer columns come back as `Float64`.
+
+A Medit `.mesh` file is text; the reader takes `MeshVersionFormatted` 1 to 4 and `Dimension` 2 or 3, with z set to
+0 in 2D. Vertex and element references become int64 `ref` columns when any reference is not 0. Edges, tetrahedra,
+hexahedra, prisms and pyramids go to `warnings`, and the reader skips other keywords such as `Corners` and
+`Ridges`. The writer puts every triangle before every quadrilateral. Binary `.meshb` is not read.

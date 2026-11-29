@@ -23,7 +23,9 @@ fn touching_shell_solids_round_trip_as_solids() {
         ("tetrahedra", fixtures::touching_tetrahedra()),
     ] {
         let want = volume(&m);
-        for ext in ["obj", "ply", "off", "stl", "vtk", "vtu", "dxf", "_tr.csv"] {
+        for ext in [
+            "obj", "ply", "off", "stl", "vtk", "vtu", "dxf", "_tr.csv", "msh", "mesh",
+        ] {
             let sep = if ext.starts_with('_') { "" } else { "." };
             let p = dir.join(format!("{name}{sep}{ext}"));
             write_mesh(&p, &m, &WriteOptions::default()).unwrap();

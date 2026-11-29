@@ -35,7 +35,7 @@ fig, ax = wf.plot.section([orebody, inside], wf.datasets.ORIGIN, [0, 1, 0])
 | Page | Capability |
 |---|---|
 | [Containers and tables](guide/containers.md) | `Mesh`, `Polylines`, `PointSet`, `Table`, attributes, labels, errors |
-| [Files](guide/files.md) | OBJ, PLY, OFF, STL, DXF, VTK, VTU/VTP, Datamine CSV pairs |
+| [Files](guide/files.md) | OBJ, PLY, OFF, STL, DXF, VTK, VTU/VTP, Datamine CSV pairs, Gmsh MSH, Medit |
 | [Measure, validate and repair](guide/measure-repair.md) | volume, area, slabs, thickness, `validate`, `repair`, transforms |
 | [Booleans and cutting](guide/booleans.md) | `a \| b`, `a & b`, `a - b`, `a ^ b`, surface and plane cuts, cut and fill |
 | [Queries](guide/queries.md) | point in solid, distances, rays, drillhole intervals, block fractions |

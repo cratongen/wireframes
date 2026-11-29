@@ -267,7 +267,7 @@ fn data_arg(data: &Bound<PyAny>) -> PyResult<Data> {
 /// data : Mesh, Polylines, PointSet, UnstructuredGrid or Dataset
 ///     What to write.
 /// ascii : bool
-///     Text instead of binary for PLY, STL and VTK.
+///     Text instead of binary for PLY, STL, VTK and Gmsh MSH.
 /// dxf_entity : {"3dface", "polyface"}
 ///     How DXF stores triangles.
 /// zlib : bool

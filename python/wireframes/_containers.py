@@ -49,7 +49,8 @@ def read(path: str | PathLike[str], *, crs: str | None = None, length_unit: str 
     ----------
     path : str or PathLike
         File to read; the extension picks the format (``.obj``, ``.ply``, ``.off``, ``.stl``, ``.dxf``,
-        ``.vtk``, ``.vtu``, ``.vtp``, or a Datamine ``_tr.csv``/``_pt.csv`` pair named by either file).
+        ``.vtk``, ``.vtu``, ``.vtp``, Gmsh ``.msh``, Medit ``.mesh``, or a Datamine ``_tr.csv``/``_pt.csv``
+        pair named by either file).
     crs : str, optional
         Coordinate reference system label set on every returned object.
     length_unit : str, optional

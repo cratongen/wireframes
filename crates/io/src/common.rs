@@ -199,6 +199,8 @@ fn round_trip(m: &Mesh, format: Format) -> Mesh {
         Format::Vtk => crate::vtk::write(&data, &opts).and_then(|b| crate::vtk::read(&b)),
         Format::Vtu => crate::vtu::write(&data, &opts).and_then(|b| crate::vtu::read(&b)),
         Format::Vtp => crate::vtu::write_vtp(&data, &opts).and_then(|b| crate::vtu::read(&b)),
+        Format::Msh => crate::msh::write(&data, &opts).and_then(|b| crate::msh::read(&b)),
+        Format::Medit => crate::medit::write(&data, &opts).and_then(|b| crate::medit::read(&b)),
         Format::DatamineCsv => crate::datamine_csv::write(&data, &opts)
             .and_then(|(pt, tr)| crate::datamine_csv::read(&pt, &tr)),
         Format::Obj | Format::Ply | Format::Off | Format::Stl => unreachable!("handled above"),

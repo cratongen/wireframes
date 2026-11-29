@@ -91,6 +91,8 @@ omitted, and return `(fig, ax)`.
 | VTK XML unstructured | `.vtu` | M2 | M2 | Triangle, quad, tetra, and hexa cells with point/cell data |
 | VTK XML polydata | `.vtp` | M2 | M2 | Points, lines, and polygons (`Verts`, `Lines`, `Polys`, `Strips`) with point/cell data |
 | Datamine wireframe CSV | `_tr.csv` / `_pt.csv` | M2 | M2 | Paired triangle (`TRISOL`/`PID1`/`PID2`/`PID3`) and point (`PID`/`XP`/`YP`/`ZP`) tables |
+| Gmsh mesh | `.msh` | M7 | M7 | Reads 4.1 and 2.x, ASCII and binary, writes 4.1; triangles and quadrangles, physical groups, node and element data |
+| Medit mesh | `.mesh` | M7 | M7 | ASCII; triangles and quadrilaterals with vertex and face references |
 
 ## Non-goals
 
@@ -300,7 +302,12 @@ tonnage without warning. `wireframes` enforces three rules:
   ```sh
   mise -C ../boitata run verify   # boitata checked out next to wireframes
   ```
-- **Status**: partial. The pre-release `0.1.0a1` is on PyPI: install it with
+- **Status**: partial: boitata does not take protocol meshes yet and still ships
+  its own mesh readers. wireframes reads and writes Gmsh `.msh` and Medit `.mesh`
+  (spec decision 17), the formats boitata reads beyond the M1 and M2 ones, and
+  `mise exec -- uv run --no-sync pytest python/tests/test_acceptance_gmsh_medit.py`
+  checks both against files encoded by hand from the format specifications and
+  against meshio. The pre-release `0.1.0a1` is on PyPI: install it with
   `pip install --pre wireframes`. It has wheels for Linux x86_64 and aarch64
   (glibc 2.28 or newer), macOS (Intel and Apple silicon) and Windows x64, and
   pip builds from the sdist on other platforms. The release workflow builds and

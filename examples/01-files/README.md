@@ -29,6 +29,8 @@ for name in [
     "lens.dxf",
     "lens.vtk",
     "lens.vtu",
+    "lens.msh",
+    "lens.mesh",
     "lens_tr.csv",
 ]:
     path = folder / name
@@ -42,13 +44,15 @@ for name in [
 ```
 
 ```text
-lens.obj       15,266 bytes  largest shift 0.0e+00 m  columns []
+lens.obj       15,265 bytes  largest shift 0.0e+00 m  columns []
 lens.ply       12,676 bytes  largest shift 0.0e+00 m  columns ['section']
-lens.off       14,835 bytes  largest shift 0.0e+00 m  columns []
+lens.off       14,836 bytes  largest shift 0.0e+00 m  columns []
 lens.stl       21,484 bytes  largest shift 2.5e-01 m  columns []
-lens.dxf      103,261 bytes  largest shift 0.0e+00 m  columns ['layer']
+lens.dxf      103,278 bytes  largest shift 0.0e+00 m  columns ['layer']
 lens.vtk       22,520 bytes  largest shift 0.0e+00 m  columns ['section']
 lens.vtu       23,682 bytes  largest shift 0.0e+00 m  columns ['section']
+lens.msh       26,112 bytes  largest shift 0.0e+00 m  columns ['section']
+lens.mesh      15,335 bytes  largest shift 0.0e+00 m  columns []
 lens_tr.csv     7,030 bytes  largest shift 0.0e+00 m  columns ['section']
 ```
 
@@ -96,6 +100,46 @@ save(fig, "files")
 ```
 
 ![files](files.png)
+
+## Gmsh and Medit meshes
+
+Finite element meshers trade surfaces as Gmsh `.msh` and Medit `.mesh` files. wireframes reads Gmsh 4.1 and 2.2,
+text or binary, and writes 4.1, binary unless `ascii=True`. The face column `physical` holds Gmsh physical
+groups, and numeric columns travel as node and element data. Medit stores one integer reference per vertex and
+per face, the columns `ref`. Both readers keep triangles and quadrilaterals and count edges and volume elements
+in `warnings`.
+
+```python
+rng = np.random.default_rng(11)
+centroid_z = orebody.coords[orebody.triangles].mean(axis=1)[:, 2]
+zone = np.where(centroid_z > np.median(centroid_z), "upper", "lower")
+gmsh = orebody.with_face_column("physical", zone).with_vertex_column(
+    "au", rng.lognormal(0.0, 0.5, orebody.n_vertices)
+)
+wf.write(folder / "zones.msh", gmsh)
+back = wf.read_mesh(folder / "zones.msh")
+print(back.column_names, {z: int((back["physical"] == z).sum()) for z in ("upper", "lower")})
+assert np.array_equal(back["au"], gmsh["au"]) and back.volume == orebody.volume
+
+wf.write(
+    folder / "zones.mesh",
+    orebody.with_face_column("ref", np.where(zone == "upper", 1, 2)),
+    skip_unsupported_columns=True,
+)
+medit = wf.read_mesh(folder / "zones.mesh")
+print(
+    [line for line in (folder / "zones.mesh").read_text().splitlines() if line][:4],
+    np.bincount(medit["ref"]).tolist(),
+)
+assert np.array_equal(medit.triangles, orebody.triangles) and np.array_equal(
+    medit["ref"] == 1, zone == "upper"
+)
+```
+
+```text
+['au', 'physical', 'section'] {'upper': 214, 'lower': 214}
+['MeshVersionFormatted 2', 'Dimension 3', 'Vertices', '216'] [0, 214, 214]
+```
 
 ## One kind of geometry at a time
 

@@ -6,7 +6,8 @@ the lead edits this file first, then the code follows.
 
 Sources: `AGENTS.md` and `README.md` (charter), a read-only survey of
 `../boitata`, the Meshes.jl reference catalog, and format notes
-for OBJ, PLY, OFF, STL, DXF, VTK legacy, VTK XML and Datamine CSV pairs.
+for OBJ, PLY, OFF, STL, DXF, VTK legacy, VTK XML, Datamine CSV pairs, Gmsh MSH and
+Medit.
 
 ## 0. Decisions where the sources disagree
 
@@ -67,9 +68,11 @@ Each line: the decision, then why.
 16. `offset` moves vertices along angle-weighted normals and validates the output.
     It refuses an offset whose result self-intersects. A true Minkowski offset is
     deferred.
-17. Gmsh `.msh` and Medit `.mesh` are not in this contract. boitata deletes its
-    mesh readers, these two included, in boitata 0.9.0, so wireframes must read and
-    write both before that release. Deferred, listed in section 12.
+17. Gmsh `.msh` and Medit `.mesh` joined this contract on 2026-11-28 (modules `msh`
+    and `medit`, section 4.2), because boitata deletes its mesh readers in boitata
+    0.9.0. The MSH reader covers what boitata reads (4.1 ASCII and binary, 2.2
+    ASCII) plus 2.x binary; boitata reads no Medit, so the Medit reader follows the
+    INRIA libMeshb keywords.
 18. A valid solid may consist of several closed, outward-oriented, manifold shells
     that touch each other along edges or at vertices, as long as their interiors do
     not overlap (owner decision, 2026-11-19). Contact between shells is information,
@@ -755,7 +758,7 @@ Semantics:
 ## 4. wireframes-io
 
 Files: `crates/io/src/{lib.rs, common.rs, grid.rs, obj.rs, ply.rs, off.rs, stl.rs,
-dxf.rs, vtk.rs, vtu.rs, datamine_csv.rs}`; fixtures in `crates/io/tests/fixtures/`
+dxf.rs, vtk.rs, vtu.rs, datamine_csv.rs, msh.rs, medit.rs}`; fixtures in `crates/io/tests/fixtures/`
 (each under 1 MB, synthetic).
 
 ### 4.1 lib.rs
@@ -772,7 +775,7 @@ pub struct Data {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Obj, Ply, Off, Stl, Dxf, Vtk, Vtu, Vtp, DatamineCsv }
+pub enum Format { Obj, Ply, Off, Stl, Dxf, Vtk, Vtu, Vtp, DatamineCsv, Msh, Medit }
 
 #[derive(Clone, Debug, Default)]
 pub struct ReadOptions { pub length_unit: Option<String>, pub crs: Option<String> } // labels set on every returned object
@@ -782,7 +785,7 @@ pub enum DxfEntity { #[default] Face3d, Polyface }
 
 #[derive(Clone, Debug, Default)]
 pub struct WriteOptions {
-    pub ascii: bool,                 // OBJ/OFF/DXF/Datamine are always text
+    pub ascii: bool,                 // OBJ/OFF/DXF/Datamine/Medit are always text
     pub dxf_entity: DxfEntity,
     pub zlib: bool,                  // VTU only
     pub skip_unsupported_columns: bool, // else a column the format cannot store errors
@@ -848,6 +851,8 @@ values and nulls, part and feature structure) for a canonical input as defined i
 | vtk | .vtk | legacy 2.0 to 5.1, ASCII and BINARY (big-endian), POLYDATA (VERTICES, LINES, POLYGONS, TRIANGLE_STRIPS in that cell order) and UNSTRUCTURED_GRID; SCALARS (with lookup table skipped), VECTORS, NORMALS, TENSORS, FIELD; `METADATA` skipped; `%20` names; a non-finite POINTS value errors with its line (ASCII) or file byte offset (BINARY) | version 5.1 OFFSETS/CONNECTIVITY vtktypeint64, BINARY unless `ascii`; POLYDATA for Mesh, Polylines and PointSet; UNSTRUCTURED_GRID for `grid` | numeric point and cell data; component arrays as `<name>_0..`; nulls as `<name>_valid` UInt8 companion | yes |
 | vtu | .vtu, .vtp | XML; ascii, inline base64, appended raw or base64, zlib, UInt32/UInt64 headers, BigEndian; several Pieces concatenated with id offsets; vtp cell order Verts, Lines, Polys, Strips (fixes boitata bug 1); integer arrays read as i64/u64 (fixes bug 2); polyhedron faces (both legacy and VTK 9.4 names) kept in `faces`; LZ4/LZMA refused; an array whose data ends early errors with the file byte offset of its data; a file not ending in `</VTKFile>` is truncated and errors; a non-finite Points value errors with the file byte offset of its array's data | appended raw, UInt64 headers, LittleEndian; zlib when `opts.zlib`; `.vtu` writes a mesh as triangle cells or the `grid`; `.vtp` writes mesh, polylines, points | as vtk | yes |
 | datamine_csv | `<name>_tr.csv` + `<name>_pt.csv` | pair found from either name; delimiter sniffed (`,` or `;`, with `,` decimal under `;`); headers trimmed, unquoted, case-insensitive; point `XP YP ZP PID`; triangle id the first of `TRIANGLE`/`TRIANG`/`TRI`/`TRISOL` present (by that priority, not column order; the rest are face attributes), `PID1 PID2 PID3`; a format error names the file of the pair that holds it (`pit_pt.csv:3: ...`); ids parsed as f64 then required integral; a non-finite coordinate or id errors with its line; empty header names after the last named column (a trailing delimiter) are dropped with the empty fields under them; `-1.0E30` is null; PID map via HashMap (gaps allowed); missing PID errors with the row; duplicate PID errors; a non-numeric type/unit row after the header skipped | `XP,YP,ZP,PID` (PID 1-based, vertex order) and `TRIANGLE,PID1,PID2,PID3` (1-based), then attributes; `,` and `.`; every Utf8 value quoted; an Int64 column with a value beyond 2^53 refused (`Unsupported`) unless `skip_unsupported_columns` drops it | extra point columns as vertex attributes, extra triangle columns as face attributes; Utf8 when any value is quoted or not numeric, else Float64; `SID` kept as a face column | yes (Int64 reads back as Float64) |
+| msh | .msh | `$MeshFormat` 4.1 or 2.x, ASCII or little-endian binary with 8-byte sizes (4.0, 3.0 and big-endian refused as `Unsupported`); `$PhysicalNames`, `$Entities` (first physical tag of an entity, a warning when it has several), `$Nodes` (parametric coordinates skipped), `$Elements`, `$NodeData`, `$ElementData` (1 to 9 components, last time step wins); element types 1 to 31, triangles (2, 9, 20 to 25) and quadrangles (3, 10, 16) by their corner nodes, other elements counted in a warning; every node is a vertex; unknown sections skipped; an ASCII error names its line, a binary one its byte offset | 4.1, binary unless `opts.ascii`; one surface entity per distinct `physical` value in first-use order plus one without a group; element blocks are runs of equal entity and type, so faces keep their order; 4-corner polygons as quadrangles, longer ones as their triangles; numeric columns as `$NodeData`/`$ElementData` with nulls left out | face `physical` (Utf8: group name, else its tag), node and element data as Float64 columns (`name_k` per component) | yes (Int64 and Bool read back as Float64; polygons past 4 corners come back as triangles) |
+| medit | .mesh | ASCII, `#` comments, keywords case-insensitive; `MeshVersionFormatted` 1 to 4 first; `Dimension` 2 (z = 0) or 3; `Vertices`, `Triangles`, `Quadrilaterals`, corners of `TrianglesP2` and `QuadrilateralsQ2`; edges and volume elements counted in a warning, other keywords skipped; an index out of range errors with its line | `MeshVersionFormatted 2`, `Dimension 3`, `Vertices`, then `Triangles`, then `Quadrilaterals` (4-corner polygons) | vertex and face `ref` (int64, kept when any reference is not 0; written within 32 bits, without nulls) | yes (triangles come before quadrilaterals) |
 
 ### 4.3 Canonical meshes for round-trip tests
 
@@ -2058,7 +2063,7 @@ These refine the sections above; where they differ, this section wins.
 
 ## 15. Deferred (not in this contract)
 
-Gmsh `.msh` and Medit `.mesh` I/O (needed before boitata 0.9.0, see decision 17); loft
+Binary Medit `.meshb`; loft
 branching; true Minkowski offset; self-intersection repair; mesh-mesh intersection
 lines as Polylines (falls out of the arrangement; add as `intersection_lines` in a
 later revision); drape of polylines onto a surface; polygon booleans on

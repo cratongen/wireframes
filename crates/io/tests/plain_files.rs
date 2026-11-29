@@ -26,6 +26,8 @@ fn detect_by_extension_ignoring_case() {
         ("m.vtk", Format::Vtk),
         ("m.vtu", Format::Vtu),
         ("m.VTP", Format::Vtp),
+        ("pit.msh", Format::Msh),
+        ("pit.MESH", Format::Medit),
         ("pit_tr.csv", Format::DatamineCsv),
         ("PIT_PT.CSV", Format::DatamineCsv),
     ];
@@ -129,7 +131,8 @@ fn an_unknown_extension_lists_the_supported_formats() {
     for name in ["pit.xyz", "pit"] {
         let e = detect(Path::new(name)).unwrap_err().to_string();
         for ext in [
-            ".obj", ".ply", ".off", ".stl", ".dxf", ".vtk", ".vtu", "_tr.csv", "_pt.csv",
+            ".obj", ".ply", ".off", ".stl", ".dxf", ".vtk", ".vtu", ".msh", ".mesh", "_tr.csv",
+            "_pt.csv",
         ] {
             assert!(e.contains(ext), "{e}");
         }

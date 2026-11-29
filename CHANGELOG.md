@@ -6,6 +6,15 @@ All notable changes to wireframes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Gmsh `.msh` and Medit `.mesh` read and write. The Gmsh reader takes versions
+  4.1 and 2.x, ASCII and little-endian binary, and the writer writes 4.1, binary
+  unless `ascii=True`. Physical groups become the face column `physical`, and
+  numeric columns travel as node and element data. Medit references become the
+  vertex and face columns `ref`. Both readers keep triangles and quadrangles and
+  count other elements in `warnings`.
+
 ## [0.1.0a1] - 2026-11-21
 
 The first pre-release on PyPI.
