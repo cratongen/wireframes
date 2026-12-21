@@ -7,7 +7,6 @@ turns them into wireframes objects, block fractions and drillhole runs.
 from __future__ import annotations
 
 import itertools
-import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -17,14 +16,9 @@ from ._wireframes import Mesh, PointSet, Polylines, Table
 from .errors import InvalidInput
 
 _OWN = (Mesh, PointSet, Polylines, Table)
-_COLUMN_DTYPES = (
-    np.dtype(np.float64),
-    np.dtype(np.float32),
-    np.dtype(np.int64),
-    np.dtype(np.int32),
-    np.dtype(np.bool_),
-)
-_KINDS = (
+_COLUMN_DTYPES = tuple(np.dtype(t) for t in (np.float64, np.float32, np.int64, np.int32, np.bool_))
+_WIDEN_DTYPES = {np.dtype(np.float32): np.float64, np.dtype(np.int32): np.int64}
+_KINDS = {
     "table",
     "categories",
     "grid",
@@ -37,22 +31,24 @@ _KINDS = (
     "composites",
     "seismic_volume",
     "prestack_volume",
-)
+}
+_LAYOUT_NONE = {
+    "regular": (("index", "parent", "offset", "scale", "subgrid"), "a regular block model"),
+    "masked": (("parent", "offset", "scale", "subgrid"), "a masked block model"),
+    "subblocked": (("index",), "a sub-blocked model"),
+}
+_RUN_DTYPES = {
+    "from": np.float64,
+    "to": np.float64,
+    "inside": bool,
+    "entry_face": np.int64,
+    "exit_face": np.int64,
+    "hole_index": np.int64,
+}
 
 _array_block_fraction = None
 _array_trace_intervals = None
-
-
-def _bad(message: str) -> InvalidInput:
-    return InvalidInput(message)
-
-
-def _native(array: np.ndarray) -> bool:
-    order = array.dtype.byteorder
-    if order in "=|":
-        return True
-    native = "<" if np.little_endian else ">"
-    return order == native
+_bad = InvalidInput
 
 
 def _is_int(value: Any) -> bool:
@@ -65,31 +61,20 @@ def _require(d: Mapping[str, Any], key: str) -> Any:
     return d[key]
 
 
-def _version(d: Mapping[str, Any]) -> None:
-    value = _require(d, "protocol")
-    if not _is_int(value) or int(value) != 1:
-        raise _bad(f"key 'protocol' must be 1, not {value!r}")
-
-
-def _label(d: Mapping[str, Any], key: str) -> str | None:
-    value = _require(d, key)
-    if value is None:
-        return None
-    if not isinstance(value, str) or value.strip() == "":
-        raise _bad(f"key {key!r} is blank; use None when it is undeclared")
-    return value
-
-
-def _as_dict(obj: Any) -> dict[str, Any]:
+def _protocol_dict(obj: Any) -> dict[str, Any] | None:
     method = getattr(obj, "__minetypes__", None)
     if callable(method) and not isinstance(obj, dict):
         spec = method()
-    elif isinstance(obj, dict):
-        spec = obj
-    else:
+        if not isinstance(spec, dict):
+            raise _bad("__minetypes__ must return a dict")
+        return spec
+    return obj if isinstance(obj, dict) else None
+
+
+def _as_dict(obj: Any) -> dict[str, Any]:
+    spec = _protocol_dict(obj)
+    if spec is None:
         raise _bad("expected a protocol dict or an object with __minetypes__")
-    if not isinstance(spec, dict):
-        raise _bad("__minetypes__ must return a dict")
     return spec
 
 
@@ -97,51 +82,80 @@ def _foreign(obj: Any) -> dict[str, Any] | None:
     """Protocol dict of something that is not already a wireframes container."""
     if isinstance(obj, _OWN):
         return None
-    method = getattr(obj, "__minetypes__", None)
-    if callable(method):
-        spec = method()
-        if not isinstance(spec, dict):
-            raise _bad("__minetypes__ must return a dict")
-        return spec
-    if isinstance(obj, dict) and "protocol" in obj and "kind" in obj:
-        return obj
-    return None
+    if isinstance(obj, dict):
+        return obj if "protocol" in obj and "kind" in obj else None
+    return _protocol_dict(obj)
 
 
-def _header(d: Mapping[str, Any], kind: str) -> None:
-    _version(d)
+def _header(d: Mapping[str, Any], kind: str) -> tuple[str | None, str | None]:
+    proto = _require(d, "protocol")
+    if not _is_int(proto) or int(proto) != 1:
+        raise _bad(f"key 'protocol' must be 1, not {proto!r}")
     got = _require(d, "kind")
     if got != kind:
-        if got not in _KINDS:
-            raise _bad(f"key 'kind' is {got!r}, which is not a protocol kind")
-        raise _bad(f"key 'kind' must be {kind!r}, not {got!r}")
-    _label(d, "crs")
-    _label(d, "length_unit")
+        msg = (
+            f"key 'kind' is {got!r}, which is not a protocol kind"
+            if got not in _KINDS
+            else f"key 'kind' must be {kind!r}, not {got!r}"
+        )
+        raise _bad(msg)
+    labels: list[str | None] = []
+    for key in ("crs", "length_unit"):
+        val = _require(d, key)
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise _bad(f"key {key!r} is blank; use None when it is undeclared")
+        labels.append(val)
+    return labels[0], labels[1]
 
 
 def _check_array(
-    array: Any, key: str, dtype: np.dtype | None, ndim: int, cols: int | None, length: int | None
+    array: Any,
+    key: str,
+    dtype: Any = None,
+    *,
+    ndim: int = 1,
+    cols: int | None = None,
+    length: int | None = None,
+    finite: bool = False,
 ) -> np.ndarray:
     if not isinstance(array, np.ndarray):
         raise _bad(f"key {key!r} must be a numpy array")
-    if dtype is not None and array.dtype != dtype:
+    if dtype is not None and array.dtype != np.dtype(dtype):
         raise _bad(f"key {key!r} must be dtype {np.dtype(dtype).name}, not {array.dtype}")
     if array.ndim != ndim:
         raise _bad(f"key {key!r} must have {ndim} dimensions, not shape {array.shape}")
-    if cols is not None and (array.shape[-1] != cols):
+    if cols is not None and array.shape[-1] != cols:
         raise _bad(f"key {key!r} must have shape (..., {cols}), not {array.shape}")
     if length is not None and array.shape[0] != length:
         raise _bad(f"key {key!r} must have length {length}, not {array.shape[0]}")
     if not array.flags.c_contiguous:
         raise _bad(f"key {key!r} must be C-contiguous")
-    if not _native(array):
+    if array.dtype.byteorder not in "=|" and array.dtype.byteorder != ("<" if np.little_endian else ">"):
         raise _bad(f"key {key!r} must be native-endian")
+    if finite and not np.isfinite(array).all():
+        raise _bad(f"key {key!r} must be finite")
     return array
 
 
-def _finite(array: np.ndarray, key: str) -> None:
-    if not np.isfinite(array).all():
-        raise _bad(f"key {key!r} must be finite")
+def _get_array(d: Mapping[str, Any], key: str, *args: Any, **kwargs: Any) -> np.ndarray:
+    return _check_array(_require(d, key), key, *args, **kwargs)
+
+
+def _all_nonempty_str(items: Sequence[Any]) -> bool:
+    return all(isinstance(s, str) and s != "" for s in items)
+
+
+def _coords(
+    d: Mapping[str, Any],
+    key: str = "coords",
+    *,
+    length: int | None = None,
+    max_rows: tuple[int, str] | None = None,
+) -> np.ndarray:
+    coords = _get_array(d, key, np.float64, ndim=2, cols=3, length=length, finite=True)
+    if max_rows is not None and coords.shape[0] > max_rows[0]:
+        raise _bad(f"key {key!r} has {coords.shape[0]} rows; {max_rows[1]} at most {max_rows[0]}")
+    return coords
 
 
 def _dict(d: Mapping[str, Any], key: str) -> dict[str, Any]:
@@ -151,6 +165,30 @@ def _dict(d: Mapping[str, Any], key: str) -> dict[str, Any]:
     return value
 
 
+def _check_columns(
+    d: Mapping[str, Any], length: int, *, check_dtype: bool = False, check_inf: bool = False
+) -> None:
+    for name, array in _dict(d, "columns").items():
+        _check_array(array, name, length=length)
+        if check_inf and array.dtype.kind == "f" and np.isinf(array).any():
+            raise _bad(f"key {name!r} must not contain infinity")
+        if check_dtype and array.dtype.kind not in "UT" and array.dtype not in _COLUMN_DTYPES:
+            raise _bad(f"key {name!r} has dtype {array.dtype}, which a column does not use")
+    _dict(d, "units")
+    _dict(d, "categories")
+
+
+def _check_sorted_ids(arr: np.ndarray, upper: int, msg: str, *, strict: bool = False) -> None:
+    if not arr.size:
+        return
+    bad_order = np.any(arr[1:] <= arr[:-1]) if strict else np.any(arr[1:] < arr[:-1])
+    bad_range = (
+        np.any(arr >= np.uint64(upper)) if arr.dtype.kind == "u" else np.any((arr < 0) | (arr >= upper))
+    )
+    if bad_order or bad_range:
+        raise _bad(msg)
+
+
 def _category(name: str, entry: Any) -> list[str]:
     if not isinstance(entry, dict):
         raise _bad(f"category {name!r} must be a dict")
@@ -158,25 +196,22 @@ def _category(name: str, entry: Any) -> list[str]:
         if key not in entry:
             raise _bad(f"category {name!r} is missing key {key!r}")
     names = list(entry["names"])
-    if (
-        not names
-        or len(set(names)) != len(names)
-        or any(not isinstance(item, str) or item == "" for item in names)
-    ):
+    if not names or len(set(names)) != len(names) or not _all_nonempty_str(names):
         raise _bad(f"category {name!r} names must be distinct and non-empty")
     colors = entry["colors"]
     if colors is not None:
         colors = list(colors)
-        if len(colors) != len(names) or any(not isinstance(item, str) or item == "" for item in colors):
+        if len(colors) != len(names) or not _all_nonempty_str(colors):
             raise _bad(f"category {name!r} colors must be non-empty strings, one per name")
     mapping = entry["mapping"]
     if not isinstance(mapping, dict):
         raise _bad(f"category {name!r} mapping must be a dict")
-    for key, value in mapping.items():
-        if not isinstance(key, str) or not isinstance(value, str) or key in names or value not in names:
-            raise _bad(f"category {name!r} mapping must send an alias to a name")
-    other = entry["other"]
-    if other is not None and other != names[-1]:
+    if any(
+        not isinstance(k, str) or not isinstance(v, str) or k in names or v not in names
+        for k, v in mapping.items()
+    ):
+        raise _bad(f"category {name!r} mapping must send an alias to a name")
+    if entry["other"] is not None and entry["other"] != names[-1]:
         raise _bad(f"category {name!r} other must equal the last name")
     return names
 
@@ -185,51 +220,44 @@ def _column_values(name: str, array: np.ndarray, entry: Any) -> Any:
     """Values ``Table`` can store. Category columns become text, or bool for false/true."""
     if entry is not None:
         names = _category(name, entry)
-        _check_array(array, name, np.dtype(np.int32), 1, None, None)
+        _check_array(array, name, np.int32)
         if np.any((array < -1) | (array >= len(names))):
             raise _bad(f"key {name!r} has a code outside -1 .. {len(names) - 1}")
-        if (
+        is_bool = (
             names == ["false", "true"]
             and entry["colors"] is None
             and entry["mapping"] == {}
             and entry["other"] is None
-        ):
-            return [None if int(code) < 0 else bool(int(code)) for code in array]
-        return [None if int(code) < 0 else names[int(code)] for code in array]
-    _check_array(array, name, None, 1, None, None)
+        )
+        vals: Sequence[Any] = (False, True) if is_bool else names
+        return [None if int(code) < 0 else vals[int(code)] for code in array]
+    _check_array(array, name)
     if array.dtype.kind in "UT":
         return [str(item) for item in array.tolist()]
     if array.dtype not in _COLUMN_DTYPES:
         raise _bad(f"key {name!r} has dtype {array.dtype}, which a column does not use")
-    if array.dtype.kind == "f":
-        if np.isinf(array).any():
-            raise _bad(f"key {name!r} must not contain infinity")
-        if array.dtype == np.float32:
-            return np.array(array, dtype=np.float64)
-        return array
-    if array.dtype == np.int32:
-        return np.array(array, dtype=np.int64)
-    return array
+    if array.dtype.kind == "f" and np.isinf(array).any():
+        raise _bad(f"key {name!r} must not contain infinity")
+    widen = _WIDEN_DTYPES.get(array.dtype)
+    return np.array(array, dtype=widen) if widen is not None else array
 
 
-def _columns_table(columns: Any, units: Any, categories: Any, rows: int) -> Table:
-    if not isinstance(columns, dict) or not isinstance(units, dict) or not isinstance(categories, dict):
-        raise _bad("columns, units and categories must be dicts")
+def _columns_table(d: Mapping[str, Any], rows: int, prefix: str = "") -> Table:
+    columns, units, categories = (_dict(d, f"{prefix}{k}") for k in ("columns", "units", "categories"))
     for name in categories:
         if name not in columns:
             raise _bad(f"key 'categories' names {name!r}, which is not a column")
     built: dict[str, Any] = {}
     for name, array in columns.items():
-        if not isinstance(name, str) or name == "":
+        if not isinstance(name, str) or not name:
             raise _bad("a column name is empty")
         if not isinstance(array, np.ndarray) or array.shape != (rows,):
-            shape = getattr(array, "shape", None)
-            raise _bad(f"key {name!r} must have shape ({rows},), not {shape}")
+            raise _bad(f"key {name!r} must have shape ({rows},), not {getattr(array, 'shape', None)}")
         built[name] = _column_values(name, array, categories.get(name))
     for name, unit in units.items():
         if name not in built:
             raise _bad(f"key 'units' names {name!r}, which is not a column")
-        if not isinstance(unit, str) or unit == "":
+        if not isinstance(unit, str) or not unit:
             raise _bad(f"column {name!r} has a blank unit")
     table = Table(built) if built else Table._with_rows(rows)
     if table.num_rows != rows:
@@ -239,54 +267,35 @@ def _columns_table(columns: Any, units: Any, categories: Any, rows: int) -> Tabl
     return table
 
 
-def _table_from(obj: Any) -> Table:
-    d = _as_dict(obj)
-    _header(d, "table")
-    if d["crs"] is not None or d["length_unit"] is not None:
+def _table_from(d: Mapping[str, Any], crs: str | None, length_unit: str | None) -> Table:
+    if crs is not None or length_unit is not None:
         raise _bad("a wireframes Table stores no crs or length_unit; both must be None")
     rows = _require(d, "rows")
     if not _is_int(rows) or int(rows) < 0:
         raise _bad(f"key 'rows' must be an integer >= 0, not {rows!r}")
-    return _columns_table(_require(d, "columns"), _require(d, "units"), _require(d, "categories"), int(rows))
+    return _columns_table(d, int(rows))
 
 
-def _mesh_from(cls: type[Mesh], obj: Any) -> Mesh:
-    d = _as_dict(obj)
-    _header(d, "mesh")
+def _mesh_from(d: Mapping[str, Any], crs: str | None, length_unit: str | None) -> Mesh:
     for key in ("columns", "units", "categories"):
         if _dict(d, key):
             raise _bad(f"key {key!r} on a mesh must be empty")
-    coords = _check_array(_require(d, "coords"), "coords", np.dtype(np.float64), 2, 3, None)
-    _finite(coords, "coords")
-    if coords.shape[0] > 2**32 - 1:
-        raise _bad(f"key 'coords' has {coords.shape[0]} rows; a mesh allows at most {2**32 - 1}")
-    triangles = _check_array(_require(d, "triangles"), "triangles", np.dtype(np.uint32), 2, 3, None)
+    coords = _coords(d, max_rows=(2**32 - 1, "a mesh allows"))
+    triangles = _get_array(d, "triangles", np.uint32, ndim=2, cols=3)
     if triangles.size and int(triangles.max()) >= coords.shape[0]:
         raise _bad("key 'triangles' indexes a vertex that coords does not have")
-    vertex = _columns_table(
-        _require(d, "vertex_columns"),
-        _require(d, "vertex_units"),
-        _require(d, "vertex_categories"),
-        coords.shape[0],
-    )
-    face = _columns_table(
-        _require(d, "face_columns"),
-        _require(d, "face_units"),
-        _require(d, "face_categories"),
-        triangles.shape[0],
-    )
-    return cls(
+    return Mesh(
         coords,
         triangles,
-        vertex_attributes=vertex,
-        face_attributes=face,
-        crs=_label(d, "crs"),
-        length_unit=_label(d, "length_unit"),
+        vertex_attributes=_columns_table(d, coords.shape[0], "vertex_"),
+        face_attributes=_columns_table(d, triangles.shape[0], "face_"),
+        crs=crs,
+        length_unit=length_unit,
     )
 
 
 def _offsets(d: Mapping[str, Any], key: str, total: int) -> np.ndarray:
-    offsets = _check_array(_require(d, key), key, np.dtype(np.uint32), 1, None, None)
+    offsets = _get_array(d, key, np.uint32)
     if offsets.size == 0 or int(offsets[0]) != 0 or int(offsets[-1]) != total:
         raise _bad(f"key {key!r} must start at 0 and end at {total}")
     if np.any(np.diff(offsets.astype(np.int64)) < 0):
@@ -294,64 +303,42 @@ def _offsets(d: Mapping[str, Any], key: str, total: int) -> np.ndarray:
     return offsets
 
 
-def _polylines_from(cls: type[Polylines], obj: Any) -> Polylines:
-    d = _as_dict(obj)
-    _header(d, "polylines")
-    coords = _check_array(_require(d, "coords"), "coords", np.dtype(np.float64), 2, 3, None)
-    _finite(coords, "coords")
-    if coords.shape[0] > 2**31 - 1:
-        raise _bad(f"key 'coords' has {coords.shape[0]} rows; polylines allow at most {2**31 - 1}")
+def _polylines_from(d: Mapping[str, Any], crs: str | None, length_unit: str | None) -> Polylines:
+    coords = _coords(d, max_rows=(2**31 - 1, "polylines allow"))
     parts = _offsets(d, "part_offsets", coords.shape[0])
     n_parts = len(parts) - 1
     features = _offsets(d, "feature_offsets", n_parts)
-    closed = _check_array(_require(d, "closed"), "closed", np.dtype(np.bool_), 1, None, n_parts)
-    spans = np.diff(parts.astype(np.int64))
-    for p, (count, ring) in enumerate(zip(spans, closed, strict=True)):
+    closed = _get_array(d, "closed", np.bool_, length=n_parts)
+    for p, (count, ring) in enumerate(zip(np.diff(parts.astype(np.int64)), closed, strict=True)):
         need = 3 if ring else 2
         if int(count) < need:
             noun = "vertex" if int(count) == 1 else "vertices"
-            which = "closed" if ring else "open"
             raise _bad(
-                f"part {p} has {int(count)} {noun}; {which} parts need at least {need}. "
+                f"part {p} has {int(count)} {noun}; {'closed' if ring else 'open'} parts need at least {need}. "
                 "A single point belongs in a PointSet"
             )
-    feature_of_part: list[int] = []
-    for f, (a, b) in enumerate(itertools.pairwise(features)):
-        feature_of_part.extend([f] * (int(b) - int(a)))
+    feature_of_part = [
+        f for f, (a, b) in enumerate(itertools.pairwise(features)) for _ in range(int(b) - int(a))
+    ]
     pieces = [coords[int(a) : int(b)] for a, b in itertools.pairwise(parts)]
-    attributes = _columns_table(
-        _require(d, "columns"), _require(d, "units"), _require(d, "categories"), len(features) - 1
-    )
-    vertex = _columns_table(
-        _require(d, "vertex_columns"),
-        _require(d, "vertex_units"),
-        _require(d, "vertex_categories"),
-        coords.shape[0],
-    )
-    return cls(
+    return Polylines(
         pieces,
         closed=closed.tolist(),
         features=feature_of_part,
-        attributes=attributes,
-        vertex_attributes=vertex,
-        crs=_label(d, "crs"),
-        length_unit=_label(d, "length_unit"),
+        attributes=_columns_table(d, len(features) - 1),
+        vertex_attributes=_columns_table(d, coords.shape[0], "vertex_"),
+        crs=crs,
+        length_unit=length_unit,
     )
 
 
-def _points_from(cls: type[PointSet], obj: Any) -> PointSet:
-    d = _as_dict(obj)
-    _header(d, "point_set")
-    coords = _check_array(_require(d, "coords"), "coords", np.dtype(np.float64), 2, 3, None)
-    _finite(coords, "coords")
-    attributes = _columns_table(
-        _require(d, "columns"), _require(d, "units"), _require(d, "categories"), coords.shape[0]
-    )
-    return cls(coords, attributes, crs=_label(d, "crs"), length_unit=_label(d, "length_unit"))
+def _points_from(d: Mapping[str, Any], crs: str | None, length_unit: str | None) -> PointSet:
+    coords = _coords(d)
+    return PointSet(coords, _columns_table(d, coords.shape[0]), crs=crs, length_unit=length_unit)
 
 
-def _triple(value: Any, key: str, *, positive: bool) -> np.ndarray:
-    array = np.asarray(value, dtype=np.float64)
+def _triple(d: Mapping[str, Any], key: str, *, positive: bool = False) -> np.ndarray:
+    array = np.asarray(_require(d, key), dtype=np.float64)
     if array.shape != (3,) or not np.isfinite(array).all():
         raise _bad(f"key {key!r} must be 3 finite floats")
     if positive and np.any(array <= 0):
@@ -359,140 +346,92 @@ def _triple(value: Any, key: str, *, positive: bool) -> np.ndarray:
     return array
 
 
-def _count(value: Any) -> tuple[int, int, int]:
-    if isinstance(value, np.ndarray):
-        items = value.tolist()
-    else:
-        items = list(value)
-    if len(items) != 3 or any(not _is_int(item) or int(item) < 1 for item in items):
-        raise _bad(f"key 'count' must be 3 integers >= 1, not {value!r}")
-    nx, ny, nz = (int(item) for item in items)
-    if nx * ny * nz > 2**63 - 1:
-        raise _bad("key 'count' has more cells than a signed 64-bit integer holds")
-    return nx, ny, nz
+def _int_triple(value: Any, key: str, upper: int | None, msg: str) -> tuple[int, int, int]:
+    items = value.tolist() if isinstance(value, np.ndarray) else list(value)
+    if len(items) != 3 or any(
+        not _is_int(item) or int(item) < 1 or (upper is not None and int(item) > upper) for item in items
+    ):
+        raise _bad(f"key {key!r} {msg}")
+    return int(items[0]), int(items[1]), int(items[2])
 
 
 def _frame(rotation: np.ndarray) -> np.ndarray:
-    azimuth, dip, rake = (math.radians(float(x)) for x in rotation)
-    sa, ca = math.sin(azimuth), math.cos(azimuth)
-    sd, cd = math.sin(dip), math.cos(dip)
-    sr, cr = math.sin(rake), math.cos(rake)
-    r1 = np.array([[sa, ca, 0.0], [-ca, sa, 0.0], [0.0, 0.0, 1.0]])
-    r2 = np.array([[cd, 0.0, -sd], [0.0, 1.0, 0.0], [sd, 0.0, cd]])
-    r3 = np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
-    aniso = r3 @ r2 @ r1
-    return np.stack((-aniso[1], aniso[0], aniso[2]))
-
-
-def _centroids(
-    origin: np.ndarray,
-    size: np.ndarray,
-    count: tuple[int, int, int],
-    index: np.ndarray,
-    centre: np.ndarray,
-    frame: np.ndarray,
-) -> np.ndarray:
-    nx, ny, _nz = count
-    plane = np.uint64(nx * ny)
-    ix = (index % np.uint64(nx)).astype(np.float64)
-    iy = ((index // np.uint64(nx)) % np.uint64(ny)).astype(np.float64)
-    iz = (index // plane).astype(np.float64)
-    local = np.column_stack(
-        (
-            (ix + centre[:, 0]) * size[0],
-            (iy + centre[:, 1]) * size[1],
-            (iz + centre[:, 2]) * size[2],
-        )
+    rad = np.radians(rotation)
+    (sa, sd, sr), (ca, cd, cr) = np.sin(rad), np.cos(rad)
+    aniso = (
+        np.array([[1.0, 0.0, 0.0], [0.0, cr, sr], [0.0, -sr, cr]])
+        @ np.array([[cd, 0.0, -sd], [0.0, 1.0, 0.0], [sd, 0.0, cd]])
+        @ np.array([[sa, ca, 0.0], [-ca, sa, 0.0], [0.0, 0.0, 1.0]])
     )
-    return origin + local @ frame
+    return np.stack((-aniso[1], aniso[0], aniso[2]))
 
 
 def _check_subgrid(subgrid: Any, offset: np.ndarray, scale: np.ndarray) -> None:
     if subgrid is None:
         return
-    items = subgrid.tolist() if isinstance(subgrid, np.ndarray) else list(subgrid)
-    if len(items) != 3 or any(not _is_int(item) or not 1 <= int(item) <= 2**32 - 1 for item in items):
-        raise _bad("key 'subgrid' must be 3 integers in 1 .. 2**32 - 1, or None")
-    for axis, item in enumerate(items):
-        m = np.float32(int(item))
-        for edge in (
-            (offset[:, axis] - np.float32(0.5) * scale[:, axis]) * m,
-            (offset[:, axis] + np.float32(0.5) * scale[:, axis]) * m,
-        ):
-            nearest = np.rint(edge)
-            if np.any(np.abs(edge - nearest) > np.float32(1e-5)) or np.any((nearest < 0) | (nearest > m)):
-                raise _bad("key 'subgrid' does not match offset and scale")
+    m = np.array(
+        _int_triple(subgrid, "subgrid", 2**32 - 1, "must be 3 integers in 1 .. 2**32 - 1, or None"),
+        dtype=np.float32,
+    )
+    half = np.float32(0.5) * scale
+    for edge in ((offset - half) * m, (offset + half) * m):
+        nearest = np.rint(edge)
+        if np.any(np.abs(edge - nearest) > np.float32(1e-5)) or np.any((nearest < 0) | (nearest > m)):
+            raise _bad("key 'subgrid' does not match offset and scale")
 
 
 def _blocks(d: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     kind = d["kind"]
     _header(d, kind)
-    origin = _triple(_require(d, "origin"), "origin", positive=False)
-    size = _triple(_require(d, "size"), "size", positive=True)
-    count = _count(_require(d, "count"))
-    rotation = _triple(_require(d, "rotation"), "rotation", positive=False)
-    n_parent = count[0] * count[1] * count[2]
-    if kind == "grid":
-        index = np.arange(n_parent, dtype=np.uint64)
-        centre = np.full((n_parent, 3), 0.5, dtype=np.float64)
-        scale = np.ones((n_parent, 3), dtype=np.float64)
+    origin, size, rotation = _triple(d, "origin"), _triple(d, "size", positive=True), _triple(d, "rotation")
+    raw_count = _require(d, "count")
+    nx, ny, nz = _int_triple(raw_count, "count", None, f"must be 3 integers >= 1, not {raw_count!r}")
+    n_parent = nx * ny * nz
+    if n_parent > 2**63 - 1:
+        raise _bad("key 'count' has more cells than a signed 64-bit integer holds")
+    layout = "regular" if kind == "grid" else _require(d, "layout")
+    if layout not in _LAYOUT_NONE:
+        raise _bad(f"key 'layout' must be 'regular', 'masked' or 'subblocked', not {layout!r}")
+    if kind != "grid":
+        none_keys, label = _LAYOUT_NONE[layout]
+        for key in none_keys:
+            if _require(d, key) is not None:
+                raise _bad(f"key {key!r} must be None on {label}")
+    if layout == "subblocked":
+        index = _get_array(d, "parent", np.uint64)
+        _check_sorted_ids(index, n_parent, "key 'parent' must be non-decreasing and address a parent cell")
+        offset = _get_array(d, "offset", np.float32, ndim=2, cols=3, length=len(index))
+        raw_scale = _get_array(d, "scale", np.float32, ndim=2, cols=3, length=len(index))
+        if not np.isfinite(offset).all() or np.any((offset <= 0) | (offset >= 1)):
+            raise _bad("key 'offset' must be finite and inside (0, 1)")
+        if not np.isfinite(raw_scale).all() or np.any((raw_scale <= 0) | (raw_scale > 1)):
+            raise _bad("key 'scale' must be finite and inside (0, 1]")
+        half = np.float32(0.5) * raw_scale
+        if np.any(offset - half < np.float32(-1e-6)) or np.any(offset + half > np.float32(1 + 1e-6)):
+            raise _bad("key 'offset' and 'scale' put a sub-block outside its parent cell")
+        _check_subgrid(_require(d, "subgrid"), offset, raw_scale)
+        centre, scale = offset.astype(np.float64), raw_scale.astype(np.float64)
     else:
-        layout = _require(d, "layout")
-        if layout not in ("regular", "masked", "subblocked"):
-            raise _bad(f"key 'layout' must be 'regular', 'masked' or 'subblocked', not {layout!r}")
-        if layout == "regular":
-            for key in ("index", "parent", "offset", "scale", "subgrid"):
-                if _require(d, key) is not None:
-                    raise _bad(f"key {key!r} must be None on a regular block model")
-            index = np.arange(n_parent, dtype=np.uint64)
-            centre = np.full((n_parent, 3), 0.5, dtype=np.float64)
-            scale = np.ones((n_parent, 3), dtype=np.float64)
-        elif layout == "masked":
-            for key in ("parent", "offset", "scale", "subgrid"):
-                if _require(d, key) is not None:
-                    raise _bad(f"key {key!r} must be None on a masked block model")
-            index = _check_array(_require(d, "index"), "index", np.dtype(np.uint64), 1, None, None)
-            if index.size and (np.any(index[1:] <= index[:-1]) or np.any(index >= np.uint64(n_parent))):
-                raise _bad("key 'index' must be strictly increasing and address a parent cell")
-            centre = np.full((len(index), 3), 0.5, dtype=np.float64)
-            scale = np.ones((len(index), 3), dtype=np.float64)
+        if layout == "masked":
+            index = _get_array(d, "index", np.uint64)
+            _check_sorted_ids(
+                index,
+                n_parent,
+                "key 'index' must be strictly increasing and address a parent cell",
+                strict=True,
+            )
         else:
-            if _require(d, "index") is not None:
-                raise _bad("key 'index' must be None on a sub-blocked model")
-            index = _check_array(_require(d, "parent"), "parent", np.dtype(np.uint64), 1, None, None)
-            if index.size and (np.any(index[1:] < index[:-1]) or np.any(index >= np.uint64(n_parent))):
-                raise _bad("key 'parent' must be non-decreasing and address a parent cell")
-            offset = _check_array(_require(d, "offset"), "offset", np.dtype(np.float32), 2, 3, len(index))
-            raw_scale = _check_array(_require(d, "scale"), "scale", np.dtype(np.float32), 2, 3, len(index))
-            if not np.isfinite(offset).all() or np.any((offset <= 0) | (offset >= 1)):
-                raise _bad("key 'offset' must be finite and inside (0, 1)")
-            if not np.isfinite(raw_scale).all() or np.any((raw_scale <= 0) | (raw_scale > 1)):
-                raise _bad("key 'scale' must be finite and inside (0, 1]")
-            lo = offset - np.float32(0.5) * raw_scale
-            hi = offset + np.float32(0.5) * raw_scale
-            if np.any(lo < np.float32(-1e-6)) or np.any(hi > np.float32(1 + 1e-6)):
-                raise _bad("key 'offset' and 'scale' put a sub-block outside its parent cell")
-            _check_subgrid(_require(d, "subgrid"), offset, raw_scale)
-            centre = offset.astype(np.float64)
-            scale = raw_scale.astype(np.float64)
-    columns = _dict(d, "columns")
-    for name, array in columns.items():
-        _check_array(array, name, None, 1, None, len(index))
-        if array.dtype.kind == "f" and np.isinf(array).any():
-            raise _bad(f"key {name!r} must not contain infinity")
-        if array.dtype.kind not in "fiuUbT" and array.dtype != np.dtype(np.bool_):
-            raise _bad(f"key {name!r} has dtype {array.dtype}, which a column does not use")
-        if array.dtype.kind in "iu" and array.dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
-            raise _bad(f"key {name!r} has dtype {array.dtype}, which a column does not use")
-    _dict(d, "units")
-    _dict(d, "categories")
+            index = np.arange(n_parent, dtype=np.uint64)
+        centre = np.full((len(index), 3), 0.5, dtype=np.float64)
+        scale = np.ones((len(index), 3), dtype=np.float64)
+    _check_columns(d, len(index), check_dtype=True, check_inf=True)
     frame = _frame(rotation)
-    centroids = _centroids(origin, size, count, index, centre, frame)
-    world = scale * size
+    ijk = np.column_stack(
+        (index % np.uint64(nx), (index // np.uint64(nx)) % np.uint64(ny), index // np.uint64(nx * ny))
+    )
+    centroids = origin + ((ijk.astype(np.float64) + centre) * size) @ frame
     axes = np.ascontiguousarray(frame.T)
-    if np.array_equal(axes, np.eye(3)):
-        axes = None
-    return centroids, world, axes
+    return centroids, scale * size, None if np.array_equal(axes, np.eye(3)) else axes
 
 
 def _fractions(mesh: Mesh, spec: Mapping[str, Any]) -> np.ndarray:
@@ -500,19 +439,13 @@ def _fractions(mesh: Mesh, spec: Mapping[str, Any]) -> np.ndarray:
     n = len(centroids)
     if n == 0:
         return np.zeros(0, dtype=np.float64)
-    order = np.arange(n)
-    if n > 1:
-        keys = np.ascontiguousarray(world).view(np.uint8).reshape(n, -1)
-        order = np.lexsort(tuple(keys[:, k] for k in range(keys.shape[1])))
+    keys = np.ascontiguousarray(world).view(np.uint8).reshape(n, -1)
+    order = np.lexsort(keys.T) if n > 1 else np.arange(n)
+    sorted_w = world[order]
+    splits = np.flatnonzero(np.any(sorted_w[1:] != sorted_w[:-1], axis=1)) + 1
     out = np.empty(n, dtype=np.float64)
-    start = 0
-    while start < n:
-        end = start + 1
-        while end < n and np.array_equal(world[order[end]], world[order[start]]):
-            end += 1
-        chosen = order[start:end]
+    for chosen in np.split(order, splits):
         out[chosen] = _array_block_fraction(mesh, centroids[chosen], world[chosen[0]], rotation=axes)
-        start = end
     return out
 
 
@@ -581,89 +514,67 @@ def _sequence_str(value: Any, key: str, *, distinct: bool) -> list[str]:
         items = list(value)
     else:
         raise _bad(f"key {key!r} must be a sequence of strings")
-    if any(not isinstance(item, str) or item == "" for item in items):
+    if not _all_nonempty_str(items):
         raise _bad(f"key {key!r} must be non-empty strings")
     if distinct and len(set(items)) != len(items):
         raise _bad(f"key {key!r} has a repeated id")
     return items
 
 
+def _hole_table(spec: Any, key: str, cols: tuple[str, ...]) -> tuple[np.ndarray, list[np.ndarray]] | None:
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise _bad(f"key {key!r} must be a dict or None")
+    hole = _get_array(spec, "hole_index", np.int32)
+    return hole, [_get_array(spec, c, np.float64, length=len(hole), finite=True) for c in cols]
+
+
 def _check_survey(survey: Any, holes: int) -> None:
-    if survey is None:
+    parsed = _hole_table(survey, "survey", ("depth", "azimuth", "dip"))
+    if parsed is None:
         return
-    if not isinstance(survey, dict):
-        raise _bad("key 'survey' must be a dict or None")
-    hole = _check_array(_require(survey, "hole_index"), "hole_index", np.dtype(np.int32), 1, None, None)
-    depth = _check_array(_require(survey, "depth"), "depth", np.dtype(np.float64), 1, None, len(hole))
-    azimuth = _check_array(_require(survey, "azimuth"), "azimuth", np.dtype(np.float64), 1, None, len(hole))
-    dip = _check_array(_require(survey, "dip"), "dip", np.dtype(np.float64), 1, None, len(hole))
-    if len(hole) and (np.any((hole < 0) | (hole >= holes)) or np.any(hole[1:] < hole[:-1])):
-        raise _bad("key 'hole_index' must be sorted and address a hole")
-    _finite(depth, "depth")
-    _finite(azimuth, "azimuth")
-    _finite(dip, "dip")
+    hole, (depth, azimuth, dip) = parsed
+    _check_sorted_ids(hole, holes, "key 'hole_index' must be sorted and address a hole")
     if np.any(depth < 0) or np.any((azimuth < 0) | (azimuth >= 360)) or np.any((dip < -90) | (dip > 90)):
         raise _bad("key 'survey' has a depth, azimuth or dip outside its range")
-    for start in range(holes):
-        rows = hole == start
-        taken = depth[rows]
-        if len(taken) > 1 and np.any(np.diff(taken) <= 0):
-            raise _bad("key 'depth' must be strictly increasing inside a hole")
+    if np.any((hole[1:] == hole[:-1]) & (depth[1:] <= depth[:-1])):
+        raise _bad("key 'depth' must be strictly increasing inside a hole")
 
 
 def _check_intervals(spec: Any, holes: int, key: str) -> None:
-    if spec is None:
+    parsed = _hole_table(spec, key, ("from_depth", "to_depth"))
+    if parsed is None:
         return
-    if not isinstance(spec, dict):
-        raise _bad(f"key {key!r} must be a dict or None")
-    hole = _check_array(_require(spec, "hole_index"), "hole_index", np.dtype(np.int32), 1, None, None)
-    start = _check_array(_require(spec, "from_depth"), "from_depth", np.dtype(np.float64), 1, None, len(hole))
-    end = _check_array(_require(spec, "to_depth"), "to_depth", np.dtype(np.float64), 1, None, len(hole))
-    _dict(spec, "units")
-    _dict(spec, "categories")
-    columns = _dict(spec, "columns")
-    for name, array in columns.items():
-        _check_array(array, name, None, 1, None, len(hole))
-        if array.dtype.kind == "f" and np.isinf(array).any():
-            raise _bad(f"key {name!r} must not contain infinity")
-    if len(hole) == 0:
+    hole, (start, end) = parsed
+    _check_columns(spec, len(hole), check_inf=True)
+    if not hole.size:
         return
-    if np.any((hole < 0) | (hole >= holes)) or np.any(hole[1:] < hole[:-1]):
-        raise _bad(f"key {key!r} hole_index must be sorted and address a hole")
-    _finite(start, "from_depth")
-    _finite(end, "to_depth")
+    _check_sorted_ids(hole, holes, f"key {key!r} hole_index must be sorted and address a hole")
     if np.any(start < 0) or np.any(end <= start):
         raise _bad(f"key {key!r} needs 0 <= from_depth < to_depth")
-    for h in range(holes):
-        rows = np.flatnonzero(hole == h)
-        if len(rows) > 1 and np.any(start[rows[1:]] < end[rows[:-1]] - 1e-9):
-            raise _bad(f"key {key!r} has overlapping intervals")
+    if np.any((hole[1:] == hole[:-1]) & (start[1:] < end[:-1] - 1e-9)):
+        raise _bad(f"key {key!r} has overlapping intervals")
 
 
 def _drillholes(d: Mapping[str, Any]) -> list[tuple[int, np.ndarray, np.ndarray]]:
     _header(d, "drillholes")
     holes = _sequence_str(_require(d, "holes"), "holes", distinct=True)
-    _check_array(_require(d, "coords"), "coords", np.dtype(np.float64), 2, 3, len(holes))
-    _finite(d["coords"], "coords")
-    for name, array in _dict(d, "columns").items():
-        _check_array(array, name, None, 1, None, len(holes))
-    _dict(d, "units")
-    _dict(d, "categories")
-    _check_survey(_require(d, "survey"), len(holes))
-    _check_intervals(_require(d, "intervals"), len(holes), "intervals")
-    tables = _dict(d, "tables")
-    for name, table in tables.items():
-        _check_intervals(table, len(holes), name)
+    n_holes = len(holes)
+    _coords(d, length=n_holes)
+    _check_columns(d, n_holes)
+    _check_survey(_require(d, "survey"), n_holes)
+    _check_intervals(_require(d, "intervals"), n_holes, "intervals")
+    for name, table in _dict(d, "tables").items():
+        _check_intervals(table, n_holes, name)
     method = _require(d, "method")
     if method not in ("minimum_curvature", "tangential", "balanced_tangential"):
         raise _bad(f"key 'method' must name a desurvey method, not {method!r}")
-    path = _check_array(_require(d, "path_coords"), "path_coords", np.dtype(np.float64), 2, 3, None)
-    depth = _check_array(_require(d, "path_depths"), "path_depths", np.dtype(np.float64), 1, None, len(path))
+    path = _coords(d, "path_coords")
+    depth = _get_array(d, "path_depths", np.float64, length=len(path), finite=True)
     offsets = _offsets(d, "path_offsets", len(path))
-    if len(offsets) != len(holes) + 1:
+    if len(offsets) != n_holes + 1:
         raise _bad("key 'path_offsets' must have one entry more than holes")
-    _finite(path, "path_coords")
-    _finite(depth, "path_depths")
     runs = []
     for h, (a, b) in enumerate(itertools.pairwise(offsets)):
         a, b = int(a), int(b)
@@ -678,26 +589,14 @@ def _drillholes(d: Mapping[str, Any]) -> list[tuple[int, np.ndarray, np.ndarray]
 
 def _runs_table(parts: list[tuple[int, Table]]) -> Table:
     if not parts:
-        return Table(
-            {
-                "from": np.zeros(0),
-                "to": np.zeros(0),
-                "inside": np.zeros(0, dtype=bool),
-                "entry_face": np.zeros(0, dtype=np.int64),
-                "exit_face": np.zeros(0, dtype=np.int64),
-                "hole_index": np.zeros(0, dtype=np.int64),
-            }
-        )
-    rows: dict[str, list[Any]] = {
-        name: [] for name in ("from", "to", "inside", "entry_face", "exit_face", "hole_index")
-    }
+        return Table({name: np.zeros(0, dtype=dtype) for name, dtype in _RUN_DTYPES.items()})
+    rows: dict[str, list[Any]] = {name: [] for name in _RUN_DTYPES}
     for hole, iv in parts:
-        rows["from"].extend(iv["from"].tolist())
-        rows["to"].extend(iv["to"].tolist())
+        for name in ("from", "to"):
+            rows[name].extend(iv[name].tolist())
         rows["inside"].extend(bool(v) for v in iv["inside"].tolist())
         for name in ("entry_face", "exit_face"):
-            mask = iv.mask(name)
-            rows[name].extend(int(v) if ok else None for v, ok in zip(iv[name], mask, strict=True))
+            rows[name].extend(int(v) if ok else None for v, ok in zip(iv[name], iv.mask(name), strict=True))
         rows["hole_index"].extend([hole] * len(iv))
     return Table(rows)
 
@@ -757,27 +656,6 @@ def trace_intervals(self: Mesh, trace: Any, depths: Any = None) -> Table:
     return _array_trace_intervals(self, trace, depths)
 
 
-def _from_table(obj: Any) -> Table:
-    return _table_from(obj)
-
-
-def _from_mesh(obj: Any) -> Mesh:
-    return _mesh_from(Mesh, obj)
-
-
-def _from_polylines(obj: Any) -> Polylines:
-    return _polylines_from(Polylines, obj)
-
-
-def _from_points(obj: Any) -> PointSet:
-    return _points_from(PointSet, obj)
-
-
-_from_table.__name__ = "from_minetypes"
-_from_mesh.__name__ = "from_minetypes"
-_from_polylines.__name__ = "from_minetypes"
-_from_points.__name__ = "from_minetypes"
-
 _FROM_DOC = """\
 Build this object from a protocol dict or from an object with ``__minetypes__``.
 
@@ -812,6 +690,16 @@ Examples
 """
 
 
+def _make_from_minetypes(cls: type, kind: str, build: Any) -> staticmethod:
+    def from_minetypes(obj: Any) -> Any:
+        d = _as_dict(obj)
+        return build(d, *_header(d, kind))
+
+    from_minetypes.__qualname__ = f"{cls.__name__}.from_minetypes"
+    from_minetypes.__doc__ = _FROM_DOC.format(kind=cls.__name__)
+    return staticmethod(from_minetypes)
+
+
 def install() -> None:
     global _array_block_fraction, _array_trace_intervals
     if _array_block_fraction is not None:
@@ -820,15 +708,13 @@ def install() -> None:
     _array_trace_intervals = Mesh.trace_intervals
     Mesh.block_fraction = block_fraction
     Mesh.trace_intervals = trace_intervals
-    for cls, func, kind in (
-        (Table, _from_table, "Table"),
-        (Mesh, _from_mesh, "Mesh"),
-        (Polylines, _from_polylines, "Polylines"),
-        (PointSet, _from_points, "PointSet"),
+    for cls, kind, build in (
+        (Table, "table", _table_from),
+        (Mesh, "mesh", _mesh_from),
+        (Polylines, "polylines", _polylines_from),
+        (PointSet, "point_set", _points_from),
     ):
-        func.__doc__ = _FROM_DOC.format(kind=kind)
-        func.__qualname__ = f"{kind}.from_minetypes"
-        cls.from_minetypes = staticmethod(func)
+        cls.from_minetypes = _make_from_minetypes(cls, kind, build)
 
     def __arrow_c_stream__(self: Table, requested_schema: Any = None) -> Any:
         """Arrow C stream of this table; nulls stay null. Needs pyarrow.

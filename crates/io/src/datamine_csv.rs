@@ -5,8 +5,10 @@ use std::path::Path;
 
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
-use crate::dxf::decode_text;
-use crate::vtk::fmt_f64;
+use crate::common::{
+    SKIP_HINT, decode_text, f64_to_i64, fits_exact_f64, fmt_at, fmt_err, fmt_f64, invalid,
+    unsupported_column,
+};
 use crate::{Data, WriteOptions};
 
 const NULL: f64 = -1.0e30;
@@ -44,12 +46,8 @@ fn field_of(raw: &str) -> Field {
 /// Records with their first line number; delimiters and line breaks inside
 /// quotes are field data. Blank records are skipped.
 fn records(text: &str, d: char, file: &str) -> Result<Vec<(u64, Vec<Field>)>> {
-    let mut out = Vec::new();
-    let mut fields: Vec<Field> = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut line = 1u64;
-    let mut start = 1u64;
+    let (mut out, mut fields, mut cur) = (Vec::new(), Vec::new(), String::new());
+    let (mut quoted, mut line, mut start) = (false, 1u64, 1u64);
     let mut end_record = |fields: &mut Vec<Field>, cur: &mut String, start: u64| {
         if cur.ends_with('\r') {
             cur.pop();
@@ -80,10 +78,7 @@ fn records(text: &str, d: char, file: &str) -> Result<Vec<(u64, Vec<Field>)>> {
         }
     }
     if quoted {
-        return Err(Error::format_at(
-            start,
-            format!("{file} has a quote that is never closed"),
-        ));
+        return Err(fmt_at!(start, "{file} has a quote that is never closed"));
     }
     end_record(&mut fields, &mut cur, start);
     Ok(out)
@@ -104,32 +99,25 @@ impl Csv {
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let delim = sniff(text);
         let mut lines = records(text, delim, file)?.into_iter();
-        let (_, mut header) = lines
-            .next()
-            .ok_or_else(|| Error::format(format!("{file} is empty")))?;
+        let (_, mut header) = lines.next().ok_or_else(|| fmt_err!("{file} is empty"))?;
         while header.last().is_some_and(|(h, q)| h.is_empty() && !q) {
             header.pop();
         }
         let header: Vec<String> = header.into_iter().map(|(h, _)| h).collect();
-        let mut quoted = vec![false; header.len()];
-        let mut rows = Vec::new();
+        let (mut quoted, mut rows) = (vec![false; header.len()], Vec::new());
         for (n, mut f) in lines {
             while f.len() > header.len() && f.last().is_some_and(|(s, q)| s.is_empty() && !q) {
                 f.pop();
             }
             if f.len() != header.len() {
-                return Err(Error::format_at(
+                return Err(fmt_at!(
                     n,
-                    format!(
-                        "{file} row has {} fields, header has {}",
-                        f.len(),
-                        header.len()
-                    ),
+                    "{file} row has {} fields, header has {}",
+                    f.len(),
+                    header.len()
                 ));
             }
-            for (q, (_, fq)) in quoted.iter_mut().zip(&f) {
-                *q |= fq;
-            }
+            quoted.iter_mut().zip(&f).for_each(|(q, (_, fq))| *q |= fq);
             rows.push((n, f.into_iter().map(|(s, _)| s).collect()));
         }
         Ok(Csv {
@@ -150,19 +138,19 @@ impl Csv {
 
     fn need(&self, name: &str) -> Result<usize> {
         self.col(&[name]).ok_or_else(|| {
-            Error::format(format!(
+            fmt_err!(
                 "{} has no {name} column; columns are {:?}",
-                self.file, self.header
-            ))
+                self.file,
+                self.header
+            )
         })
     }
 
     fn num(&self, s: &str) -> Option<f64> {
         let s = s.trim();
         if s.is_empty() {
-            return None;
-        }
-        if self.delim == ';' {
+            None
+        } else if self.delim == ';' {
             s.replace(',', ".").parse().ok()
         } else {
             s.parse().ok()
@@ -183,29 +171,32 @@ impl Csv {
     fn value(&self, line: u64, row: &[String], c: usize) -> Result<f64> {
         match self.num(&row[c]) {
             Some(v) if v != NULL && v.is_finite() => Ok(v),
-            Some(v) if v != NULL => Err(Error::format_at(
+            Some(v) if v != NULL => Err(fmt_at!(
                 line,
-                format!("{} {} {v} is not finite", self.file, self.header[c]),
+                "{} {} {v} is not finite",
+                self.file,
+                self.header[c]
             )),
-            _ => Err(Error::format_at(
+            _ => Err(fmt_at!(
                 line,
-                format!(
-                    "{} {} {:?} is not a number",
-                    self.file, self.header[c], row[c]
-                ),
+                "{} {} {:?} is not a number",
+                self.file,
+                self.header[c],
+                row[c]
             )),
         }
     }
 
     fn id(&self, line: u64, row: &[String], c: usize) -> Result<i64> {
         let v = self.value(line, row, c)?;
-        if v.fract() != 0.0 || v.abs() >= 9.0e15 {
-            return Err(Error::format_at(
+        f64_to_i64(v).ok_or_else(|| {
+            fmt_at!(
                 line,
-                format!("{} {} {v} is not an integer", self.file, self.header[c]),
-            ));
-        }
-        Ok(v as i64)
+                "{} {} {v} is not an integer",
+                self.file,
+                self.header[c]
+            )
+        })
     }
 
     /// Extra columns: Float64 when no value is quoted and every non-empty value
@@ -217,29 +208,28 @@ impl Csv {
                 continue;
             }
             let raw: Vec<&str> = self.rows.iter().map(|(_, r)| r[c].as_str()).collect();
-            let nums: Option<Vec<Option<f64>>> = if self.quoted[c] {
-                None
-            } else {
-                raw.iter()
-                    .map(|s| {
-                        if s.is_empty() {
-                            Some(None)
-                        } else {
-                            self.num(s).map(|v| (v != NULL).then_some(v))
-                        }
-                    })
-                    .collect()
-            };
-            let valid: Vec<bool>;
-            let col = match nums {
-                Some(v) => {
-                    valid = v.iter().map(Option::is_some).collect();
-                    Column::f64(v.iter().map(|x| x.unwrap_or(f64::NAN)).collect())
-                }
-                None => {
-                    valid = raw.iter().map(|s| !s.is_empty()).collect();
-                    Column::utf8(raw.iter().map(|s| s.to_string()).collect())
-                }
+            let nums: Option<Vec<Option<f64>>> = (!self.quoted[c])
+                .then(|| {
+                    raw.iter()
+                        .map(|s| {
+                            if s.is_empty() {
+                                Some(None)
+                            } else {
+                                self.num(s).map(|v| (v != NULL).then_some(v))
+                            }
+                        })
+                        .collect()
+                })
+                .flatten();
+            let (col, valid): (Column, Vec<bool>) = match nums {
+                Some(v) => (
+                    Column::f64(v.iter().map(|x| x.unwrap_or(f64::NAN)).collect()),
+                    v.iter().map(Option::is_some).collect(),
+                ),
+                None => (
+                    Column::utf8(raw.iter().map(|s| s.to_string()).collect()),
+                    raw.iter().map(|s| !s.is_empty()).collect(),
+                ),
             };
             let col = if valid.iter().all(|&v| v) {
                 col
@@ -260,16 +250,14 @@ pub fn read(pt: &[u8], tr: &[u8]) -> Result<Data> {
 /// As [`read`]; with `paths = Some((pt, tr))` a format error names the file of
 /// the pair that holds it.
 pub(crate) fn read_pair(pt: &[u8], tr: &[u8], paths: Option<(&Path, &Path)>) -> Result<Data> {
-    let in_pt = |e: Error| match paths {
-        Some((p, _)) => e.with_path(p),
+    let at = |p: Option<&Path>, e: Error| match p {
+        Some(p) => e.with_path(p),
         None => e,
     };
-    let in_tr = |e: Error| match paths {
-        Some((_, t)) => e.with_path(t),
-        None => e,
-    };
-    let (vertices, index, vertex_table) = read_points(pt).map_err(in_pt)?;
-    let (triangles, face_table) = read_triangles(tr, &index).map_err(in_tr)?;
+    let (vertices, index, vertex_table) =
+        read_points(pt).map_err(|e| at(paths.map(|(p, _)| p), e))?;
+    let (triangles, face_table) =
+        read_triangles(tr, &index).map_err(|e| at(paths.map(|(_, t)| t), e))?;
     let mesh = Mesh::new(vertices, triangles)?.with_attributes(vertex_table, face_table)?;
     Ok(Data {
         mesh: Some(mesh),
@@ -284,7 +272,7 @@ fn read_points(pt: &[u8]) -> Result<Points> {
     let cols = [p.need("XP")?, p.need("YP")?, p.need("ZP")?, p.need("PID")?];
     p.skip_type_row(cols[0]);
     let mut vertices = Vec::with_capacity(p.rows.len());
-    let mut index: HashMap<i64, u32> = HashMap::with_capacity(p.rows.len());
+    let mut index = HashMap::with_capacity(p.rows.len());
     for (k, (line, row)) in p.rows.iter().enumerate() {
         let xyz = [
             p.value(*line, row, cols[0])?,
@@ -293,10 +281,7 @@ fn read_points(pt: &[u8]) -> Result<Points> {
         ];
         let pid = p.id(*line, row, cols[3])?;
         if index.insert(pid, k as u32).is_some() {
-            return Err(Error::format_at(
-                *line,
-                format!("duplicate PID {pid} in _pt.csv"),
-            ));
+            return Err(fmt_at!(*line, "duplicate PID {pid} in _pt.csv"));
         }
         vertices.push(xyz);
     }
@@ -314,12 +299,9 @@ fn read_triangles(tr: &[u8], index: &HashMap<i64, u32>) -> Result<(Vec<[u32; 3]>
         let mut tri = [0u32; 3];
         for (k, &c) in tcols.iter().enumerate() {
             let pid = t.id(*line, row, c)?;
-            tri[k] = *index.get(&pid).ok_or_else(|| {
-                Error::format_at(
-                    *line,
-                    format!("_tr.csv uses PID {pid}, missing from _pt.csv"),
-                )
-            })?;
+            tri[k] = *index
+                .get(&pid)
+                .ok_or_else(|| fmt_at!(*line, "_tr.csv uses PID {pid}, missing from _pt.csv"))?;
         }
         triangles.push(tri);
     }
@@ -346,39 +328,54 @@ fn cell(col: &Column, i: usize) -> String {
     }
 }
 
-fn header(fixed: &[&str], t: &Table, reserved: &[&str], what: &str) -> Result<String> {
-    let mut h: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
-    for name in t.names() {
-        if name.is_empty() || reserved.iter().any(|r| r.eq_ignore_ascii_case(name)) {
-            return Err(Error::invalid(format!(
-                "{what} column {name:?} clashes with a datamine field"
-            )));
-        }
-        h.push(field(name));
-    }
-    Ok(h.join(","))
-}
-
 /// `t` without the Int64 columns that a double cannot hold exactly, or an error
 /// naming the first one unless `skip_unsupported_columns` is set.
 fn storable(t: &Table, what: &str, opts: &WriteOptions) -> Result<Table> {
     let mut out = t.clone();
     for (name, col) in t.names().iter().zip(t.columns()) {
-        let ColumnData::Int64(v) = &col.data else {
-            continue;
-        };
-        let exact = (0..v.len()).all(|i| !col.is_valid(i) || v[i].unsigned_abs() <= 1 << 53);
-        if exact {
-            continue;
+        if let ColumnData::Int64(v) = &col.data
+            && !fits_exact_f64(col, v)
+        {
+            unsupported_column(
+                "datamine csv",
+                what,
+                name,
+                &format!(
+                    ": datamine numbers are doubles, and values beyond 2^53 do not fit a double exactly{SKIP_HINT}"
+                ),
+                opts,
+            )?;
+            out = out.without_column(name);
         }
-        if !opts.skip_unsupported_columns {
-            return Err(Error::Unsupported(format!(
-                "datamine csv cannot store {what} column {name:?}: datamine numbers are doubles, and values beyond 2^53 do not fit a double exactly; set skip_unsupported_columns to drop it"
-            )));
-        }
-        out = out.without_column(name);
     }
     Ok(out)
+}
+
+fn write_csv(
+    fixed: &[&str],
+    table: &Table,
+    what: &str,
+    rows: usize,
+    mut prefix: impl FnMut(usize) -> Vec<String>,
+) -> Result<Vec<u8>> {
+    let mut h: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
+    for name in table.names() {
+        if name.is_empty() || fixed.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+            return Err(invalid!(
+                "{what} column {name:?} clashes with a datamine field"
+            ));
+        }
+        h.push(field(name));
+    }
+    let mut out = h.join(",");
+    out.push('\n');
+    for i in 0..rows {
+        let mut row = prefix(i);
+        row.extend(table.columns().iter().map(|c| cell(c, i)));
+        out.push_str(&row.join(","));
+        out.push('\n');
+    }
+    Ok(out.into_bytes())
 }
 
 /// Writes the `(pt, tr)` pair. PIDs are 1-based in vertex order.
@@ -392,33 +389,39 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<(Vec<u8>, Vec<u8>)> {
         .mesh
         .as_ref()
         .ok_or_else(|| Error::Unsupported("a datamine wireframe pair needs a mesh".into()))?;
-    let vt = &storable(mesh.vertex_attributes(), "vertex", opts)?;
-    let ft = &storable(mesh.face_attributes(), "face", opts)?;
-    let mut reserved = vec!["XP", "YP", "ZP", "PID"];
-    let mut pt = header(&["XP", "YP", "ZP", "PID"], vt, &reserved, "vertex")?;
-    pt.push('\n');
-    for (i, v) in mesh.vertices().iter().enumerate() {
-        let mut row = vec![
-            fmt_f64(v[0]),
-            fmt_f64(v[1]),
-            fmt_f64(v[2]),
-            (i + 1).to_string(),
-        ];
-        row.extend(vt.columns().iter().map(|c| cell(c, i)));
-        pt.push_str(&row.join(","));
-        pt.push('\n');
-    }
-    reserved = vec!["TRIANGLE", "PID1", "PID2", "PID3"];
-    let mut tr = header(&["TRIANGLE", "PID1", "PID2", "PID3"], ft, &reserved, "face")?;
-    tr.push('\n');
-    for (i, t) in mesh.triangles().iter().enumerate() {
-        let mut row = vec![(i + 1).to_string()];
-        row.extend(t.iter().map(|&k| (k + 1).to_string()));
-        row.extend(ft.columns().iter().map(|c| cell(c, i)));
-        tr.push_str(&row.join(","));
-        tr.push('\n');
-    }
-    Ok((pt.into_bytes(), tr.into_bytes()))
+    let vt = storable(mesh.vertex_attributes(), "vertex", opts)?;
+    let ft = storable(mesh.face_attributes(), "face", opts)?;
+    let pt = write_csv(
+        &["XP", "YP", "ZP", "PID"],
+        &vt,
+        "vertex",
+        mesh.n_vertices(),
+        |i| {
+            let v = mesh.vertices()[i];
+            vec![
+                fmt_f64(v[0]),
+                fmt_f64(v[1]),
+                fmt_f64(v[2]),
+                (i + 1).to_string(),
+            ]
+        },
+    )?;
+    let tr = write_csv(
+        &["TRIANGLE", "PID1", "PID2", "PID3"],
+        &ft,
+        "face",
+        mesh.n_faces(),
+        |i| {
+            let t = mesh.triangles()[i];
+            vec![
+                (i + 1).to_string(),
+                (t[0] + 1).to_string(),
+                (t[1] + 1).to_string(),
+                (t[2] + 1).to_string(),
+            ]
+        },
+    )?;
+    Ok((pt, tr))
 }
 
 #[cfg(test)]

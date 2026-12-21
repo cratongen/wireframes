@@ -1,14 +1,11 @@
 use std::collections::HashSet;
 
 use wireframes_boolean::slice_by_plane;
-use wireframes_core::{Column, Error, Mesh, Polylines, Result, Table};
-
-fn bits(p: [f64; 3]) -> [u64; 3] {
-    p.map(|x| (x + 0.0).to_bits())
-}
+use wireframes_core::tolerance::key3;
+use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
 fn segment(a: [f64; 3], b: [f64; 3]) -> [[u64; 3]; 2] {
-    let (a, b) = (bits(a), bits(b));
+    let (a, b) = (key3(a), key3(b));
     if a < b { [a, b] } else { [b, a] }
 }
 
@@ -81,19 +78,13 @@ pub fn contours(surface: &Mesh, levels: &[f64]) -> Result<Polylines> {
         }
     }
     let lines = Polylines::concat(&out.iter().collect::<Vec<_>>())?;
-    let mut attrs = Table::new(lines.len());
-    for name in lines.attributes().names() {
-        let mut c = lines.attributes().column(name).expect("listed").clone();
-        if c.valid.as_ref().is_some_and(|v| v.iter().all(|&x| x)) {
-            c.valid = None;
-        }
-        attrs = attrs.with_column(name, c)?;
-    }
+    let attrs = lines.attributes();
     let elevation = attrs
         .column("offset")
         .expect("slice_by_plane writes offset")
         .clone();
     let attrs = attrs
+        .clone()
         .without_column("offset")
         .with_column("elevation", elevation)?;
     lines.with_attributes(attrs)

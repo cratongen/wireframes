@@ -5,9 +5,10 @@ use std::io::Write;
 
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
-use crate::common::polygon_groups;
-use crate::obj::push_f64;
-use crate::ply::F64_EXACT_INT;
+use crate::common::{
+    FromBytes, PolygonFan, SKIP_HINT, Scanner, fits_exact_f64, lossy, mesh_only, tris_and_quads,
+    unsup, unsupported_column,
+};
 use crate::{Data, WriteOptions};
 
 /// Nodes of each Gmsh element type up to fourth order; type 0 does not exist.
@@ -36,84 +37,46 @@ fn dimension(kind: i64) -> usize {
 }
 
 struct Cursor<'a> {
-    b: &'a [u8],
-    at: usize,
+    s: Scanner<'a>,
     binary: bool,
 }
 
 impl<'a> Cursor<'a> {
     fn fail(&self, message: impl Into<String>) -> Error {
         if self.binary {
-            Error::format(format!("byte {}: {}", self.at, message.into()))
+            Error::format(format!("byte {}: {}", self.s.pos, message.into()))
         } else {
-            let line = self.b[..self.at].iter().filter(|&&c| c == b'\n').count() as u64 + 1;
-            Error::format_at(line, message)
-        }
-    }
-
-    fn skip_space(&mut self) {
-        while self.b.get(self.at).is_some_and(u8::is_ascii_whitespace) {
-            self.at += 1;
+            Error::format_at(self.s.line, message)
         }
     }
 
     /// The next non-blank line, trimmed.
     fn line(&mut self) -> Option<&'a [u8]> {
-        self.skip_space();
-        if self.at == self.b.len() {
-            return None;
-        }
-        Some(self.rest_of_line())
-    }
-
-    fn rest_of_line(&mut self) -> &'a [u8] {
-        let start = self.at;
-        while self.b.get(self.at).is_some_and(|&c| c != b'\n') {
-            self.at += 1;
-        }
-        let rest = self.b[start..self.at].trim_ascii();
-        self.at = (self.at + 1).min(self.b.len());
-        rest
+        self.s.skip_ws();
+        (self.s.pos < self.s.b.len()).then(|| self.s.rest_of_line(true))
     }
 
     /// A whitespace-separated text token, in both ASCII and binary files.
     fn text<T: std::str::FromStr>(&mut self, what: &str) -> Result<T> {
-        self.skip_space();
-        let start = self.at;
-        while self
-            .b
-            .get(self.at)
-            .is_some_and(|c| !c.is_ascii_whitespace())
-        {
-            self.at += 1;
-        }
-        if start == self.at {
-            return Err(self.fail(format!("file ends before {what}")));
-        }
-        let tok = &self.b[start..self.at];
+        let tok = self
+            .s
+            .next_token()
+            .ok_or_else(|| self.fail(format!("file ends before {what}")))?;
         std::str::from_utf8(tok)
             .ok()
             .and_then(|t| t.parse().ok())
-            .ok_or_else(|| {
-                self.fail(format!(
-                    "expected {what}, found {:?}",
-                    String::from_utf8_lossy(tok)
-                ))
-            })
+            .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
     }
 
-    fn take<const N: usize>(&mut self, what: &str) -> Result<[u8; N]> {
-        let Some(b) = self.b.get(self.at..self.at + N) else {
-            return Err(self.fail(format!("file ends before {what}")));
-        };
-        self.at += N;
-        Ok(b.try_into().expect("N bytes"))
+    fn bin<T: FromBytes>(&mut self, what: &str) -> Result<T> {
+        self.s
+            .read_le()
+            .ok_or_else(|| self.fail(format!("file ends before {what}")))
     }
 
-    /// An 8-byte unsigned size in binary files.
-    fn size(&mut self, what: &str) -> Result<u64> {
+    fn val<T: FromBytes + std::str::FromStr>(&mut self, what: &str) -> Result<T> {
         if self.binary {
-            Ok(u64::from_le_bytes(self.take(what)?))
+            self.bin(what)
         } else {
             self.text(what)
         }
@@ -122,22 +85,23 @@ impl<'a> Cursor<'a> {
     /// A 4-byte signed int in binary files.
     fn int(&mut self, what: &str) -> Result<i64> {
         if self.binary {
-            Ok(i32::from_le_bytes(self.take(what)?).into())
+            self.bin::<i32>(what).map(i64::from)
         } else {
             self.text(what)
         }
     }
 
-    fn double(&mut self, what: &str) -> Result<f64> {
-        if self.binary {
-            Ok(f64::from_le_bytes(self.take(what)?))
-        } else {
-            self.text(what)
-        }
+    fn pos_tag(&mut self, what: &str) -> Result<u64> {
+        let t = self.int(what)?;
+        u64::try_from(t).map_err(|_| self.fail(format!("tag {t} is negative")))
+    }
+
+    fn xyz(&mut self) -> Result<[f64; 3]> {
+        Ok([self.val("x")?, self.val("y")?, self.val("z")?])
     }
 
     fn count(&mut self, what: &str) -> Result<usize> {
-        let n = self.size(what)?;
+        let n: u64 = self.val(what)?;
         usize::try_from(n).map_err(|_| self.fail(format!("{what} {n} is too large")))
     }
 
@@ -165,14 +129,32 @@ impl Fields {
             None => self.columns.push((name, values, valid)),
         }
     }
+
+    fn add_to_table(
+        self,
+        mut table: Table,
+        reserved: &[&str],
+        warnings: &mut Vec<String>,
+    ) -> Result<Table> {
+        for (name, values, valid) in self.columns {
+            if reserved.contains(&name.as_str()) {
+                warnings.push(format!(
+                    "skipped element data {name:?}, which would replace the face column of that name"
+                ));
+                continue;
+            }
+            table = table.with_column(&name, Column::f64(values).with_valid(valid)?)?;
+        }
+        Ok(table)
+    }
 }
 
-/// Reads one data section; `row(tag)` is the row a tag's values go to.
+/// Reads one data section; `rows_by_tag` maps tag to row index.
 fn read_data(
     c: &mut Cursor,
     fields: &mut Fields,
     rows: usize,
-    row: impl Fn(u64) -> Option<usize>,
+    rows_by_tag: &HashMap<u64, u32>,
 ) -> Result<()> {
     let strings: usize = c.text("the number of string tags")?;
     let mut name = "data".to_string();
@@ -184,36 +166,34 @@ fn read_data(
             name = unquote(line);
         }
     }
-    let reals: usize = c.text("the number of real tags")?;
-    for _ in 0..reals {
+    for _ in 0..c.text::<usize>("the number of real tags")? {
         c.text::<f64>("a real tag")?;
     }
-    let ints: usize = c.text("the number of integer tags")?;
-    let ints = (0..ints)
+    let ints = (0..c.text::<usize>("the number of integer tags")?)
         .map(|_| c.text::<i64>("an integer tag"))
         .collect::<Result<Vec<_>>>()?;
     let components = ints.get(1).copied().unwrap_or(1);
     let count = ints.get(2).copied().unwrap_or(0);
     if !(1..=9).contains(&components) {
-        return Err(Error::Unsupported(format!(
+        return Err(unsup!(
             "msh data {name:?} has {components} components; from 1 to 9 are read"
-        )));
+        ));
     }
     let count =
         usize::try_from(count).map_err(|_| c.fail(format!("data {name:?} has {count} values")))?;
     if c.binary {
-        c.rest_of_line();
+        c.s.rest_of_line(true);
     }
-    let components = components as usize;
-    let mut values = vec![(vec![f64::NAN; rows], vec![false; rows]); components];
+    let mut values = vec![(vec![f64::NAN; rows], vec![false; rows]); components as usize];
     for _ in 0..count {
         let tag = c.int("a data tag")?;
         let at = u64::try_from(tag)
             .ok()
-            .and_then(&row)
+            .and_then(|t| rows_by_tag.get(&t))
+            .map(|&i| i as usize)
             .ok_or_else(|| c.fail(format!("data {name:?} names unknown tag {tag}")))?;
         for (v, ok) in &mut values {
-            v[at] = c.double("a data value")?;
+            v[at] = c.val("a data value")?;
             ok[at] = true;
         }
     }
@@ -235,39 +215,46 @@ fn unquote(line: &[u8]) -> String {
         .strip_prefix(b"\"")
         .and_then(|l| l.strip_suffix(b"\""))
         .unwrap_or(line);
-    String::from_utf8_lossy(inner).into_owned()
+    lossy(inner).into_owned()
 }
 
 #[derive(Default)]
 struct Faces {
-    tris: Vec<[u32; 3]>,
-    /// Source element of each triangle, as an index into `physical`.
-    element: Vec<u32>,
-    wide: bool,
-    /// Physical tag of each element.
+    fan: PolygonFan,
     physical: Vec<Option<i64>>,
-    /// Element tag to element index.
     tags: HashMap<u64, u32>,
-    /// Elements skipped by dimension.
     skipped: [usize; 4],
 }
 
 impl Faces {
-    fn push(&mut self, c: &Cursor, tag: u64, ids: &[u32], physical: Option<i64>) -> Result<()> {
+    fn push_elem(
+        &mut self,
+        c: &Cursor,
+        nodes: &Nodes,
+        kind: i64,
+        tag: u64,
+        node_tags: &[u64],
+        physical: Option<i64>,
+    ) -> Result<()> {
+        let Some(n) = corners(kind) else {
+            self.skipped[dimension(kind)] += 1;
+            return Ok(());
+        };
+        let ids = node_tags[..n]
+            .iter()
+            .map(|&t| nodes.get(c, tag, t))
+            .collect::<Result<Vec<_>>>()?;
         let e = self.physical.len() as u32;
         if self.tags.insert(tag, e).is_some() {
             return Err(c.fail(format!("element tag {tag} appears twice")));
         }
-        for k in 1..ids.len() - 1 {
-            self.tris.push([ids[0], ids[k], ids[k + 1]]);
-            self.element.push(e);
-        }
-        self.wide |= ids.len() > 3;
+        self.fan.push(&ids, e);
         self.physical.push(physical);
         Ok(())
     }
 }
 
+#[derive(Default)]
 struct Nodes {
     points: Vec<[f64; 3]>,
     index: HashMap<u64, u32>,
@@ -293,53 +280,24 @@ impl Nodes {
     }
 }
 
-/// Keeps a surface element and counts any other.
-fn element(
-    c: &Cursor,
-    nodes: &Nodes,
-    faces: &mut Faces,
-    kind: i64,
-    tag: u64,
-    node_tags: &[u64],
-    physical: Option<i64>,
-) -> Result<()> {
-    match corners(kind) {
-        Some(n) => {
-            let ids = node_tags[..n]
-                .iter()
-                .map(|&t| nodes.get(c, tag, t))
-                .collect::<Result<Vec<_>>>()?;
-            faces.push(c, tag, &ids, physical)
-        }
-        None => {
-            faces.skipped[dimension(kind)] += 1;
-            Ok(())
-        }
-    }
-}
-
 fn node_count(c: &Cursor, kind: i64) -> Result<usize> {
     usize::try_from(kind)
         .ok()
         .and_then(|k| NODES.get(k).copied())
         .filter(|&n| n > 0)
         .ok_or_else(|| {
-            let at = c.fail(format!("element type {kind}"));
-            Error::Unsupported(format!(
-                "{at} is not read; wireframes reads gmsh element types 1 to 31"
-            ))
+            unsup!(
+                "{} is not read; wireframes reads gmsh element types 1 to 31",
+                c.fail(format!("element type {kind}"))
+            )
         })
-}
-
-fn node_tag(c: &Cursor, t: i64) -> Result<u64> {
-    u64::try_from(t).map_err(|_| c.fail(format!("tag {t} is negative")))
 }
 
 /// Reads `$Elements` of a 2.x file.
 fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
     let n: usize = c.text("the number of elements")?;
     if c.binary {
-        c.rest_of_line();
+        c.s.rest_of_line(true);
     }
     let mut read = 0;
     while read < n {
@@ -354,8 +312,7 @@ fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
                 .ok_or_else(|| c.fail(format!("element group of {count} elements")))?;
         }
         for _ in 0..group {
-            let tag = c.int("an element tag")?;
-            let tag = node_tag(c, tag)?;
+            let tag = c.pos_tag("an element tag")?;
             if !c.binary {
                 kind = c.int("an element type")?;
                 tag_count = c.int("the number of tags")?;
@@ -368,12 +325,9 @@ fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
                 }
             }
             let node_tags = (0..node_count(c, kind)?)
-                .map(|_| {
-                    let t = c.int("a node tag")?;
-                    node_tag(c, t)
-                })
+                .map(|_| c.pos_tag("a node tag"))
                 .collect::<Result<Vec<_>>>()?;
-            element(c, nodes, faces, kind, tag, &node_tags, physical)?;
+            faces.push_elem(c, nodes, kind, tag, &node_tags, physical)?;
             read += 1;
         }
     }
@@ -386,29 +340,23 @@ fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
 /// element data are `Float64` columns, one per component.
 pub fn read(bytes: &[u8]) -> Result<Data> {
     let mut c = Cursor {
-        b: bytes,
-        at: 0,
+        s: Scanner::new(bytes),
         binary: false,
     };
     let mut v4: Option<bool> = None;
-    let mut names: HashMap<(i64, i64), String> = HashMap::new();
-    let mut entity_physical: HashMap<(i64, i64), i64> = HashMap::new();
+    let (mut names, mut entity_physical) = (HashMap::new(), HashMap::new());
     let mut several_groups = 0usize;
-    let mut nodes = Nodes {
-        points: Vec::new(),
-        index: HashMap::new(),
-    };
-    let mut faces = Faces::default();
+    let (mut nodes, mut faces) = (Nodes::default(), Faces::default());
     let (mut node_fields, mut face_fields) = (Fields::default(), Fields::default());
     let mut warnings = Vec::new();
     while let Some(marker) = c.line() {
         let Some(section) = marker.strip_prefix(b"$") else {
             return Err(c.fail(format!(
                 "expected a $section, found {:?}",
-                String::from_utf8_lossy(&marker[..marker.len().min(40)])
+                lossy(&marker[..marker.len().min(40)])
             )));
         };
-        let section = String::from_utf8_lossy(section).into_owned();
+        let section = lossy(section).into_owned();
         if v4.is_none() && section != "MeshFormat" {
             return Err(c.fail("a msh file starts with $MeshFormat"));
         }
@@ -421,19 +369,19 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                     "4.1" => true,
                     v if v.starts_with("2.") => false,
                     v => {
-                        return Err(Error::Unsupported(format!(
+                        return Err(unsup!(
                             "msh version {v} is not read; save it as version 4.1 or 2.2"
-                        )));
+                        ));
                     }
                 });
                 if file_type == 1 {
-                    c.rest_of_line();
+                    c.s.rest_of_line(true);
                     if size != 8 {
-                        return Err(Error::Unsupported(format!(
+                        return Err(unsup!(
                             "binary msh with {size}-byte sizes is not read; only 8 is"
-                        )));
+                        ));
                     }
-                    if i32::from_le_bytes(c.take::<4>("the endianness check")?) != 1 {
+                    if c.bin::<i32>("the endianness check")? != 1 {
                         return Err(Error::Unsupported(
                             "big-endian binary msh is not read".into(),
                         ));
@@ -442,11 +390,10 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                 }
             }
             "PhysicalNames" => {
-                let n: usize = c.text("the number of physical names")?;
-                for _ in 0..n {
-                    let dim: i64 = c.text("a physical dimension")?;
-                    let tag: i64 = c.text("a physical tag")?;
-                    names.insert((dim, tag), unquote(c.rest_of_line()));
+                for _ in 0..c.text::<usize>("the number of physical names")? {
+                    let (dim, tag): (i64, i64) =
+                        (c.text("a physical dimension")?, c.text("a physical tag")?);
+                    names.insert((dim, tag), unquote(c.s.rest_of_line(true)));
                 }
             }
             "Entities" if v4 == Some(true) => {
@@ -460,7 +407,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                     for _ in 0..n {
                         let tag = c.int("an entity tag")?;
                         for _ in 0..if dim == 0 { 3 } else { 6 } {
-                            c.double("an entity bounding box")?;
+                            c.val::<f64>("an entity bounding box")?;
                         }
                         let groups = c.count("the number of physical tags")?;
                         let mut first = None;
@@ -483,7 +430,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             "Nodes" if v4 == Some(true) => {
                 let blocks = c.count("the number of node blocks")?;
                 for _ in 0..3 {
-                    c.size("a node count")?;
+                    c.val::<u64>("a node count")?;
                 }
                 for _ in 0..blocks {
                     let dim = c.int("an entity dimension")?;
@@ -492,13 +439,13 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                     let n = c.count("the number of nodes in a block")?;
                     let mut tags = Vec::with_capacity(n.min(bytes.len()));
                     for _ in 0..n {
-                        tags.push(c.size("a node tag")?);
+                        tags.push(c.val("a node tag")?);
                     }
                     for tag in tags {
-                        let p = [c.double("x")?, c.double("y")?, c.double("z")?];
+                        let p = c.xyz()?;
                         if parametric == 1 {
                             for _ in 0..dim.clamp(0, 3) {
-                                c.double("a parametric coordinate")?;
+                                c.val::<f64>("a parametric coordinate")?;
                             }
                         }
                         nodes.push(&c, tag, p)?;
@@ -508,48 +455,40 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             "Nodes" => {
                 let n: usize = c.text("the number of nodes")?;
                 if c.binary {
-                    c.rest_of_line();
+                    c.s.rest_of_line(true);
                 }
                 for _ in 0..n {
-                    let tag = c.int("a node tag")?;
-                    let tag = node_tag(&c, tag)?;
-                    let p = [c.double("x")?, c.double("y")?, c.double("z")?];
+                    let (tag, p) = (c.pos_tag("a node tag")?, c.xyz()?);
                     nodes.push(&c, tag, p)?;
                 }
             }
             "Elements" if v4 == Some(true) => {
                 let blocks = c.count("the number of element blocks")?;
                 for _ in 0..3 {
-                    c.size("an element count")?;
+                    c.val::<u64>("an element count")?;
                 }
                 for _ in 0..blocks {
-                    let dim = c.int("an entity dimension")?;
-                    let entity = c.int("an entity tag")?;
-                    let kind = c.int("an element type")?;
+                    let (dim, entity, kind) = (
+                        c.int("an entity dimension")?,
+                        c.int("an entity tag")?,
+                        c.int("an element type")?,
+                    );
                     let n = c.count("the number of elements in a block")?;
                     let mut node_tags = vec![0; node_count(&c, kind)?];
                     let physical = entity_physical.get(&(dim, entity)).copied();
                     for _ in 0..n {
-                        let tag = c.size("an element tag")?;
-                        for t in node_tags.iter_mut() {
-                            *t = c.size("a node tag")?;
+                        let tag = c.val("an element tag")?;
+                        for t in &mut node_tags {
+                            *t = c.val("a node tag")?;
                         }
-                        element(&c, &nodes, &mut faces, kind, tag, &node_tags, physical)?;
+                        faces.push_elem(&c, &nodes, kind, tag, &node_tags, physical)?;
                     }
                 }
             }
             "Elements" => elements_v2(&mut c, &nodes, &mut faces)?,
-            "NodeData" => {
-                let index = &nodes.index;
-                read_data(&mut c, &mut node_fields, nodes.points.len(), |t| {
-                    index.get(&t).map(|&i| i as usize)
-                })?;
-            }
+            "NodeData" => read_data(&mut c, &mut node_fields, nodes.points.len(), &nodes.index)?,
             "ElementData" => {
-                let tags = &faces.tags;
-                read_data(&mut c, &mut face_fields, faces.physical.len(), |t| {
-                    tags.get(&t).map(|&i| i as usize)
-                })?;
+                read_data(&mut c, &mut face_fields, faces.physical.len(), &faces.tags)?
             }
             "PartitionedEntities" | "ElementNodeData" | "InterpolationScheme" => {
                 warnings.push(format!("skipped the ${section} section"));
@@ -563,7 +502,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
     }
     let [points, lines, _, volumes] = faces.skipped;
     let skipped: Vec<String> = [(points, "point"), (lines, "line"), (volumes, "volume")]
-        .iter()
+        .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
@@ -578,11 +517,9 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             "{several_groups} entities belong to several physical groups; the first one is kept"
         ));
     }
-    let element = &faces.element;
-    let per_face = |v: &[bool]| element.iter().map(|&e| v[e as usize]).collect::<Vec<_>>();
-    let mut ft = Table::new(faces.tris.len());
+    let mut elem_ft = Table::new(faces.physical.len());
     if faces.physical.iter().any(Option::is_some) {
-        let group: Vec<String> = faces
+        let values = faces
             .physical
             .iter()
             .map(|p| {
@@ -591,34 +528,14 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                 })
             })
             .collect();
-        let named: Vec<bool> = faces.physical.iter().map(Option::is_some).collect();
-        let values = element.iter().map(|&e| group[e as usize].clone()).collect();
-        ft = ft.with_column(
-            "physical",
-            Column::utf8(values).with_valid(per_face(&named))?,
-        )?;
+        let named = faces.physical.iter().map(Option::is_some).collect();
+        elem_ft = elem_ft.with_column("physical", Column::utf8(values).with_valid(named)?)?;
     }
-    for (name, values, valid) in face_fields.columns {
-        if name == "physical" || name == "polygon" {
-            warnings.push(format!(
-                "skipped element data {name:?}, which would replace the face column of that name"
-            ));
-            continue;
-        }
-        let values = element.iter().map(|&e| values[e as usize]).collect();
-        ft = ft.with_column(&name, Column::f64(values).with_valid(per_face(&valid))?)?;
-    }
-    if faces.wide {
-        let polygon = element.iter().map(|&e| i64::from(e)).collect();
-        ft = ft.with_column("polygon", Column::i64(polygon))?;
-    }
-    let mut vt = Table::new(nodes.points.len());
-    for (name, values, valid) in node_fields.columns {
-        vt = vt.with_column(&name, Column::f64(values).with_valid(valid)?)?;
-    }
-    let mesh = Mesh::new(nodes.points, faces.tris)?.with_attributes(vt, ft)?;
+    elem_ft = face_fields.add_to_table(elem_ft, &["physical", "polygon"], &mut warnings)?;
+    let ft = elem_ft.take(&faces.fan.source);
+    let vt = node_fields.add_to_table(Table::new(nodes.points.len()), &[], &mut warnings)?;
     Ok(Data {
-        mesh: Some(mesh),
+        mesh: Some(faces.fan.into_mesh(nodes.points, vt, ft)?),
         warnings,
         ..Data::default()
     })
@@ -630,38 +547,38 @@ struct Writer {
 }
 
 impl Writer {
-    fn text(&mut self, s: &str) {
-        self.out.extend_from_slice(s.as_bytes());
+    fn size(&mut self, v: usize) {
+        if self.binary {
+            (v as u64).push_le(&mut self.out);
+        } else {
+            let _ = write!(self.out, "{v} ");
+        }
     }
 
-    fn size(&mut self, v: usize) -> Result<()> {
-        if self.binary {
-            self.out.extend((v as u64).to_le_bytes());
-        } else {
-            write!(self.out, "{v} ")?;
-        }
-        Ok(())
+    fn sizes(&mut self, vs: &[usize]) {
+        vs.iter().for_each(|&v| self.size(v));
     }
 
     fn int(&mut self, v: usize) -> Result<()> {
-        let i = i32::try_from(v)
-            .map_err(|_| Error::Unsupported(format!("msh stores {v} as a 32-bit int")))?;
+        let i = i32::try_from(v).map_err(|_| unsup!("msh stores {v} as a 32-bit int"))?;
         if self.binary {
-            self.out.extend(i.to_le_bytes());
+            i.push_le(&mut self.out);
         } else {
-            write!(self.out, "{i} ")?;
+            let _ = write!(self.out, "{i} ");
         }
         Ok(())
     }
 
-    fn double(&mut self, v: f64) -> Result<()> {
+    fn ints(&mut self, vs: &[usize]) -> Result<()> {
+        vs.iter().try_for_each(|&v| self.int(v))
+    }
+
+    fn double(&mut self, v: f64) {
         if self.binary {
-            self.out.extend(v.to_le_bytes());
+            v.push_le(&mut self.out);
         } else {
-            push_f64(&mut self.out, v)?;
-            self.out.push(b' ');
+            let _ = write!(self.out, "{v:?} ");
         }
-        Ok(())
     }
 
     fn newline(&mut self) {
@@ -673,27 +590,29 @@ impl Writer {
         }
     }
 
-    fn end(&mut self, section: &str) {
+    fn section(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let _ = writeln!(self.out, "${name}");
+        f(self)?;
         if self.binary {
             self.out.push(b'\n');
         }
-        self.text(&format!("$End{section}\n"));
+        let _ = writeln!(self.out, "$End{name}");
+        Ok(())
     }
 
     fn data(&mut self, section: &str, name: &str, values: &[Option<f64>]) -> Result<()> {
         let count = values.iter().flatten().count();
-        self.text(&format!(
-            "${section}\n1\n\"{name}\"\n1\n0.0\n3\n0\n1\n{count}\n"
-        ));
-        for (i, v) in values.iter().enumerate() {
-            if let Some(v) = v {
-                self.int(i + 1)?;
-                self.double(*v)?;
-                self.newline();
+        self.section(section, |w| {
+            let _ = write!(w.out, "1\n\"{name}\"\n1\n0.0\n3\n0\n1\n{count}\n");
+            for (i, v) in values.iter().enumerate() {
+                if let Some(v) = v {
+                    w.int(i + 1)?;
+                    w.double(*v);
+                    w.newline();
+                }
             }
-        }
-        self.end(section);
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -706,15 +625,9 @@ fn storable_name(name: &str) -> bool {
 fn data_values(c: &Column) -> Option<Vec<Option<f64>>> {
     let values: Vec<f64> = match &c.data {
         ColumnData::Float64(v) => v.clone(),
-        ColumnData::Int64(v) => {
-            let exact = |i: usize| !c.is_valid(i) || v[i].unsigned_abs() <= F64_EXACT_INT as u64;
-            if !(0..v.len()).all(exact) {
-                return None;
-            }
-            v.iter().map(|&x| x as f64).collect()
-        }
+        ColumnData::Int64(v) if fits_exact_f64(c, v) => v.iter().map(|&x| x as f64).collect(),
         ColumnData::Bool(v) => v.iter().map(|&b| f64::from(u8::from(b))).collect(),
-        ColumnData::Utf8(_) => return None,
+        _ => return None,
     };
     Some(
         (0..values.len())
@@ -724,13 +637,7 @@ fn data_values(c: &Column) -> Option<Vec<Option<f64>>> {
 }
 
 fn unsupported(kind: &str, name: &str, why: &str, opts: &WriteOptions) -> Result<()> {
-    if opts.skip_unsupported_columns {
-        Ok(())
-    } else {
-        Err(Error::Unsupported(format!(
-            "msh cannot store {kind} column {name:?} ({why}); set skip_unsupported_columns to drop it"
-        )))
-    }
+    unsupported_column("msh", kind, name, &format!(" ({why}){SKIP_HINT}"), opts)
 }
 
 /// Columns of `t` that MSH stores as data, checked before anything is written.
@@ -747,11 +654,10 @@ fn data_columns(
         }
         if !storable_name(name) {
             unsupported(kind, name, "its name has a line break", opts)?;
-            continue;
-        }
-        match data_values(c) {
-            Some(v) => out.push((name.clone(), v)),
-            None => unsupported(kind, name, "msh data are numbers within 2^53", opts)?,
+        } else if let Some(v) = data_values(c) {
+            out.push((name.clone(), v));
+        } else {
+            unsupported(kind, name, "msh data are numbers within 2^53", opts)?;
         }
     }
     Ok(out)
@@ -763,13 +669,8 @@ fn data_columns(
 /// are quadrangles, longer ones their triangles. Numeric vertex and face
 /// columns are node and element data, nulls left out.
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    if data.polylines.is_some() || data.points.is_some() || data.grid.is_some() {
-        return Err(Error::Unsupported(
-            "msh stores only a mesh, not polylines, points or a grid".into(),
-        ));
-    }
-    let empty = Mesh::empty();
-    let m = data.mesh.as_ref().unwrap_or(&empty);
+    let m = mesh_only(data, "msh")?;
+    let m: &Mesh = &m;
     let ft = m.face_attributes();
     let mut physical: Option<(&[String], &Column)> = None;
     if let Some(c) = ft.column("physical") {
@@ -785,145 +686,122 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
     }
     let node_data = data_columns(m.vertex_attributes(), "vertex", &[], opts)?;
     let face_data = data_columns(ft, "face", &["physical", "polygon"], opts)?;
-
-    let tris = m.triangles();
-    // (first face, corners) of each element, in face order.
-    let mut elements: Vec<(usize, Vec<u32>)> = Vec::with_capacity(tris.len());
-    for g in polygon_groups(m)? {
-        if g.len() == 2 {
-            let (a, b) = (tris[g.start], tris[g.start + 1]);
-            elements.push((g.start, vec![a[0], a[1], a[2], b[2]]));
-        } else {
-            elements.extend(g.map(|f| (f, tris[f].to_vec())));
-        }
-    }
+    let elements = tris_and_quads(m)?;
     let mut names: Vec<&str> = Vec::new();
-    let mut entity: Vec<usize> = Vec::with_capacity(elements.len());
-    for (f, _) in &elements {
-        entity.push(match physical {
-            Some((v, c)) if c.is_valid(*f) => match names.iter().position(|n| *n == v[*f]) {
-                Some(i) => i + 1,
-                None => {
-                    names.push(&v[*f]);
+    let mut entity: Vec<usize> = elements
+        .iter()
+        .map(|&(f, _, _)| match physical {
+            Some((v, c)) if c.is_valid(f) => names.iter().position(|n| *n == v[f]).map_or_else(
+                || {
+                    names.push(&v[f]);
                     names.len()
-                }
-            },
+                },
+                |i| i + 1,
+            ),
             _ => 0,
-        });
-    }
+        })
+        .collect();
     let unnamed = names.len() + 1;
     let surfaces = if entity.is_empty() || entity.contains(&0) {
         unnamed
     } else {
         names.len()
     };
-    for e in entity.iter_mut().filter(|e| **e == 0) {
-        *e = unnamed;
-    }
+    entity
+        .iter_mut()
+        .filter(|e| **e == 0)
+        .for_each(|e| *e = unnamed);
 
     let mut w = Writer {
         out: Vec::with_capacity(m.n_vertices() * 32 + elements.len() * 40 + 256),
         binary: false,
     };
-    w.text(&format!("$MeshFormat\n4.1 {} 8\n", u8::from(!opts.ascii)));
-    if !opts.ascii {
-        w.out.extend(1i32.to_le_bytes());
-        w.binary = true;
-    }
-    w.end("MeshFormat");
-    if !names.is_empty() {
-        w.text(&format!("$PhysicalNames\n{}\n", names.len()));
-        for (i, name) in names.iter().enumerate() {
-            w.text(&format!("2 {} \"{name}\"\n", i + 1));
+    w.section("MeshFormat", |w| {
+        let _ = writeln!(w.out, "4.1 {} 8", u8::from(!opts.ascii));
+        if !opts.ascii {
+            1i32.push_le(&mut w.out);
+            w.binary = true;
         }
-        w.text("$EndPhysicalNames\n");
+        Ok(())
+    })?;
+    if !names.is_empty() {
+        let _ = writeln!(w.out, "$PhysicalNames\n{}", names.len());
+        for (i, name) in names.iter().enumerate() {
+            let _ = writeln!(w.out, "2 {} \"{name}\"", i + 1);
+        }
+        w.out.extend_from_slice(b"$EndPhysicalNames\n");
     }
     let bounds = m.bounds().map_or([0.0; 6], |b| {
         [b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]]
     });
-    w.text("$Entities\n");
-    for v in [0, 0, surfaces, 0] {
-        w.size(v)?;
-    }
-    w.newline();
-    for tag in 1..=surfaces {
-        w.int(tag)?;
-        for x in bounds {
-            w.double(x)?;
-        }
-        let named = usize::from(tag <= names.len());
-        w.size(named)?;
-        if named == 1 {
+    w.section("Entities", |w| {
+        w.sizes(&[0, 0, surfaces, 0]);
+        w.newline();
+        for tag in 1..=surfaces {
             w.int(tag)?;
-        }
-        w.size(0)?;
-        w.newline();
-    }
-    w.end("Entities");
-
-    let n = m.n_vertices();
-    let blocks = usize::from(n > 0);
-    w.text("$Nodes\n");
-    for v in [blocks, n, blocks, n] {
-        w.size(v)?;
-    }
-    w.newline();
-    if n > 0 {
-        for v in [2, 1, 0] {
-            w.int(v)?;
-        }
-        w.size(n)?;
-        w.newline();
-        for i in 1..=n {
-            w.size(i)?;
-            w.newline();
-        }
-        for p in m.vertices() {
-            for &x in p {
-                w.double(x)?;
+            bounds.into_iter().for_each(|x| w.double(x));
+            let named = usize::from(tag <= names.len());
+            w.size(named);
+            if named == 1 {
+                w.int(tag)?;
             }
+            w.size(0);
             w.newline();
         }
-    }
-    w.end("Nodes");
+        Ok(())
+    })?;
+
+    let (n, blocks) = (m.n_vertices(), usize::from(m.n_vertices() > 0));
+    w.section("Nodes", |w| {
+        w.sizes(&[blocks, n, blocks, n]);
+        w.newline();
+        if n > 0 {
+            w.ints(&[2, 1, 0])?;
+            w.size(n);
+            w.newline();
+            for i in 1..=n {
+                w.size(i);
+                w.newline();
+            }
+            for p in m.vertices() {
+                p.iter().for_each(|&x| w.double(x));
+                w.newline();
+            }
+        }
+        Ok(())
+    })?;
 
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for e in 0..elements.len() {
         match runs.last_mut() {
-            Some(r) if entity[r.0] == entity[e] && elements[r.0].1.len() == elements[e].1.len() => {
-                r.1 = e + 1;
-            }
+            Some(r) if entity[r.0] == entity[e] && elements[r.0].2 == elements[e].2 => r.1 = e + 1,
             _ => runs.push((e, e + 1)),
         }
     }
-    let ne = elements.len();
-    let first = usize::from(ne > 0);
-    w.text("$Elements\n");
-    for v in [runs.len(), ne, first, ne] {
-        w.size(v)?;
-    }
-    w.newline();
-    for (start, stop) in runs {
-        let kind = if elements[start].1.len() == 4 { 3 } else { 2 };
-        for v in [2, entity[start], kind] {
-            w.int(v)?;
-        }
-        w.size(stop - start)?;
+    let (ne, first) = (elements.len(), usize::from(!elements.is_empty()));
+    w.section("Elements", |w| {
+        w.sizes(&[runs.len(), ne, first, ne]);
         w.newline();
-        for e in start..stop {
-            w.size(e + 1)?;
-            for &v in &elements[e].1 {
-                w.size(v as usize + 1)?;
-            }
+        for &(start, stop) in &runs {
+            let kind = if elements[start].2 == 4 { 3 } else { 2 };
+            w.ints(&[2, entity[start], kind])?;
+            w.size(stop - start);
             w.newline();
+            for (e, &(_, ids, len)) in elements[start..stop].iter().enumerate() {
+                w.size(start + e + 1);
+                ids[..len as usize]
+                    .iter()
+                    .for_each(|&v| w.size(v as usize + 1));
+                w.newline();
+            }
         }
-    }
-    w.end("Elements");
+        Ok(())
+    })?;
     for (name, values) in &node_data {
         w.data("NodeData", name, values)?;
     }
     for (name, values) in &face_data {
-        let per_element: Vec<Option<f64>> = elements.iter().map(|(f, _)| values[*f]).collect();
+        let per_element: Vec<Option<f64>> = elements.iter().map(|&(f, _, _)| values[f]).collect();
         w.data("ElementData", name, &per_element)?;
     }
     Ok(w.out)

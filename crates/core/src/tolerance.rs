@@ -16,6 +16,29 @@ pub fn canonical(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
 }
 
+/// Checks that every coordinate of every point is finite.
+pub fn check_finite(points: &[[f64; 3]], what: &str) -> Result<()> {
+    match points.iter().position(|p| p.iter().any(|x| !x.is_finite())) {
+        None => Ok(()),
+        Some(i) => Err(Error::invalid(format!(
+            "{what} must be finite: {what} {i} is {:?}",
+            points[i]
+        ))),
+    }
+}
+
+/// Canonical bit key for a 3D point (`-0.0` mapped to `+0.0`).
+#[inline]
+pub fn key3(p: [f64; 3]) -> [u64; 3] {
+    p.map(|x| canonical(x).to_bits())
+}
+
+/// Canonical bit key for a 2D point (`-0.0` mapped to `+0.0`).
+#[inline]
+pub fn key2(p: [f64; 2]) -> [u64; 2] {
+    p.map(|x| canonical(x).to_bits())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

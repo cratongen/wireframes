@@ -1,6 +1,7 @@
+use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
-use crate::geom::{check_finite, newell, triangulate_rings};
+use crate::geom::{flip_tris, newell, triangulate_rings};
 
 /// Triangles of one planar region bounded by `rings` (even-odd), wound along
 /// the Newell normal of the ring with the largest vector area.
@@ -25,37 +26,53 @@ pub(crate) fn triangulate_region(
     }
     let (verts, mut tris) = triangulate_rings(rings, drop)?;
     if n[drop] < 0.0 {
-        for t in &mut tris {
-            t.swap(1, 2);
-        }
+        flip_tris(&mut tris);
     }
     Ok((verts, tris))
 }
 
-pub fn triangulate_polygons(polygons: &Polylines) -> Result<Mesh> {
-    check_finite("polygons", polygons.vertices())?;
+/// Triangulates each feature with closed rings, passing each region to `emit`
+/// to build a mesh tagged with `"feature"` and `polygons`' spatial metadata.
+pub(crate) fn map_regions(
+    polygons: &Polylines,
+    mut emit: impl FnMut(
+        usize,
+        Vec<[f64; 3]>,
+        Vec<[u32; 3]>,
+        &mut Vec<[f64; 3]>,
+        &mut Vec<[u32; 3]>,
+    ) -> Result<()>,
+) -> Result<Mesh> {
+    check_finite(polygons.vertices(), "polygons")?;
     let mut verts = vec![];
     let mut tris = vec![];
     let mut feature = vec![];
     for f in 0..polygons.len() {
         let rings: Vec<Vec<[f64; 3]>> = polygons
-            .feature_parts(f)
-            .filter(|&p| polygons.closed()[p])
+            .rings(f)
+            .into_iter()
             .map(|p| polygons.part(p).to_vec())
             .collect();
         if rings.is_empty() {
             continue;
         }
         let (v, t) = triangulate_region(&rings)?;
+        let start = tris.len();
+        emit(f, v, t, &mut verts, &mut tris)?;
+        feature.extend(std::iter::repeat_n(f as i64, tris.len() - start));
+    }
+    Ok(Mesh::new(verts, tris)?
+        .with_face_column("feature", Column::i64(feature))?
+        .with_meta(&polygons.crs, &polygons.length_unit))
+}
+
+pub fn triangulate_polygons(polygons: &Polylines) -> Result<Mesh> {
+    map_regions(polygons, |_, v, t, verts, tris| {
         let base = verts.len() as u32;
         tris.extend(t.iter().map(|t| t.map(|i| i + base)));
-        feature.extend(std::iter::repeat_n(f as i64, t.len()));
         verts.extend(v);
-    }
-    let mesh = Mesh::new(verts, tris)?.with_face_column("feature", Column::i64(feature))?;
-    Ok(mesh
-        .with_crs(polygons.crs.clone())
-        .with_length_unit(polygons.length_unit.clone()))
+        Ok(())
+    })
 }
 
 #[cfg(test)]

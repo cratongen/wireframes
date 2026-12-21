@@ -7,10 +7,12 @@
 use std::collections::HashMap;
 
 use wireframes_core::predicates::{Sign, kept_axes, orient2d};
+use wireframes_core::topology::perturbed_orient;
 use wireframes_core::{Aabb, Bvh, Error, Result};
 
 use crate::arrangement::{Arrangement, Sub};
 use crate::hp::{self, Plane, Pt};
+use crate::util::{ekey, sort_dedup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -18,10 +20,6 @@ pub(crate) enum Status {
     Out,
     OnSame,
     OnOpp,
-}
-
-fn ekey(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 pub(crate) struct Patches {
@@ -133,8 +131,7 @@ fn wedge_side(arr: &Arrangement, p: &Patches, other: usize, s: u32, e: (u32, u32
         .iter()
         .map(|&t| arr.subs[t as usize].face)
         .collect();
-    faces.sort_unstable();
-    faces.dedup();
+    sort_dedup(&mut faces);
     let side = |f: u32| hp::side(w, &arr.planes[f as usize]);
     let decided = |s: Sign| (s != Sign::Zero).then_some(s == Sign::Positive);
     match faces[..] {
@@ -261,16 +258,6 @@ pub(crate) struct Hit {
     pub facing: Sign,
 }
 
-fn perturbed(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Sign {
-    match Sign::of(orient2d(a, b, p)) {
-        Sign::Zero => match Sign::of(a[1] - b[1]) {
-            Sign::Zero => Sign::of(b[0] - a[0]),
-            s => s,
-        },
-        s => s,
-    }
-}
-
 impl Target {
     pub(crate) fn new(corners: Vec<[[f64; 3]; 3]>) -> Target {
         let boxes: Vec<Aabb> = corners.iter().map(|c| Aabb::from_points(c)).collect();
@@ -278,6 +265,16 @@ impl Target {
             bvh: Bvh::new(&boxes),
             corners,
         }
+    }
+
+    pub(crate) fn from_mesh(arr: &Arrangement, mesh: u8) -> Target {
+        Target::new(
+            arr.faces
+                .iter()
+                .filter(|f| f.mesh == mesh)
+                .map(|f| f.c)
+                .collect(),
+        )
     }
 
     /// Faces crossed by the rays `+axis` (first list) and `-axis` (second)
@@ -288,28 +285,19 @@ impl Target {
         let (p, axis) = (&s.p, s.axis);
         let (i, j) = kept_axes(axis);
         let [pi, pj] = s.uv;
-        let mut qb = Aabb {
-            min: [0.0; 3],
-            max: [0.0; 3],
-        };
-        qb.min[i] = pi;
-        qb.max[i] = pi;
-        qb.min[j] = pj;
-        qb.max[j] = pj;
-        qb.min[axis] = -f64::MAX;
-        qb.max[axis] = f64::MAX;
+        let (mut min, mut max) = ([-f64::MAX; 3], [f64::MAX; 3]);
+        (min[i], max[i], min[j], max[j]) = (pi, pi, pj, pj);
         let mut cand = vec![];
-        self.bvh.query(&qb, |f| cand.push(f));
+        self.bvh.query(&Aabb { min, max }, |f| cand.push(f));
         cand.sort_unstable();
         let (mut up, mut down) = (vec![], vec![]);
         for f in cand {
             let c = self.corners[f as usize];
             let plan = c.map(|v| [v[i], v[j]]);
             let s = Sign::of(orient2d(plan[0], plan[1], plan[2]));
-            if s == Sign::Zero {
-                continue;
-            }
-            if (0..3).any(|e| perturbed(plan[e], plan[(e + 1) % 3], [pi, pj]) != s) {
+            if s == Sign::Zero
+                || (0..3).any(|e| perturbed_orient(plan[e], plan[(e + 1) % 3], [pi, pj]) != s)
+            {
                 continue;
             }
             let side = hp::side(p, &Plane::new(c));
@@ -353,15 +341,7 @@ impl Target {
 
 /// Labels every sub-triangle against the other mesh, which must be closed.
 pub(crate) fn solid_status(arr: &Arrangement, p: &Patches) -> Result<Vec<Status>> {
-    let targets = [0usize, 1].map(|m| {
-        Target::new(
-            arr.faces
-                .iter()
-                .filter(|f| f.mesh as usize == m)
-                .map(|f| f.c)
-                .collect(),
-        )
-    });
+    let targets = [0u8, 1].map(|m| Target::from_mesh(arr, m));
     let labels: Vec<Result<bool>> = {
         use rayon::prelude::*;
         p.members

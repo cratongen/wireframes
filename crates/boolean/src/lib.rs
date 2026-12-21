@@ -10,6 +10,7 @@ pub mod ops;
 mod round;
 pub mod slice;
 mod triangulate;
+mod util;
 
 pub use clip::{ClipResult, clip_by_surface};
 pub use cutfill::{CutFill, cut_fill};

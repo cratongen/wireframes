@@ -20,6 +20,17 @@ pub struct Column {
     pub unit: Option<String>,
 }
 
+macro_rules! with_data {
+    ($data:expr, $v:ident => $body:expr) => {
+        match $data {
+            ColumnData::Float64($v) => $body,
+            ColumnData::Int64($v) => $body,
+            ColumnData::Bool($v) => $body,
+            ColumnData::Utf8($v) => $body,
+        }
+    };
+}
+
 macro_rules! map_data {
     ($data:expr, $v:ident => $body:expr) => {
         match $data {
@@ -27,6 +38,18 @@ macro_rules! map_data {
             ColumnData::Int64($v) => ColumnData::Int64($body),
             ColumnData::Bool($v) => ColumnData::Bool($body),
             ColumnData::Utf8($v) => ColumnData::Utf8($body),
+        }
+    };
+}
+
+macro_rules! extend_data {
+    ($a:expr, $b:expr, $($v:ident),+) => {
+        match ($a, $b) {
+            $((ColumnData::$v(mut x), ColumnData::$v(y)) => {
+                x.extend(y);
+                ColumnData::$v(x)
+            })+
+            _ => unreachable!("types checked above"),
         }
     };
 }
@@ -50,12 +73,7 @@ impl PartialEq for ColumnData {
 
 impl ColumnData {
     pub fn len(&self) -> usize {
-        match self {
-            ColumnData::Float64(v) => v.len(),
-            ColumnData::Int64(v) => v.len(),
-            ColumnData::Bool(v) => v.len(),
-            ColumnData::Utf8(v) => v.len(),
-        }
+        with_data!(self, v => v.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -79,30 +97,22 @@ impl Column {
     pub fn f64(v: Vec<f64>) -> Column {
         Column::new(ColumnData::Float64(v))
     }
-
     pub fn i64(v: Vec<i64>) -> Column {
         Column::new(ColumnData::Int64(v))
     }
-
     pub fn bool(v: Vec<bool>) -> Column {
         Column::new(ColumnData::Bool(v))
     }
-
     pub fn utf8(v: Vec<String>) -> Column {
         Column::new(ColumnData::Utf8(v))
     }
 
     /// An all-null column of `n` rows with the type of `kind`.
     pub fn nulls(kind: &ColumnData, n: usize) -> Column {
-        let data = match kind {
-            ColumnData::Float64(_) => ColumnData::Float64(vec![f64::NAN; n]),
-            ColumnData::Int64(_) => ColumnData::Int64(vec![0; n]),
-            ColumnData::Bool(_) => ColumnData::Bool(vec![false; n]),
-            ColumnData::Utf8(_) => ColumnData::Utf8(vec![String::new(); n]),
-        };
+        let data = map_data!(kind, v => vec_nulls(v, n));
         Column {
             data,
-            valid: Some(vec![false; n]),
+            valid: (n > 0).then(|| vec![false; n]),
             unit: None,
         }
     }
@@ -116,17 +126,8 @@ impl Column {
                 self.len()
             )));
         }
-        match &mut self.data {
-            ColumnData::Float64(v) => null_out(v, &valid, f64::NAN),
-            ColumnData::Int64(v) => null_out(v, &valid, 0),
-            ColumnData::Bool(v) => null_out(v, &valid, false),
-            ColumnData::Utf8(v) => null_out(v, &valid, String::new()),
-        }
-        self.valid = if valid.iter().all(|&b| b) {
-            None
-        } else {
-            Some(valid)
-        };
+        with_data!(&mut self.data, v => null_out(v, &valid));
+        self.valid = normalize_valid(valid);
         Ok(self)
     }
 
@@ -170,34 +171,28 @@ impl Column {
             .collect();
         Column {
             data,
-            valid: (!valid.iter().all(|&b| b)).then_some(valid),
+            valid: normalize_valid(valid),
             unit: self.unit.clone(),
         }
     }
 }
 
+fn normalize_valid(valid: Vec<bool>) -> Option<Vec<bool>> {
+    (!valid.iter().all(|&b| b)).then_some(valid)
+}
+
 trait NullValue {
     fn null() -> Self;
 }
-impl NullValue for f64 {
-    fn null() -> f64 {
-        f64::NAN
-    }
+macro_rules! impl_null {
+    ($($t:ty => $v:expr),+ $(,)?) => {
+        $(impl NullValue for $t { fn null() -> Self { $v } })+
+    };
 }
-impl NullValue for i64 {
-    fn null() -> i64 {
-        0
-    }
-}
-impl NullValue for bool {
-    fn null() -> bool {
-        false
-    }
-}
-impl NullValue for String {
-    fn null() -> String {
-        String::new()
-    }
+impl_null!(f64 => f64::NAN, i64 => 0, bool => false, String => String::new());
+
+fn vec_nulls<T: Clone + NullValue>(_kind: &[T], n: usize) -> Vec<T> {
+    vec![T::null(); n]
 }
 
 fn gather_vec<T: Clone + NullValue>(v: &[T], rows: &[Option<u32>]) -> Vec<T> {
@@ -206,10 +201,10 @@ fn gather_vec<T: Clone + NullValue>(v: &[T], rows: &[Option<u32>]) -> Vec<T> {
         .collect()
 }
 
-fn null_out<T: Clone>(v: &mut [T], valid: &[bool], null: T) {
+fn null_out<T: NullValue>(v: &mut [T], valid: &[bool]) {
     for (x, &ok) in v.iter_mut().zip(valid) {
         if !ok {
-            *x = null.clone();
+            *x = T::null();
         }
     }
 }
@@ -310,6 +305,17 @@ impl Table {
         }
     }
 
+    /// Keeps existing rows `0..self.rows()` and pads with null rows up to `total_rows`.
+    pub fn pad_nulls(&self, total_rows: usize) -> Table {
+        if total_rows == self.rows {
+            return self.clone();
+        }
+        let rows: Vec<Option<u32>> = (0..total_rows)
+            .map(|i| (i < self.rows).then_some(i as u32))
+            .collect();
+        self.take_or_null(&rows)
+    }
+
     pub fn filter(&self, keep: &[bool]) -> Result<Table> {
         if keep.len() != self.rows {
             return Err(Error::invalid(format!(
@@ -346,25 +352,7 @@ impl Table {
                     cb.type_name()
                 )));
             }
-            let data = match (ca.data, cb.data) {
-                (ColumnData::Float64(mut x), ColumnData::Float64(y)) => {
-                    x.extend(y);
-                    ColumnData::Float64(x)
-                }
-                (ColumnData::Int64(mut x), ColumnData::Int64(y)) => {
-                    x.extend(y);
-                    ColumnData::Int64(x)
-                }
-                (ColumnData::Bool(mut x), ColumnData::Bool(y)) => {
-                    x.extend(y);
-                    ColumnData::Bool(x)
-                }
-                (ColumnData::Utf8(mut x), ColumnData::Utf8(y)) => {
-                    x.extend(y);
-                    ColumnData::Utf8(x)
-                }
-                _ => unreachable!("types checked above"),
-            };
+            let data = extend_data!(ca.data, cb.data, Float64, Int64, Bool, Utf8);
             let valid = match (ca.valid, cb.valid) {
                 (None, None) => None,
                 (va, vb) => {

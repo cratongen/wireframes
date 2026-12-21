@@ -100,32 +100,32 @@ def _column(values: Any) -> tuple[str, Any, Any]:
     a = np.asarray(values)
     if a.ndim != 1:
         raise InvalidInput(f"column values must be one-dimensional, got shape {a.shape}")
-    if a.dtype.kind == "b":
-        return "bool", np.ascontiguousarray(a, dtype=bool), None
-    if a.dtype.kind in "iu":
-        return "int64", np.ascontiguousarray(a, dtype=np.int64), None
-    if a.dtype.kind == "f":
+    kind = a.dtype.kind
+    if kind in "biu":
+        tag, dt = ("bool", bool) if kind == "b" else ("int64", np.int64)
+        return tag, np.ascontiguousarray(a, dtype=dt), None
+    if kind == "f":
         data = np.ascontiguousarray(a, dtype=np.float64)
         valid = ~np.isnan(data)
         return "float64", data, None if valid.all() else valid
-    if a.dtype.kind in "US":
+    if kind in "US":
         return "utf8", [str(x) for x in a.tolist()], None
     items = a.tolist()
     valid = np.array([not _is_null(x) for x in items], dtype=bool)
-    present = [x for x, ok in zip(items, valid, strict=True) if ok]
+    pairs = list(zip(items, valid, strict=True))
+    present = [x for x, ok in pairs if ok]
     mask = None if valid.all() else valid
-    if all(isinstance(x, str) for x in present) and present:
-        return "utf8", ["" if not ok else x for x, ok in zip(items, valid, strict=True)], mask
-    if all(isinstance(x, (bool, np.bool_)) for x in present) and present:
-        return "bool", np.array([bool(x) if ok else False for x, ok in zip(items, valid, strict=True)]), mask
-    if all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in present) and present:
-        data = np.array([int(x) if ok else 0 for x, ok in zip(items, valid, strict=True)], dtype=np.int64)
-        return "int64", data, mask
+    if present:
+        if all(isinstance(x, str) for x in present):
+            return "utf8", [x if ok else "" for x, ok in pairs], mask
+        if all(isinstance(x, (bool, np.bool_)) for x in present):
+            return "bool", np.array([bool(x) if ok else False for x, ok in pairs]), mask
+        if all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in present):
+            return "int64", np.array([int(x) if ok else 0 for x, ok in pairs], dtype=np.int64), mask
     try:
-        data = np.array([float(x) if ok else np.nan for x, ok in zip(items, valid, strict=True)])
+        return "float64", np.array([float(x) if ok else np.nan for x, ok in pairs], dtype=np.float64), mask
     except (TypeError, ValueError):
         raise InvalidInput("column values must be all numbers, all booleans or all strings") from None
-    return "float64", data, mask
 
 
 def _require(module: str, method: str) -> Any:
@@ -135,6 +135,11 @@ def _require(module: str, method: str) -> Any:
         return importlib.import_module(module)
     except ImportError as e:
         raise ImportError(f"{method} needs {module}: pip install {module}") from e
+
+
+def _cols(table: Table):
+    for name in table.column_names:
+        yield name, table.column(name), table.mask(name)
 
 
 def _to_pyarrow(self: Table) -> Any:
@@ -147,16 +152,12 @@ def _to_pyarrow(self: Table) -> Any:
     1
     """
     pa = _require("pyarrow", "to_pyarrow")
-    arrays = {}
-    for name in self.column_names:
-        values, valid = self.column(name), self.mask(name)
-        mask = None if valid.all() else ~valid
-        if values.dtype == object:
-            arrays[name] = pa.array(
-                [v if ok else None for v, ok in zip(values, valid, strict=True)], pa.string()
-            )
-        else:
-            arrays[name] = pa.array(values, mask=mask)
+    arrays = {
+        name: pa.array([x if ok else None for x, ok in zip(v, m, strict=True)], pa.string())
+        if v.dtype == object
+        else pa.array(v, mask=None if m.all() else ~m)
+        for name, v, m in _cols(self)
+    }
     return pa.table(arrays) if arrays else pa.table({}).slice(0, 0)
 
 
@@ -170,16 +171,19 @@ def _to_polars(self: Table) -> Any:
     1
     """
     pl = _require("polars", "to_polars")
-    series = []
-    for name in self.column_names:
-        values, valid = self.column(name), self.mask(name)
-        if valid.all() and values.dtype != object:
-            series.append(pl.Series(name, values))
-        else:
-            dtype = {"f": pl.Float64, "i": pl.Int64, "b": pl.Boolean, "O": pl.String}[values.dtype.kind]
-            items = [v if ok else None for v, ok in zip(values.tolist(), valid, strict=True)]
-            series.append(pl.Series(name, items, dtype=dtype))
-    return pl.DataFrame(series)
+    dtypes = {"f": pl.Float64, "i": pl.Int64, "b": pl.Boolean, "O": pl.String}
+    return pl.DataFrame(
+        [
+            pl.Series(name, v)
+            if m.all() and v.dtype != object
+            else pl.Series(
+                name,
+                [x if ok else None for x, ok in zip(v.tolist(), m, strict=True)],
+                dtype=dtypes[v.dtype.kind],
+            )
+            for name, v, m in _cols(self)
+        ]
+    )
 
 
 def _to_pandas(self: Table) -> Any:
@@ -192,15 +196,11 @@ def _to_pandas(self: Table) -> Any:
     ['A', 'B', 'C']
     """
     pd = _require("pandas", "to_pandas")
-    columns = {}
-    for name in self.column_names:
-        values, valid = self.column(name), self.mask(name)
-        if valid.all() or values.dtype.kind in "fO":
-            columns[name] = values
-        elif values.dtype.kind == "i":
-            columns[name] = pd.arrays.IntegerArray(values, ~valid)
-        else:
-            columns[name] = pd.arrays.BooleanArray(values, ~valid)
+    nullable = {"i": pd.arrays.IntegerArray, "b": pd.arrays.BooleanArray}
+    columns = {
+        name: v if m.all() or v.dtype.kind in "fO" else nullable[v.dtype.kind](v, ~m)
+        for name, v, m in _cols(self)
+    }
     return pd.DataFrame(columns, index=pd.RangeIndex(self.num_rows))
 
 
@@ -280,31 +280,24 @@ def _from_table(
     zs = table[z].astype(float) if z is not None else np.zeros(len(xs))
     parts_of = table[part] if part is not None else np.zeros(len(xs), dtype=np.int64)
     coords = np.column_stack([xs, ys, zs])
-    breaks = [0]
-    features = []
-    first_rows = []
-    f = -1
+    breaks, features, first_rows = [0], [], []
     for i in range(len(xs)):
-        new_feature = i == 0 or ids[i] != ids[i - 1]
-        if new_feature or parts_of[i] != parts_of[i - 1]:
+        new_f = i == 0 or ids[i] != ids[i - 1]
+        if new_f or parts_of[i] != parts_of[i - 1]:
             if i > 0:
                 breaks.append(i)
-            if new_feature:
-                f += 1
+            if new_f:
                 first_rows.append(i)
-            features.append(f)
+            features.append(len(first_rows) - 1)
     breaks.append(len(xs))
-    pieces = [coords[a:b] for a, b in pairwise(breaks)]
-    if not len(xs):
-        pieces, features = [], []
+    pieces = [coords[a:b] for a, b in pairwise(breaks)] if len(xs) else []
     skip = {feature, x, y, z, part}
-    vertex = {n: table[n] for n in table.column_names if n not in skip}
     return Polylines(
         pieces,
         closed=closed,
         features=features,
         attributes={feature: ids[first_rows]},
-        vertex_attributes=vertex,
+        vertex_attributes={n: table[n] for n in table.column_names if n not in skip},
         crs=crs,
         length_unit=length_unit,
     )

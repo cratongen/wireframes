@@ -42,6 +42,14 @@ impl Sign {
     pub fn times(self, o: Sign) -> Sign {
         Sign::of((self.to_i8() * o.to_i8()) as f64)
     }
+
+    pub fn to_ordering(self) -> std::cmp::Ordering {
+        match self {
+            Sign::Negative => std::cmp::Ordering::Less,
+            Sign::Zero => std::cmp::Ordering::Equal,
+            Sign::Positive => std::cmp::Ordering::Greater,
+        }
+    }
 }
 
 fn c2(p: [f64; 2]) -> Coord<f64> {

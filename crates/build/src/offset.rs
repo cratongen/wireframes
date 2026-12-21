@@ -1,27 +1,6 @@
 use wireframes_core::{Error, Mesh, Result};
 
-use crate::geom::{add, cross, dot, norm, normalize, scale, sub};
-
-/// Angle-weighted vertex normals (unit length, zero where undefined).
-pub(crate) fn vertex_normals(mesh: &Mesh) -> Vec<[f64; 3]> {
-    let v = mesh.vertices();
-    let mut n = vec![[0.0; 3]; v.len()];
-    for t in mesh.triangles() {
-        let c = t.map(|i| v[i as usize]);
-        let fnorm = normalize(cross(sub(c[1], c[0]), sub(c[2], c[0])));
-        for k in 0..3 {
-            let e1 = sub(c[(k + 1) % 3], c[k]);
-            let e2 = sub(c[(k + 2) % 3], c[k]);
-            let (l1, l2) = (norm(e1), norm(e2));
-            if l1 == 0.0 || l2 == 0.0 {
-                continue;
-            }
-            let angle = (dot(e1, e2) / (l1 * l2)).clamp(-1.0, 1.0).acos();
-            n[t[k] as usize] = add(n[t[k] as usize], scale(fnorm, angle));
-        }
-    }
-    n.into_iter().map(normalize).collect()
-}
+use crate::geom::{add, scale};
 
 pub fn offset(mesh: &Mesh, distance: f64) -> Result<Mesh> {
     if !distance.is_finite() {
@@ -29,7 +8,7 @@ pub fn offset(mesh: &Mesh, distance: f64) -> Result<Mesh> {
             "distance must be finite, got {distance}"
         )));
     }
-    let normals = vertex_normals(mesh);
+    let normals = wireframes_ops::vertex_normals(mesh);
     let v: Vec<[f64; 3]> = mesh
         .vertices()
         .iter()

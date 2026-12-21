@@ -1,7 +1,8 @@
 //! Seeded synthetic meshes for tests in every wireframes crate. Solids wind
 //! counter-clockwise seen from outside.
 
-use crate::Mesh;
+use crate::predicates::{Sign, side_of_plane};
+use crate::{Mesh, vec3};
 
 /// SplitMix64: small, seeded, and identical on every platform.
 #[derive(Clone, Debug)]
@@ -40,31 +41,34 @@ fn mesh(vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Mesh {
     Mesh::new(vertices, triangles).expect("fixture is valid")
 }
 
+fn quad_grid(outer: u32, inner: u32, quad: impl Fn(u32, u32) -> [u32; 4]) -> Vec<[u32; 3]> {
+    let mut f = Vec::with_capacity(2 * outer as usize * inner as usize);
+    for o in 0..outer {
+        for i in 0..inner {
+            let [a, b, c, d] = quad(o, i);
+            f.push([a, b, c]);
+            f.push([a, c, d]);
+        }
+    }
+    f
+}
+
 /// Axis-aligned box; faces in the order bottom, top, front (`-y`), back, left (`-x`), right, two each.
 pub fn box_mesh(min: [f64; 3], max: [f64; 3]) -> Mesh {
     let v = (0..8)
-        .map(|i| {
-            [
-                if i & 1 == 0 { min[0] } else { max[0] },
-                if i & 2 == 0 { min[1] } else { max[1] },
-                if i & 4 == 0 { min[2] } else { max[2] },
-            ]
-        })
+        .map(|i| [0, 1, 2].map(|k| if i & (1 << k) == 0 { min[k] } else { max[k] }))
         .collect();
-    let t = vec![
-        [0, 2, 3],
-        [0, 3, 1],
-        [4, 5, 7],
-        [4, 7, 6],
-        [0, 1, 5],
-        [0, 5, 4],
-        [2, 6, 7],
-        [2, 7, 3],
-        [0, 4, 6],
-        [0, 6, 2],
-        [1, 3, 7],
-        [1, 7, 5],
-    ];
+    let t = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [0, 4, 6, 2],
+        [1, 3, 7, 5],
+    ]
+    .into_iter()
+    .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+    .collect();
     mesh(v, t)
 }
 
@@ -89,7 +93,7 @@ pub fn tetrahedron() -> Mesh {
 /// Unit icosphere at the origin, `subdivisions` times split (20 * 4^s faces).
 pub fn sphere(subdivisions: u32) -> Mesh {
     let t = (1.0 + 5f64.sqrt()) / 2.0;
-    let mut v: Vec<[f64; 3]> = vec![
+    let mut v: Vec<[f64; 3]> = [
         [-1.0, t, 0.0],
         [1.0, t, 0.0],
         [-1.0, -t, 0.0],
@@ -102,7 +106,10 @@ pub fn sphere(subdivisions: u32) -> Mesh {
         [t, 0.0, 1.0],
         [-t, 0.0, -1.0],
         [-t, 0.0, 1.0],
-    ];
+    ]
+    .into_iter()
+    .map(vec3::normalize)
+    .collect();
     let mut f: Vec<[u32; 3]> = vec![
         [0, 11, 5],
         [0, 5, 1],
@@ -125,17 +132,12 @@ pub fn sphere(subdivisions: u32) -> Mesh {
         [8, 6, 7],
         [9, 8, 1],
     ];
-    let unit = |p: [f64; 3]| {
-        let n = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
-        p.map(|x| x / n)
-    };
-    v = v.into_iter().map(unit).collect();
     for _ in 0..subdivisions {
         let mut mid = std::collections::HashMap::new();
         let mut split = |a: u32, b: u32, v: &mut Vec<[f64; 3]>| {
             *mid.entry((a.min(b), a.max(b))).or_insert_with(|| {
                 let (p, q) = (v[a as usize], v[b as usize]);
-                v.push(unit([0, 1, 2].map(|k| 0.5 * (p[k] + q[k]))));
+                v.push(vec3::normalize(vec3::lerp(p, q, 0.5)));
                 v.len() as u32 - 1
             })
         };
@@ -166,14 +168,9 @@ pub fn torus(major: u32, minor: u32) -> Mesh {
         }
     }
     let id = |i: u32, j: u32| (i % major) * minor + (j % minor);
-    let mut f = vec![];
-    for i in 0..major {
-        for j in 0..minor {
-            let (a, b, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
-            f.push([a, b, c]);
-            f.push([a, c, d]);
-        }
-    }
+    let f = quad_grid(major, minor, |i, j| {
+        [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]
+    });
     mesh(v, f)
 }
 
@@ -184,11 +181,7 @@ pub fn flipped(m: &Mesh) -> Mesh {
 }
 
 pub fn translated(m: &Mesh, d: [f64; 3]) -> Mesh {
-    let v = m
-        .vertices()
-        .iter()
-        .map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
-        .collect();
+    let v = m.vertices().iter().map(|&p| vec3::add(p, d)).collect();
     m.clone().with_vertices(v).expect("same count")
 }
 
@@ -231,14 +224,9 @@ pub fn pit_surface(n: u32, seed: u64) -> Mesh {
         }
     }
     let id = |i: u32, j: u32| j * n + i;
-    let mut f = vec![];
-    for j in 0..n - 1 {
-        for i in 0..n - 1 {
-            let (a, b, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
-            f.push([a, b, c]);
-            f.push([a, c, d]);
-        }
-    }
+    let f = quad_grid(n - 1, n - 1, |j, i| {
+        [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]
+    });
     mesh(v, f)
 }
 
@@ -296,9 +284,8 @@ pub fn edge_touching_cubes(welded: bool) -> Mesh {
         .iter()
         .map(|t| t.map(|i| first[i as usize]))
         .collect();
-    let welded = mesh(m.vertices().to_vec(), t);
-    welded
-        .filter_faces(&vec![true; welded.n_faces()])
+    mesh(m.vertices().to_vec(), t)
+        .filter_faces(&vec![true; m.n_faces()])
         .expect("same faces")
 }
 
@@ -318,24 +305,21 @@ pub fn voxels(cells: &[[i32; 3]]) -> Mesh {
                     continue;
                 }
                 let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
-                let q: Vec<u32> = [(0, 0), (1, 0), (1, 1), (0, 1)]
-                    .iter()
-                    .map(|&(da, db)| {
-                        let mut p = c;
-                        p[axis] += side;
-                        p[a] += da;
-                        p[b] += db;
-                        *ids.entry(p).or_insert_with(|| {
-                            v.push(p.map(f64::from));
-                            v.len() as u32 - 1
-                        })
+                let q = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(da, db)| {
+                    let mut p = c;
+                    p[axis] += side;
+                    p[a] += da;
+                    p[b] += db;
+                    *ids.entry(p).or_insert_with(|| {
+                        v.push(p.map(f64::from));
+                        v.len() as u32 - 1
                     })
-                    .collect();
-                if side == 1 {
-                    t.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+                });
+                t.extend(if side == 1 {
+                    [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]
                 } else {
-                    t.extend([[q[0], q[2], q[1]], [q[0], q[3], q[2]]]);
-                }
+                    [[q[0], q[2], q[1]], [q[0], q[3], q[2]]]
+                });
             }
         }
     }
@@ -371,7 +355,7 @@ pub fn vertex_touching_cubes() -> Mesh {
 /// `4.5 - 1 / 6`.
 pub fn vertex_touching_cavity() -> Mesh {
     let t = tetrahedron();
-    let mut v: Vec<[f64; 3]> = t.vertices().iter().map(|p| p.map(|x| 3.0 * x)).collect();
+    let mut v: Vec<[f64; 3]> = t.vertices().iter().map(|&p| vec3::scale(p, 3.0)).collect();
     let mut f = vec![];
     for &[a, b, c] in t.triangles() {
         let i = v.len() as u32;
@@ -383,25 +367,14 @@ pub fn vertex_touching_cavity() -> Mesh {
     v.extend_from_slice(&inner);
     for skip in 0..4 {
         let [a, b, c] = [0, 1, 2].map(|k| (skip + 1 + k) % 4);
-        let p = [a, b, c, skip].map(|i| inner[i]);
-        let d = |i: usize| [0, 1, 2].map(|k| p[i][k] - p[0][k]);
-        let (u, w, x) = (d(1), d(2), d(3));
-        let n = [
-            u[1] * w[2] - u[2] * w[1],
-            u[2] * w[0] - u[0] * w[2],
-            u[0] * w[1] - u[1] * w[0],
-        ];
-        let inward = n[0] * x[0] + n[1] * x[1] + n[2] * x[2] > 0.0;
+        let inward = side_of_plane(inner[skip], inner[a], inner[b], inner[c]) == Sign::Positive;
         let t = [a, b, c].map(|i| base + i as u32);
         f.push(if inward { t } else { [t[0], t[2], t[1]] });
     }
     mesh(v, f)
 }
 
-/// The unit cube and a tetrahedral cavity, wound inward, that shares the
-/// cube's edge from `(1, 1, 0)` to `(1, 1, 1)`: a cavity touching its outer
-/// shell along an edge, with coincident copies. Volume `1 - 1 / 32`.
-pub fn edge_touching_cavity() -> Mesh {
+fn cube_with_edge_tet(inward: bool) -> Mesh {
     let t = mesh(
         vec![
             [1.0, 1.0, 0.0],
@@ -411,12 +384,16 @@ pub fn edge_touching_cavity() -> Mesh {
         ],
         vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
     );
-    let t = if t.validate(0.0).expect("valid").summary.inward_shells > 0 {
-        t
-    } else {
-        flipped(&t)
-    };
+    let is_inward = t.validate(0.0).expect("valid").summary.inward_shells > 0;
+    let t = if is_inward == inward { t } else { flipped(&t) };
     Mesh::concat(&[&cube(), &t]).expect("no labels")
+}
+
+/// The unit cube and a tetrahedral cavity, wound inward, that shares the
+/// cube's edge from `(1, 1, 0)` to `(1, 1, 1)`: a cavity touching its outer
+/// shell along an edge, with coincident copies. Volume `1 - 1 / 32`.
+pub fn edge_touching_cavity() -> Mesh {
+    cube_with_edge_tet(true)
 }
 
 /// The box from `0` to `4` with two unit cavities, wound inward, from `1` to
@@ -485,21 +462,7 @@ pub mod broken {
     /// edge from `(1, 1, 0)` to `(1, 1, 1)`: closed shells in contact along
     /// an edge with overlapping interiors.
     pub fn edge_overlapping_shells() -> Mesh {
-        let t = mesh(
-            vec![
-                [1.0, 1.0, 0.0],
-                [1.0, 1.0, 1.0],
-                [0.5, 0.75, 0.5],
-                [0.75, 0.5, 0.5],
-            ],
-            vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
-        );
-        let t = if t.validate(0.0).expect("valid").summary.inward_shells > 0 {
-            flipped(&t)
-        } else {
-            t
-        };
-        Mesh::concat(&[&cube(), &t]).expect("no labels")
+        cube_with_edge_tet(false)
     }
 
     /// A cube with face 0 reversed (3 inconsistent edges).

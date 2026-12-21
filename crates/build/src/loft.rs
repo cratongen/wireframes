@@ -1,6 +1,7 @@
+use wireframes_core::tolerance::{canonical, check_finite};
 use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
-use crate::geom::{add, centroid, check_finite, cross, dot, newell, norm, normalize, scale, sub};
+use crate::geom::{add, centroid, cross, dot, face_normal, newell, norm, normalize, scale, sub};
 use crate::polygon::triangulate_region;
 
 #[derive(Clone, Debug)]
@@ -15,7 +16,7 @@ impl Default for LoftOptions {
 }
 
 fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    norm(cross(sub(b, a), sub(c, a))) / 2.0
+    norm(face_normal([a, b, c])) / 2.0
 }
 
 /// Area centroid of a planar ring, or its vertex average when the ring has no area.
@@ -48,7 +49,7 @@ fn overlay(ring: &[[f64; 3]], centre: [f64; 3], axis: [f64; 3]) -> Vec<[f64; 3]>
 /// not depend on where the ring was digitized from.
 fn canonical_start(ring: &[[f64; 3]]) -> usize {
     let n = ring.len();
-    let key = |p: &[f64; 3]| p.map(|c| if c == 0.0 { 0.0 } else { c });
+    let key = |p: &[f64; 3]| p.map(canonical);
     let cmp = |a: &[f64; 3], b: &[f64; 3]| {
         let (a, b) = (key(a), key(b));
         a[0].total_cmp(&b[0])
@@ -128,7 +129,7 @@ fn link(a: &[[f64; 3]], b: &[[f64; 3]]) -> Vec<[(bool, usize); 3]> {
 }
 
 pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
-    check_finite("sections", sections.vertices())?;
+    check_finite(sections.vertices(), "sections")?;
     if sections.len() < 2 {
         return Err(Error::invalid(format!(
             "sections must hold at least 2 features, got {}",
@@ -281,9 +282,7 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
             )));
         }
     }
-    Ok(mesh
-        .with_crs(sections.crs.clone())
-        .with_length_unit(sections.length_unit.clone()))
+    Ok(mesh.with_meta(&sections.crs, &sections.length_unit))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use wireframes_core::predicates::orient2d;
 use wireframes_core::{Error, HalfEdges, Mesh, Result};
 
 use crate::extrude::boundary_half_edges;
-use crate::geom::triangulate_rings;
+use crate::geom::{flip_tris, triangulate_rings};
 
 pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
     if !z.is_finite() {
@@ -46,9 +46,7 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
     }
     let mut tris: Vec<[u32; 3]> = surface.triangles().to_vec();
     if up != above {
-        for t in &mut tris {
-            t.swap(1, 2);
-        }
+        flip_tris(&mut tris);
     }
     let mut verts = v.to_vec();
     let mut base_of = vec![u32::MAX; v.len()];
@@ -59,7 +57,6 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
         verts.push([p[0], p[1], z]);
         base_ring.push([p[0], p[1], z]);
     }
-    let n_top = tris.len();
     let rim = boundary_half_edges(&tris);
     for &[a, b] in &rim {
         let (a0, b0) = (base_of[a as usize], base_of[b as usize]);
@@ -79,25 +76,14 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
         .iter()
         .any(|t| (0..3).any(|e| [local(t[e]), local(t[(e + 1) % 3])] == want));
     if !has {
-        for t in &mut base_t {
-            t.swap(1, 2);
-        }
+        flip_tris(&mut base_t);
     }
     tris.extend(base_t.iter().map(|t| t.map(local)));
-    let face = surface.face_attributes().take_or_null(
-        &(0..tris.len())
-            .map(|f| (f < n_top).then_some(f as u32))
-            .collect::<Vec<_>>(),
-    );
-    let vertex = surface.vertex_attributes().take_or_null(
-        &(0..verts.len())
-            .map(|i| (i < v.len()).then_some(i as u32))
-            .collect::<Vec<_>>(),
-    );
-    let mesh = Mesh::new(verts, tris)?.with_attributes(vertex, face)?;
-    Ok(mesh
-        .with_crs(surface.crs.clone())
-        .with_length_unit(surface.length_unit.clone()))
+    let face = surface.face_attributes().pad_nulls(tris.len());
+    let vertex = surface.vertex_attributes().pad_nulls(verts.len());
+    Ok(Mesh::new(verts, tris)?
+        .with_attributes(vertex, face)?
+        .with_meta_from(surface))
 }
 
 #[cfg(test)]

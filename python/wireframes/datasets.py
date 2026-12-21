@@ -118,14 +118,8 @@ def topography(seed: int = 0, *, n: int = 400, size: float = 800.0) -> Mesh:
     phase = rng.uniform(0, 2 * np.pi, 2)
     noise = 2.0 * rng.standard_normal(len(xy))
     z = 300.0 + 15.0 * np.sin(xy[:, 0] / 150 + phase[0]) + 10.0 * np.cos(xy[:, 1] / 110 + phase[1]) + noise
-    pts = ORIGIN + np.column_stack([xy, z])
-    surface = dtm(PointSet(pts, length_unit="m"))
-    return Mesh(
-        surface.coords,
-        surface.triangles,
-        vertex_attributes={"z_noise": noise},
-        length_unit="m",
-    )
+    surface = dtm(PointSet(ORIGIN + np.column_stack([xy, z]), length_unit="m"))
+    return Mesh(surface.coords, surface.triangles, vertex_attributes={"z_noise": noise}, length_unit="m")
 
 
 def pit(

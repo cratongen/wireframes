@@ -4,6 +4,7 @@ pub mod close;
 pub mod contour;
 pub mod decimate;
 pub mod dtm;
+mod edit;
 pub mod extrude;
 mod geom;
 pub mod loft;

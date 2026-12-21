@@ -11,13 +11,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use wireframes_core::exact::shell_volume_sign;
 use wireframes_core::intersect::{SegTri, TriTri, seg_tri, tri_tri};
 use wireframes_core::predicates::{Sign, collinear3, orient2d_axis, orient3d};
-use wireframes_core::{Aabb, Bvh, Mesh, Result};
+use wireframes_core::topology::Shells;
+use wireframes_core::{Aabb, Bvh, EdgeMap, Mesh, Result, vec3};
 
-use crate::round::{box_meets, hot_box, up};
+use crate::round::{RoundingReport, box_meets, facing, half_ulp, hot_box, shell_within_tube, up};
+use crate::util::{compact_verts, coord_key, rot_min, sort_dedup};
 
 /// One input under conforming.
+#[derive(Default)]
 struct Sheet {
     v: Vec<[f64; 3]>,
     rows: Vec<Option<u32>>,
@@ -52,20 +56,18 @@ struct Sheet {
 /// Whether faces `a` and `b`, with corners equal by coordinates counted as
 /// shared, cross or overlap: `validate`'s test for a pair of faces.
 fn clash(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    if coplanar_overlap(a, b) {
+        return true;
+    }
     let shared: Vec<(usize, usize)> = (0..3)
         .flat_map(|i| (0..3).map(move |j| (i, j)))
-        .filter(|&(i, j)| key(a[i]) == key(b[j]))
+        .filter(|&(i, j)| coord_key(a[i]) == coord_key(b[j]))
         .collect();
-    let coplanar = b.iter().all(|&p| orient3d(a[0], a[1], a[2], p) == 0.0);
-    if coplanar && tri_tri(a, b) == TriTri::CoplanarOverlap {
-        return shared.len() < 3;
-    }
     match shared[..] {
         [] => tri_tri(a, b) != TriTri::Disjoint,
         [(i, j)] => {
-            let opposite = |t: [[f64; 3]; 3], c: usize| (t[(c + 1) % 3], t[(c + 2) % 3]);
-            let (p, q) = opposite(a, i);
-            let (r, s) = opposite(b, j);
+            let opp = |t: [[f64; 3]; 3], c: usize| (t[(c + 1) % 3], t[(c + 2) % 3]);
+            let ((p, q), (r, s)) = (opp(a, i), opp(b, j));
             seg_tri(p, q, b).0 != SegTri::Miss || seg_tri(r, s, a).0 != SegTri::Miss
         }
         _ => false,
@@ -77,11 +79,9 @@ fn clash(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
 fn coplanar_overlap(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
     b.iter().all(|&p| orient3d(a[0], a[1], a[2], p) == 0.0)
         && tri_tri(a, b) == TriTri::CoplanarOverlap
-        && !a.iter().all(|p| b.iter().any(|q| key(*p) == key(*q)))
-}
-
-fn key(p: [f64; 3]) -> [u64; 3] {
-    p.map(|x| (x + 0.0).to_bits())
+        && !a
+            .iter()
+            .all(|p| b.iter().any(|q| coord_key(*p) == coord_key(*q)))
 }
 
 /// `|det(b - a, c - a, d - a)| / 6`, the volume of tetrahedron `a b c d`,
@@ -95,28 +95,13 @@ impl Sheet {
         let mut s = Sheet {
             v: m.vertices().to_vec(),
             rows: (0..m.n_vertices() as u32).map(Some).collect(),
-            t: vec![],
-            alive: vec![],
-            src: vec![],
-            side: vec![],
-            edge: HashMap::new(),
-            at: HashMap::new(),
             inc: vec![vec![]; m.n_vertices()],
             kids: vec![vec![]; m.n_faces()],
-            boxes: Bvh::new(
-                &(0..m.n_faces() as u32)
-                    .map(|f| Aabb::from_points(&m.corners(f)))
-                    .collect::<Vec<_>>(),
-            ),
-            log: vec![],
-            live: 0,
-            attempts: 0,
-            wall: vec![],
-            strict: false,
-            coplanar: false,
+            boxes: Bvh::new(&m.face_aabbs()),
+            ..Default::default()
         };
         for (i, p) in m.vertices().iter().enumerate() {
-            s.at.entry(key(*p)).or_insert(i as u32);
+            s.at.entry(coord_key(*p)).or_insert(i as u32);
         }
         for (f, t) in m.triangles().iter().enumerate() {
             s.push(*t, f as u32, side.get(f).copied().unwrap_or(false));
@@ -240,29 +225,81 @@ impl Sheet {
     }
 
     fn vertex(&mut self, p: [f64; 3]) -> u32 {
-        if let Some(&i) = self.at.get(&key(p)) {
+        if let Some(&i) = self.at.get(&coord_key(p)) {
             return i;
         }
         self.v.push(p);
         self.rows.push(None);
         self.inc.push(vec![]);
         let i = self.v.len() as u32 - 1;
-        self.at.insert(key(p), i);
+        self.at.insert(coord_key(p), i);
         i
     }
 
     /// [`Sheet::place`], kept only when [`Sheet::commit`] accepts it.
     fn insert(&mut self, p: [f64; 3], f: usize, e: Option<usize>) -> Option<f64> {
-        let fresh = !self.at.contains_key(&key(p));
+        let fresh = !self.at.contains_key(&coord_key(p));
         let vol = self.place(p, f, e);
         if vol.is_some() && self.commit() {
             return vol;
         }
         self.log.clear();
         if fresh {
-            self.at.remove(&key(p));
+            self.at.remove(&coord_key(p));
         }
         None
+    }
+
+    fn insert_into_cand(
+        &mut self,
+        p: [f64; 3],
+        lo: [f64; 3],
+        hi: [f64; 3],
+        bvh: &Bvh,
+        faces: &[usize],
+    ) -> Option<f64> {
+        let mut cand = vec![];
+        bvh.query(&Aabb { min: lo, max: hi }, |i| cand.push(faces[i as usize]));
+        cand.sort_unstable();
+        for f in cand {
+            if !self.alive[f] {
+                continue;
+            }
+            let c = self.corners(f);
+            if !box_meets(&c, lo, hi) || c.iter().any(|&x| box_meets(&[x], lo, hi)) {
+                continue;
+            }
+            let e = (0..3).find(|&e| box_meets(&[c[e], c[(e + 1) % 3]], lo, hi));
+            if let Some(vol) = self.insert(p, f, e) {
+                return Some(vol);
+            }
+        }
+        None
+    }
+
+    fn recover_face_edges(
+        &mut self,
+        ids: [u32; 3],
+        c: [[f64; 3]; 3],
+        scale: f64,
+        on: bool,
+        stats: &mut ConformStats,
+    ) {
+        let k = dominant(c);
+        let reach = c
+            .iter()
+            .flatten()
+            .map(|x| scale * half_ulp(*x))
+            .fold(0.0, f64::max);
+        for e in 0..3 {
+            stats.steps += 1;
+            if let Some(vol) = self.recover(ids[e], ids[(e + 1) % 3], k, c, reach, on) {
+                if vol > 0.0 {
+                    stats.flips += 1;
+                }
+                stats.volume += vol;
+            }
+        }
     }
 
     /// Inserts point `p` into face `f`, on its edge `e` (splitting the face
@@ -289,16 +326,17 @@ impl Sheet {
                     .get(&(b, a, sf))
                     .or_else(|| self.edge.get(&(b, a, !sf)))?;
                 let sg = self.side[g];
-                let u = self.t[g];
-                let d = u[(0..3).find(|&k| u[k] != a && u[k] != b)?];
+                let d = *self.t[g].iter().find(|&&k| k != a && k != b)?;
                 let h = self.vertex(p);
+                self.kill(f);
+                self.kill(g);
+                self.push([a, h, x], self.src[f], sf);
+                self.push([h, b, x], self.src[f], sf);
                 if h == d && self.strict {
-                    self.kill(f);
-                    self.kill(g);
-                    self.push([a, h, x], self.src[f], sf);
-                    self.push([h, b, x], self.src[f], sf);
                     return Some(tet(c[0], c[1], c[2], p));
                 }
+                self.push([b, h, d], self.src[g], sg);
+                self.push([h, a, d], self.src[g], sg);
                 let vol = tet(c[0], c[1], c[2], p)
                     + tet(
                         self.v[b as usize],
@@ -306,12 +344,6 @@ impl Sheet {
                         self.v[d as usize],
                         p,
                     );
-                self.kill(f);
-                self.kill(g);
-                self.push([a, h, x], self.src[f], sf);
-                self.push([h, b, x], self.src[f], sf);
-                self.push([b, h, d], self.src[g], sg);
-                self.push([h, a, d], self.src[g], sg);
                 Some(up(vol))
             }
         }
@@ -319,6 +351,12 @@ impl Sheet {
 
     fn live_faces(&self) -> Vec<usize> {
         (0..self.t.len()).filter(|&f| self.alive[f]).collect()
+    }
+
+    fn live_faces_on(&self, side: bool) -> Vec<usize> {
+        (0..self.t.len())
+            .filter(|&f| self.alive[f] && self.side[f] == side)
+            .collect()
     }
 
     fn bvh(&self, faces: &[usize]) -> Bvh {
@@ -329,21 +367,17 @@ impl Sheet {
         Bvh::new(&boxes)
     }
 
-    fn mesh(&self, like: &Mesh) -> Result<(Mesh, Vec<u32>)> {
-        let faces = self.live_faces();
-        let mut id: Vec<Option<u32>> = vec![None; self.v.len()];
-        let (mut v, mut rows) = (vec![], vec![]);
-        let tris: Vec<[u32; 3]> = faces
+    fn mesh_faces(
+        &self,
+        faces: &[usize],
+        like: &Mesh,
+        map_row: impl Fn(u32) -> u32,
+    ) -> Result<(Mesh, Vec<u32>)> {
+        let (kept, tris, _) = compact_verts(self.v.len(), faces.iter().map(|&f| self.t[f]));
+        let v = kept.iter().map(|&i| self.v[i as usize]).collect();
+        let rows: Vec<Option<u32>> = kept
             .iter()
-            .map(|&f| {
-                self.t[f].map(|i| {
-                    *id[i as usize].get_or_insert_with(|| {
-                        v.push(self.v[i as usize]);
-                        rows.push(self.rows[i as usize]);
-                        v.len() as u32 - 1
-                    })
-                })
-            })
+            .map(|&i| self.rows[i as usize].map(&map_row))
             .collect();
         let src: Vec<u32> = faces.iter().map(|&f| self.src[f]).collect();
         let m = Mesh::new(v, tris)?
@@ -351,9 +385,12 @@ impl Sheet {
                 like.vertex_attributes().take_or_null(&rows),
                 like.face_attributes().take(&src),
             )?
-            .with_crs(like.crs.clone())
-            .with_length_unit(like.length_unit.clone());
+            .with_meta_from(like);
         Ok((m, src))
+    }
+
+    fn mesh(&self, like: &Mesh) -> Result<(Mesh, Vec<u32>)> {
+        self.mesh_faces(&self.live_faces(), like, |r| r)
     }
 
     /// Recovers edge `u w` by flipping the edges that cross it in the
@@ -375,51 +412,39 @@ impl Sheet {
         if has(self, u, w) || has(self, w, u) {
             return Some(0.0);
         }
+        let len = vec3::norm(vec3::face_normal(plane));
         let near = |p: [f64; 3]| {
-            let n = {
-                let a = [0, 1, 2].map(|i| plane[1][i] - plane[0][i]);
-                let b = [0, 1, 2].map(|i| plane[2][i] - plane[0][i]);
-                [
-                    a[1] * b[2] - a[2] * b[1],
-                    a[2] * b[0] - a[0] * b[2],
-                    a[0] * b[1] - a[1] * b[0],
-                ]
-            };
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
             len > 0.0 && orient3d(plane[0], plane[1], plane[2], p).abs() <= reach * len
         };
         let (pu, pw) = (self.v[u as usize], self.v[w as usize]);
         let side = |p: [f64; 3]| Sign::of(orient2d_axis(pu, pw, p, k));
+        let splits = |a, b, c, d| {
+            Sign::of(orient2d_axis(a, b, c, k)).times(Sign::of(orient2d_axis(a, b, d, k)))
+                == Sign::Negative
+        };
+        let other = |t: [u32; 3], a: u32, b: u32| t.into_iter().find(|&i| i != a && i != b);
         let mut crossing: VecDeque<(u32, u32)> = VecDeque::new();
         let mut fan: Vec<usize> = self.inc[u as usize]
             .iter()
             .copied()
             .filter(|&f| self.alive[f] && self.side[f] == on && self.t[f].contains(&u))
             .collect();
-        fan.sort_unstable();
-        fan.dedup();
+        sort_dedup(&mut fan);
+        let ahead = |x: [f64; 3]| vec3::dot(vec3::sub(x, pu), vec3::sub(pw, pu)) > 0.0;
         let mut first = None;
         for f in fan {
             let t = self.t[f];
             let i = (0..3).find(|&i| t[i] == u)?;
             let (p, q) = (t[(i + 1) % 3], t[(i + 2) % 3]);
-            let (sp, sq) = (side(self.v[p as usize]), side(self.v[q as usize]));
-            let ahead = |x: [f64; 3]| {
-                (0..3)
-                    .map(|a| (x[a] - pu[a]) * (pw[a] - pu[a]))
-                    .sum::<f64>()
-                    > 0.0
-            };
-            if sp == Sign::Zero && ahead(self.v[p as usize])
-                || sq == Sign::Zero && ahead(self.v[q as usize])
-            {
+            let (vp, vq) = (self.v[p as usize], self.v[q as usize]);
+            let (sp, sq) = (side(vp), side(vq));
+            if sp == Sign::Zero && ahead(vp) || sq == Sign::Zero && ahead(vq) {
                 return None;
             }
             if sp != sq
                 && sp != Sign::Zero
                 && sq != Sign::Zero
-                && Sign::of(orient2d_axis(self.v[p as usize], self.v[q as usize], pu, k))
-                    != Sign::of(orient2d_axis(self.v[p as usize], self.v[q as usize], pw, k))
+                && Sign::of(orient2d_axis(vp, vq, pu, k)) != Sign::of(orient2d_axis(vp, vq, pw, k))
             {
                 first = Some((p, q));
                 break;
@@ -433,8 +458,7 @@ impl Sheet {
                 return None;
             }
             let &g = self.edge.get(&(q, p, on))?;
-            let t = self.t[g];
-            let r = t[(0..3).find(|&i| t[i] != p && t[i] != q)?];
+            let r = other(self.t[g], p, q)?;
             if r == w {
                 break;
             }
@@ -450,14 +474,9 @@ impl Sheet {
             budget = budget.checked_sub(1)?;
             self.attempts += 1;
             let (&f1, &f2) = (self.edge.get(&(p, q, on))?, self.edge.get(&(q, p, on))?);
-            let (t1, t2) = (self.t[f1], self.t[f2]);
-            let r = t1[(0..3).find(|&i| t1[i] != p && t1[i] != q)?];
-            let s = t2[(0..3).find(|&i| t2[i] != p && t2[i] != q)?];
+            let (r, s) = (other(self.t[f1], p, q)?, other(self.t[f2], p, q)?);
             let (vp, vq, vr, vs) = [p, q, r, s].map(|x| self.v[x as usize]).into();
-            let convex = Sign::of(orient2d_axis(vr, vs, vp, k))
-                .times(Sign::of(orient2d_axis(vr, vs, vq, k)))
-                == Sign::Negative;
-            if !convex
+            if !splits(vr, vs, vp, vq)
                 || has(self, r, s)
                 || has(self, s, r)
                 || ![vp, vq, vr, vs].into_iter().all(near)
@@ -483,9 +502,7 @@ impl Sheet {
                 && a != Sign::Zero
                 && b != Sign::Zero
                 && a != b
-                && Sign::of(orient2d_axis(vr, vs, pu, k))
-                    .times(Sign::of(orient2d_axis(vr, vs, pw, k)))
-                    == Sign::Negative;
+                && splits(vr, vs, pu, pw);
             if crosses {
                 crossing.push_back((r, s));
             }
@@ -522,12 +539,8 @@ fn dominant(c: [[f64; 3]; 3]) -> usize {
         .expect("three axes")
 }
 
-/// Two inputs conformed where they agree to rounding, with the input face
-/// each face came from, how many points were inserted and edges flipped, and
-/// a bound on the volume between each input and its conformed copy.
-pub(crate) struct Conformed {
-    pub meshes: [Mesh; 2],
-    pub src: [Vec<u32>; 2],
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConformStats {
     pub inserted: usize,
     pub flips: usize,
     /// Faces of slots thinner than rounding cancelled before conforming.
@@ -537,16 +550,52 @@ pub(crate) struct Conformed {
     pub step_bound: usize,
 }
 
+impl ConformStats {
+    fn record_insert(&mut self, vol: f64) {
+        self.steps += 1;
+        self.inserted += 1;
+        self.volume += vol;
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.inserted += other.inserted;
+        self.flips += other.flips;
+        self.cancelled += other.cancelled;
+        self.volume = up(self.volume + other.volume);
+        self.steps += other.steps;
+        self.step_bound = self.step_bound.saturating_add(other.step_bound);
+    }
+
+    pub(crate) fn apply_to(&self, r: &mut RoundingReport, with_counts: bool) {
+        if with_counts {
+            r.inserted_points += self.inserted;
+            r.flipped_edges += self.flips;
+            r.cancelled_faces += self.cancelled;
+            r.steps += self.steps;
+        }
+        r.step_bound = r.step_bound.saturating_add(self.step_bound);
+        r.volume_bound = up(r.volume_bound + self.volume);
+    }
+}
+
+/// Two inputs conformed where they agree to rounding, with the input face
+/// each face came from, how many points were inserted and edges flipped, and
+/// a bound on the volume between each input and its conformed copy.
+pub(crate) struct Conformed {
+    pub meshes: [Mesh; 2],
+    pub src: [Vec<u32>; 2],
+    pub stats: ConformStats,
+}
+
 /// Conforms `a` and `b`; `None` when nothing changes, or when a conformed
 /// copy of a closed input is not a solid or one of an open input crosses
 /// itself.
 pub(crate) fn conform(a: &Mesh, b: &Mesh) -> Result<Option<Conformed>> {
     let mut s = [Sheet::new(a, &[]), Sheet::new(b, &[])];
-    for sheet in &mut s {
-        sheet.live = sheet.alive.len();
-    }
-    let bound = step_bound(a.n_vertices() + b.n_vertices(), a.n_faces() + b.n_faces());
-    let (mut inserted, mut flips, mut volume, mut steps) = (0, 0, 0.0, 0);
+    let mut stats = ConformStats {
+        step_bound: step_bound(a.n_vertices() + b.n_vertices(), a.n_faces() + b.n_faces()),
+        ..Default::default()
+    };
     let pts: [Vec<[f64; 3]>; 2] = [a.vertices().to_vec(), b.vertices().to_vec()];
     let rounds = a.n_vertices() + b.n_vertices() + 1;
     for _ in 0..rounds {
@@ -556,29 +605,13 @@ pub(crate) fn conform(a: &Mesh, b: &Mesh) -> Result<Option<Conformed>> {
             let faces = s[into].live_faces();
             let bvh = s[into].bvh(&faces);
             for &p in &pts[from] {
-                if s[into].at.contains_key(&key(p)) {
+                if s[into].at.contains_key(&coord_key(p)) {
                     continue;
                 }
-                let mut cand = vec![];
                 let (lo, hi) = hot_box(p, &[], false);
-                bvh.query(&Aabb { min: lo, max: hi }, |i| cand.push(faces[i as usize]));
-                cand.sort_unstable();
-                for f in cand {
-                    if !s[into].alive[f] {
-                        continue;
-                    }
-                    let c = s[into].corners(f);
-                    if !box_meets(&c, lo, hi) || c.iter().any(|&x| box_meets(&[x], lo, hi)) {
-                        continue;
-                    }
-                    let e = (0..3).find(|&e| box_meets(&[c[e], c[(e + 1) % 3]], lo, hi));
-                    if let Some(vol) = s[into].insert(p, f, e) {
-                        steps += 1;
-                        inserted += 1;
-                        volume += vol;
-                        changed = true;
-                        break;
-                    }
+                if let Some(vol) = s[into].insert_into_cand(p, lo, hi, &bvh, &faces) {
+                    stats.record_insert(vol);
+                    changed = true;
                 }
             }
         }
@@ -594,36 +627,24 @@ pub(crate) fn conform(a: &Mesh, b: &Mesh) -> Result<Option<Conformed>> {
                 continue;
             }
             let c = s[from].corners(f);
-            let Some(ids) = c
-                .iter()
-                .map(|p| s[into].at.get(&key(*p)).copied())
-                .collect::<Option<Vec<u32>>>()
-            else {
+            let (Some(&i0), Some(&i1), Some(&i2)) = (
+                s[into].at.get(&coord_key(c[0])),
+                s[into].at.get(&coord_key(c[1])),
+                s[into].at.get(&coord_key(c[2])),
+            ) else {
                 continue;
             };
-            let k = dominant(c);
-            let reach = c
-                .iter()
-                .flatten()
-                .map(|x| 4.0 * crate::round::half_ulp(*x))
-                .fold(0.0, f64::max);
-            for e in 0..3 {
-                steps += 1;
-                if let Some(vol) = s[into].recover(ids[e], ids[(e + 1) % 3], k, c, reach, false) {
-                    if vol > 0.0 {
-                        flips += 1;
-                    }
-                    volume += vol;
-                }
-            }
+            s[into].recover_face_edges([i0, i1, i2], c, 4.0, false, &mut stats);
         }
     }
-    steps += s[0].attempts + s[1].attempts;
+    stats.steps += s[0].attempts + s[1].attempts;
     assert!(
-        steps <= bound,
-        "conforming took {steps} steps, past its bound {bound}"
+        stats.steps <= stats.step_bound,
+        "conforming took {} steps, past its bound {}",
+        stats.steps,
+        stats.step_bound
     );
-    if inserted == 0 && flips == 0 {
+    if stats.inserted == 0 && stats.flips == 0 {
         return Ok(None);
     }
     let (ma, sa) = s[0].mesh(a)?;
@@ -635,15 +656,11 @@ pub(crate) fn conform(a: &Mesh, b: &Mesh) -> Result<Option<Conformed>> {
             return Ok(None);
         }
     }
+    stats.volume = up(stats.volume);
     Ok(Some(Conformed {
         meshes: [ma, mb],
         src: [sa, sb],
-        inserted,
-        flips,
-        cancelled: 0,
-        volume: up(volume),
-        steps,
-        step_bound: bound,
+        stats,
     }))
 }
 
@@ -670,7 +687,7 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            *at.entry(key(*p)).or_insert_with(|| {
+            *at.entry(coord_key(*p)).or_insert_with(|| {
                 first.push(i as u32);
                 first.len() as u32 - 1
             })
@@ -682,35 +699,19 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
         .iter()
         .map(|t| t.map(|i| canon[i as usize]))
         .collect();
-    let corners = |f: usize| tris[f].map(|i| v[i as usize]);
-    let normal = |c: [[f64; 3]; 3]| {
-        let (a, b) = (
-            [0, 1, 2].map(|k| c[1][k] - c[0][k]),
-            [0, 1, 2].map(|k| c[2][k] - c[0][k]),
-        );
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
+    let merged = Mesh::new(v, tris)?;
     let flush = |f: [[f64; 3]; 3], g: [[f64; 3]; 3]| {
-        let n = normal(f);
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let len = vec3::norm(vec3::face_normal(f));
         g.iter().all(|&p| {
             let reach = p
                 .iter()
                 .chain(f.iter().flatten())
-                .map(|x| 4.0 * crate::round::half_ulp(*x))
+                .map(|x| 4.0 * half_ulp(*x))
                 .fold(0.0, f64::max);
             orient3d(f[0], f[1], f[2], p).abs() <= reach * len
         })
     };
-    let bvh = Bvh::new(
-        &(0..tris.len())
-            .map(|f| Aabb::from_points(&corners(f)))
-            .collect::<Vec<_>>(),
-    );
+    let bvh = Bvh::new(&merged.face_aabbs());
     let overlap = |f: [[f64; 3]; 3], g: [[f64; 3]; 3]| {
         let k = dominant(f);
         [(f, g), (g, f)].iter().all(|&(t, u)| {
@@ -722,27 +723,22 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
             })
         })
     };
-    let mut pairs: Vec<Vec<usize>> = vec![vec![]; tris.len()];
-    for f in 0..tris.len() {
-        let cf = corners(f);
-        let n = normal(cf);
-        let (lo, hi) = cf.iter().fold(
-            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-            |(lo, hi), &p| {
-                let (a, b) = hot_box(p, &cf, true);
-                (
-                    [0, 1, 2].map(|k| lo[k].min(a[k])),
-                    [0, 1, 2].map(|k| hi[k].max(b[k])),
-                )
-            },
-        );
+    let nf = merged.n_faces();
+    let mut pairs: Vec<Vec<usize>> = vec![vec![]; nf];
+    for f in 0..nf {
+        let cf = merged.corners(f as u32);
+        let n = vec3::face_normal(cf);
+        let qb = cf.iter().fold(Aabb::empty(), |b, &p| {
+            let (min, max) = hot_box(p, &cf, true);
+            b.union(&Aabb { min, max })
+        });
         let mut near = vec![];
-        bvh.query(&Aabb { min: lo, max: hi }, |g| near.push(g as usize));
+        bvh.query(&qb, |g| near.push(g as usize));
         near.sort_unstable();
         for g in near {
-            let cg = corners(g);
+            let cg = merged.corners(g as u32);
             if g <= f
-                || crate::round::facing(cg, n) != Sign::Negative
+                || facing(cg, n) != Sign::Negative
                 || !flush(cf, cg)
                 || !flush(cg, cf)
                 || !overlap(cf, cg)
@@ -753,8 +749,8 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
             pairs[g].push(f);
         }
     }
-    let mut colour: Vec<Option<bool>> = vec![None; tris.len()];
-    for start in 0..tris.len() {
+    let mut colour: Vec<Option<bool>> = vec![None; nf];
+    for start in 0..nf {
         if colour[start].is_some() || pairs[start].is_empty() {
             continue;
         }
@@ -768,9 +764,7 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
                         colour[g] = Some(!c);
                         queue.push_back(g);
                     }
-                    Some(x) if x == c => {
-                        return Ok(None);
-                    }
+                    Some(x) if x == c => return Ok(None),
                     _ => {}
                 }
             }
@@ -780,60 +774,38 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
         return Ok(None);
     }
     let side: Vec<bool> = colour.iter().map(|c| *c == Some(true)).collect();
-    let merged = Mesh::new(v.clone(), tris.clone())?;
     let mut sh = Sheet::new(&merged, &side);
-    sh.live = sh.alive.len();
     if strict {
         sh.strict = true;
         sh.coplanar = coplanar;
         sh.wall = colour.iter().map(Option::is_some).collect();
     }
-    let bound = step_bound(2 * v.len(), tris.len());
-    let (mut inserted, mut flips, mut volume, mut steps) = (0, 0, 0.0, 0);
+    let mut stats = ConformStats {
+        step_bound: step_bound(2 * merged.n_vertices(), nf),
+        ..Default::default()
+    };
     let mut done: HashSet<(u32, bool)> = HashSet::new();
-    for _ in 0..2 * v.len() + 1 {
+    for _ in 0..2 * merged.n_vertices() + 1 {
         let mut changed = false;
         for into in [false, true] {
-            let faces: Vec<usize> = sh
-                .live_faces()
-                .into_iter()
-                .filter(|&f| sh.side[f] == into)
-                .collect();
+            let faces = sh.live_faces_on(into);
             let bvh = sh.bvh(&faces);
             let mut from: Vec<u32> = sh
-                .live_faces()
+                .live_faces_on(!into)
                 .into_iter()
-                .filter(|&f| sh.side[f] != into)
                 .flat_map(|f| sh.t[f])
                 .collect();
-            from.sort_unstable();
-            from.dedup();
+            sort_dedup(&mut from);
             for h in from {
                 if done.contains(&(h, into)) {
                     continue;
                 }
                 let p = sh.v[h as usize];
                 let (lo, hi) = hot_box(p, &[p], true);
-                let mut cand = vec![];
-                bvh.query(&Aabb { min: lo, max: hi }, |i| cand.push(faces[i as usize]));
-                cand.sort_unstable();
-                for f in cand {
-                    if !sh.alive[f] {
-                        continue;
-                    }
-                    let c = sh.corners(f);
-                    if !box_meets(&c, lo, hi) || c.iter().any(|&x| box_meets(&[x], lo, hi)) {
-                        continue;
-                    }
-                    let e = (0..3).find(|&e| box_meets(&[c[e], c[(e + 1) % 3]], lo, hi));
-                    if let Some(vol) = sh.insert(p, f, e) {
-                        done.insert((h, into));
-                        steps += 1;
-                        inserted += 1;
-                        volume += vol;
-                        changed = true;
-                        break;
-                    }
+                if let Some(vol) = sh.insert_into_cand(p, lo, hi, &bvh, &faces) {
+                    done.insert((h, into));
+                    stats.record_insert(vol);
+                    changed = true;
                 }
             }
         }
@@ -846,99 +818,58 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
             continue;
         }
         let other = !sh.side[f];
-        let uses = |sh: &Sheet, x: u32| {
+        let ids = sh.t[f];
+        if !ids.iter().all(|&x| {
             sh.inc[x as usize]
                 .iter()
                 .any(|&g| sh.alive[g] && sh.side[g] == other && sh.t[g].contains(&x))
-        };
-        let ids = sh.t[f];
-        if !ids.iter().all(|&x| uses(&sh, x)) {
+        }) {
             continue;
         }
         let c = sh.corners(f);
-        let k = dominant(c);
-        let reach = c
-            .iter()
-            .flatten()
-            .map(|x| 8.0 * crate::round::half_ulp(*x))
-            .fold(0.0, f64::max);
-        for e in 0..3 {
-            steps += 1;
-            if let Some(vol) = sh.recover(ids[e], ids[(e + 1) % 3], k, c, reach, other) {
-                if vol > 0.0 {
-                    flips += 1;
-                }
-                volume += vol;
-            }
-        }
+        sh.recover_face_edges(ids, c, 8.0, other, &mut stats);
     }
-    steps += sh.attempts;
+    stats.steps += sh.attempts;
     assert!(
-        steps <= bound,
-        "closing slots took {steps} steps, past its bound {bound}"
+        stats.steps <= stats.step_bound,
+        "closing slots took {} steps, past its bound {}",
+        stats.steps,
+        stats.step_bound
     );
-    let rot = |t: [u32; 3]| {
-        let k = (0..3).min_by_key(|&k| t[k]).expect("three corners");
-        [t[k], t[(k + 1) % 3], t[(k + 2) % 3]]
-    };
     let live = sh.live_faces();
     let mut open: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
     let mut gone: HashSet<usize> = HashSet::new();
     for &f in &live {
         let t = sh.t[f];
-        if let Some(list) = open.get_mut(&rot([t[0], t[2], t[1]]))
+        if let Some(list) = open.get_mut(&rot_min([t[0], t[2], t[1]]))
             && let Some(g) = list.pop()
         {
             gone.insert(f);
             gone.insert(g);
             continue;
         }
-        open.entry(rot(t)).or_default().push(f);
+        open.entry(rot_min(t)).or_default().push(f);
     }
     if gone.is_empty() {
         return Ok(None);
     }
     let mut kept: Vec<usize> = live.into_iter().filter(|f| !gone.contains(f)).collect();
     let (voids, held) = thin_voids(&sh.v, &kept.iter().map(|&f| sh.t[f]).collect::<Vec<_>>())?;
-    volume += held;
+    stats.volume += held;
     if !voids.is_empty() {
         let drop: HashSet<usize> = voids.iter().map(|&k| kept[k]).collect();
         kept.retain(|f| !drop.contains(f));
     }
-    let mut id: Vec<Option<u32>> = vec![None; sh.v.len()];
-    let (mut nv, mut rows) = (vec![], vec![]);
-    let t: Vec<[u32; 3]> = kept
-        .iter()
-        .map(|&f| {
-            sh.t[f].map(|i| {
-                *id[i as usize].get_or_insert_with(|| {
-                    nv.push(sh.v[i as usize]);
-                    rows.push(sh.rows[i as usize].map(|r| first[r as usize]));
-                    nv.len() as u32 - 1
-                })
-            })
-        })
-        .collect();
-    let src: Vec<u32> = kept.iter().map(|&f| sh.src[f]).collect();
-    let out = Mesh::new(nv, t)?
-        .with_attributes(
-            m.vertex_attributes().take_or_null(&rows),
-            m.face_attributes().take(&src),
-        )?
-        .with_crs(m.crs.clone())
-        .with_length_unit(m.length_unit.clone());
+    let (out, src) = sh.mesh_faces(&kept, m, |r| first[r as usize])?;
     if !out.validate(0.0)?.summary.is_solid() {
         return Ok(None);
     }
+    stats.cancelled = gone.len();
+    stats.volume = up(stats.volume);
     Ok(Some(Closed {
         mesh: out,
         src,
-        cancelled: gone.len(),
-        inserted,
-        flips,
-        volume: up(volume),
-        steps,
-        step_bound: bound,
+        stats,
     }))
 }
 
@@ -948,51 +879,23 @@ fn close_slots(m: &Mesh, strict: bool, coplanar: bool) -> Result<Option<Closed>>
 /// thinner than rounding, which closing a slot can seal off. Also returns the
 /// exact volume those voids hold, rounded up.
 fn thin_voids(v: &[[f64; 3]], tris: &[[u32; 3]]) -> Result<(Vec<usize>, f64)> {
-    use wireframes_core::EdgeMap;
-    use wireframes_core::exact::shell_volume_sign;
-    use wireframes_core::topology::Shells;
-    let mut id: HashMap<u32, u32> = HashMap::new();
-    let mut pts = vec![];
-    let local: Vec<[u32; 3]> = tris
-        .iter()
-        .map(|t| {
-            t.map(|i| {
-                *id.entry(i).or_insert_with(|| {
-                    pts.push(v[i as usize]);
-                    pts.len() as u32 - 1
-                })
-            })
-        })
-        .collect();
+    let (kept, local, _) = compact_verts(v.len(), tris.iter().copied());
+    let pts: Vec<[f64; 3]> = kept.iter().map(|&i| v[i as usize]).collect();
     let m = Mesh::new(pts.clone(), local.clone())?;
     let shells = Shells::new(&m, &EdgeMap::new(&m, None));
-    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut groups = vec![vec![]; shells.count];
     for (k, &s) in shells.of.iter().enumerate() {
-        groups.entry(s).or_default().push(k);
+        groups[s as usize].push(k);
     }
-    let mut keys: Vec<u32> = groups.keys().copied().collect();
-    keys.sort_unstable();
     let (mut out, mut total) = (vec![], 0.0);
-    for g in keys {
-        let ks = &groups[&g];
+    for ks in &groups {
         let faces: Vec<[u32; 3]> = ks.iter().map(|&k| local[k]).collect();
         if ks.len() == local.len() || shell_volume_sign(&pts, &faces) != Sign::Negative {
             continue;
         }
-        let corners: Vec<[[f64; 3]; 3]> =
-            faces.iter().map(|t| t.map(|i| pts[i as usize])).collect();
-        let held = crate::round::volume_change(&corners, &[]);
-        let allowed: f64 = corners
-            .iter()
-            .map(|c| {
-                let rho = c
-                    .iter()
-                    .map(|p| crate::round::norm(p.map(crate::round::half_ulp)))
-                    .fold(0.0, f64::max);
-                crate::round::tube(*c, 2.0 * up(rho))
-            })
-            .sum();
-        if held <= allowed {
+        if let Some(held) = shell_within_tube(&pts, &faces, |i| {
+            up(vec3::norm(pts[i as usize].map(half_ulp)))
+        }) {
             out.extend(ks);
             total += held;
         }
@@ -1017,16 +920,14 @@ fn close_all(m: &Mesh, strict: bool) -> Result<Option<Closed>> {
         };
         acc = Some(match acc {
             None => next,
-            Some(c) => Closed {
-                src: next.src.iter().map(|&f| c.src[f as usize]).collect(),
-                cancelled: c.cancelled + next.cancelled,
-                inserted: c.inserted + next.inserted,
-                flips: c.flips + next.flips,
-                volume: up(c.volume + next.volume),
-                steps: c.steps + next.steps,
-                step_bound: c.step_bound.saturating_add(next.step_bound),
-                mesh: next.mesh,
-            },
+            Some(mut c) => {
+                c.stats.add(next.stats);
+                Closed {
+                    src: next.src.iter().map(|&f| c.src[f as usize]).collect(),
+                    mesh: next.mesh,
+                    stats: c.stats,
+                }
+            }
         });
     }
     Ok(acc)
@@ -1039,12 +940,14 @@ fn close_all(m: &Mesh, strict: bool) -> Result<Option<Closed>> {
 struct Closed {
     mesh: Mesh,
     src: Vec<u32>,
-    cancelled: usize,
-    inserted: usize,
-    flips: usize,
-    volume: f64,
-    steps: usize,
-    step_bound: usize,
+    stats: ConformStats,
+}
+
+impl std::ops::Deref for Closed {
+    type Target = ConformStats;
+    fn deref(&self) -> &ConformStats {
+        &self.stats
+    }
 }
 
 /// `a` and `b` with their thin slots closed ([`close_slots`]), then conformed
@@ -1055,47 +958,80 @@ pub(crate) fn close_and_conform(a: &Mesh, b: &Mesh, strict: bool) -> Result<Opti
     if closed.iter().all(Option::is_none) {
         return Ok(None);
     }
-    let inputs = [a, b];
-    let meshes: [Mesh; 2] = [0, 1].map(|k| {
-        closed[k]
-            .as_ref()
-            .map_or_else(|| inputs[k].clone(), |c| c.mesh.clone())
-    });
-    let src: [Vec<u32>; 2] = [0, 1].map(|k| {
-        closed[k].as_ref().map_or_else(
-            || (0..inputs[k].n_faces() as u32).collect(),
-            |c| c.src.clone(),
-        )
-    });
-    let pre = closed.iter().flatten();
-    let cancelled: usize = pre.clone().map(|c| c.cancelled).sum();
-    let inserted: usize = pre.clone().map(|c| c.inserted).sum();
-    let flips: usize = pre.clone().map(|c| c.flips).sum();
-    let volume: f64 = pre.clone().map(|c| c.volume).sum();
-    let steps: usize = pre.clone().map(|c| c.steps).sum();
-    let bound = pre.map(|c| c.step_bound).fold(0, usize::saturating_add);
+    let mut stats = ConformStats::default();
+    let mut meshes = [a.clone(), b.clone()];
+    let mut src = [
+        (0..a.n_faces() as u32).collect::<Vec<_>>(),
+        (0..b.n_faces() as u32).collect::<Vec<_>>(),
+    ];
+    for (k, c) in closed.into_iter().enumerate() {
+        if let Some(c) = c {
+            let v = stats.volume + c.stats.volume;
+            stats.add(c.stats);
+            stats.volume = v;
+            meshes[k] = c.mesh;
+            src[k] = c.src;
+        }
+    }
     Ok(Some(match conform(&meshes[0], &meshes[1])? {
-        Some(c) => Conformed {
-            src: [0, 1].map(|k| c.src[k].iter().map(|&f| src[k][f as usize]).collect()),
-            inserted: c.inserted + inserted,
-            flips: c.flips + flips,
-            cancelled,
-            volume: up(c.volume + volume),
-            steps: c.steps + steps,
-            step_bound: c.step_bound.saturating_add(bound),
-            ..c
-        },
-        None => Conformed {
-            meshes,
-            src,
-            inserted,
-            flips,
-            cancelled,
-            volume: up(volume),
-            steps,
-            step_bound: bound,
-        },
+        Some(mut c) => {
+            c.stats.add(stats);
+            Conformed {
+                src: [0, 1].map(|k| c.src[k].iter().map(|&f| src[k][f as usize]).collect()),
+                ..c
+            }
+        }
+        None => {
+            stats.volume = up(stats.volume);
+            Conformed { meshes, src, stats }
+        }
     }))
+}
+
+/// Runs `run` on `(a, b)` and, if rounding did not certify the result, retries
+/// through the conforming and slot-closing stages, calling `on_conform` when a
+/// conformed stage succeeds.
+pub(crate) fn retry_with_conform<T>(
+    a: &Mesh,
+    b: &Mesh,
+    run: impl Fn(&Mesh, &Mesh, bool) -> Result<(T, bool)>,
+    on_conform: impl Fn(&mut T, &Conformed),
+) -> Result<T> {
+    let (mut result, mut certified) = run(a, b, false)?;
+    let conformed = if certified { None } else { conform(a, b)? };
+    let mut closed = None;
+    for (stage, descend) in [
+        (0, false),
+        (0, true),
+        (1, false),
+        (1, true),
+        (2, false),
+        (2, true),
+    ] {
+        if certified {
+            break;
+        }
+        if stage == 0 && descend {
+            let (first, ok) = run(a, b, true)?;
+            if ok {
+                result = first;
+                break;
+            }
+        }
+        if stage > 0 && !descend {
+            closed = close_and_conform(a, b, stage == 2)?;
+        }
+        let Some(c) = (if stage == 0 { &conformed } else { &closed }) else {
+            continue;
+        };
+        let (mut again, ok) = run(&c.meshes[0], &c.meshes[1], descend)?;
+        if ok {
+            on_conform(&mut again, c);
+            result = again;
+            certified = true;
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

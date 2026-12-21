@@ -1,4 +1,4 @@
-use wireframes_core::{Error, Mesh, Result, units};
+use wireframes_core::{Error, Mesh, Result, tolerance, units, vec3};
 
 fn with_geometry(mesh: &Mesh, vertices: Vec<[f64; 3]>, flip: bool) -> Result<Mesh> {
     let triangles = if flip {
@@ -14,8 +14,7 @@ fn with_geometry(mesh: &Mesh, vertices: Vec<[f64; 3]>, flip: bool) -> Result<Mes
             mesh.vertex_attributes().clone(),
             mesh.face_attributes().clone(),
         )?
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone()))
+        .with_meta_from(mesh))
 }
 
 /// Affine `m`, row-major, applied to column vectors; flips faces when `det < 0`.
@@ -29,10 +28,11 @@ pub fn transform(mesh: &Mesh, m: [[f64; 4]; 4]) -> Result<Mesh> {
             m[3]
         )));
     }
-    let a = |i: usize, j: usize| m[i][j];
-    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
-        - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
-        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    let det = vec3::det3([
+        [m[0][0], m[0][1], m[0][2]],
+        [m[1][0], m[1][1], m[1][2]],
+        [m[2][0], m[2][1], m[2][2]],
+    ]);
     let vertices = mesh
         .vertices()
         .iter()
@@ -45,14 +45,8 @@ pub fn transform(mesh: &Mesh, m: [[f64; 4]; 4]) -> Result<Mesh> {
 
 /// `InvalidInput` when `d` or a translated coordinate is not finite.
 pub fn translate(mesh: &Mesh, d: [f64; 3]) -> Result<Mesh> {
-    if d.iter().any(|x| !x.is_finite()) {
-        return Err(Error::invalid(format!("d must be finite: {d:?}")));
-    }
-    let vertices = mesh
-        .vertices()
-        .iter()
-        .map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
-        .collect();
+    tolerance::check_finite(&[d], "d")?;
+    let vertices = mesh.vertices().iter().map(|&p| vec3::add(p, d)).collect();
     mesh.clone().with_vertices(vertices)
 }
 

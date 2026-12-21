@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
-use wireframes_core::exact::{Expansion, ImplicitPoint};
+use wireframes_core::exact::{self, Expansion, ImplicitPoint, V3, cross, dot, ex, sub_f};
+use wireframes_core::intersect::{SegTri, classify_tri_signs};
 use wireframes_core::predicates::{
     Sign, kept_axes, orient2d_axis, orient3d, projection_axis, side_of_plane,
 };
@@ -23,31 +24,6 @@ pub struct Hit {
     pub entering: Option<bool>,
 }
 
-pub(crate) type V = [Expansion; 3];
-
-fn ex(p: [f64; 3]) -> V {
-    p.map(Expansion::from_f64)
-}
-
-pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> V {
-    [0, 1, 2].map(|k| Expansion::diff_f64(a[k], b[k]))
-}
-
-fn cross(u: &V, v: &V) -> V {
-    [0, 1, 2].map(|k| {
-        let (i, j) = ((k + 1) % 3, (k + 2) % 3);
-        u[i].product(&v[j]).diff(&u[j].product(&v[i]))
-    })
-}
-
-pub(crate) fn dot(u: &V, v: &V) -> Expansion {
-    (0..3).fold(Expansion::zero(), |acc, k| acc.sum(&u[k].product(&v[k])))
-}
-
-pub(crate) fn normal(t: &[[f64; 3]; 3]) -> V {
-    cross(&sub(t[1], t[0]), &sub(t[2], t[0]))
-}
-
 /// A ray `origin + t * dir`, `t >= 0`, or a segment `p + t * (q - p)`, `0 <= t <= 1`.
 /// Every decision uses the exact direction (`dir`, or `q - p` as an expansion).
 #[derive(Clone, Copy, Debug)]
@@ -63,10 +39,10 @@ impl Line {
         }
     }
 
-    fn dir(&self) -> V {
+    fn dir(&self) -> V3 {
         match *self {
             Line::Ray(_, d) => ex(d),
-            Line::Segment(p, q) => sub(q, p),
+            Line::Segment(p, q) => sub_f(q, p),
         }
     }
 
@@ -74,12 +50,12 @@ impl Line {
     fn triple(&self, u: [f64; 3], v: [f64; 3]) -> Sign {
         match *self {
             Line::Segment(p, q) => Sign::of(orient3d(u, v, q, p)),
-            Line::Ray(p, d) => dot(&cross(&sub(u, p), &sub(v, p)), &ex(d)).sign(),
+            Line::Ray(p, d) => dot(&cross(&sub_f(u, p), &sub_f(v, p)), &ex(d)).sign(),
         }
     }
 
     /// Homogeneous coordinates `(X, W)`, `W > 0`, of the exact point at `t`.
-    pub(crate) fn point_h(&self, t: &Param) -> (V, Expansion) {
+    pub(crate) fn point_h(&self, t: &Param) -> (V3, Expansion) {
         let (p, d) = (self.origin(), self.dir());
         let x = [0, 1, 2].map(|k| t.den.scale(p[k]).sum(&t.num.product(&d[k])));
         (x, t.den.clone())
@@ -121,16 +97,11 @@ impl Param {
     }
 
     pub(crate) fn cmp(&self, o: &Param) -> Ordering {
-        match self
-            .num
+        self.num
             .product(&o.den)
             .diff(&o.num.product(&self.den))
             .sign()
-        {
-            Sign::Negative => Ordering::Less,
-            Sign::Zero => Ordering::Equal,
-            Sign::Positive => Ordering::Greater,
-        }
+            .to_ordering()
     }
 
     pub(crate) fn mid(&self, o: &Param) -> Param {
@@ -172,7 +143,7 @@ pub(crate) fn face_hit(t: &[[f64; 3]; 3], face: u32, line: &Line) -> Option<RawH
             if sq != Sign::Zero { sq } else { sp.flip() }
         }
         Line::Ray(_, d) => {
-            let sw = dot(&normal(t), &ex(d)).sign();
+            let sw = dot(&exact::normal(t[0], t[1], t[2]), &ex(d)).sign();
             if sw != Sign::Zero && sp == sw {
                 return None;
             }
@@ -186,23 +157,19 @@ pub(crate) fn face_hit(t: &[[f64; 3]; 3], face: u32, line: &Line) -> Option<RawH
         return coplanar_hit(t, face, line);
     }
     let s = [0, 1, 2].map(|i| line.triple(t[i], t[(i + 1) % 3]));
-    if s.contains(&sw.flip()) {
-        return None;
-    }
-    let zeros: Vec<u8> = (0..3u8).filter(|&i| s[i as usize] == Sign::Zero).collect();
-    let (kind, corner) = match zeros[..] {
-        [] => (HitKind::Interior, None),
-        [_] => (HitKind::Edge, None),
-        [e, f] => (HitKind::Vertex, Some(if f == e + 1 { f } else { 0 })),
-        _ => unreachable!("the line crosses the plane, so not every triple vanishes"),
+    let (kind, corner) = match classify_tri_signs(s, sw)? {
+        SegTri::Interior => (HitKind::Interior, None),
+        SegTri::Edge(_) => (HitKind::Edge, None),
+        SegTri::Vertex(v) => (HitKind::Vertex, Some(v)),
+        SegTri::Miss | SegTri::Coplanar => unreachable!(),
     };
     let param = if sp == Sign::Zero {
         Param::zero()
     } else if at_end {
         Param::one()
     } else {
-        let n = normal(t);
-        Param::new(dot(&n, &sub(t[0], p)), dot(&n, &line.dir()))
+        let n = exact::normal(t[0], t[1], t[2]);
+        Param::new(dot(&n, &sub_f(t[0], p)), dot(&n, &line.dir()))
     };
     Some(RawHit {
         lo: param.clone(),
@@ -221,13 +188,13 @@ fn coplanar_hit(t: &[[f64; 3]; 3], face: u32, line: &Line) -> Option<RawHit> {
     let (i, j) = kept_axes(axis);
     let s = Sign::of(orient2d_axis(t[0], t[1], t[2], axis));
     let (p, d) = (line.origin(), line.dir());
-    let cross2 = |u: &V, v: &V| u[i].product(&v[j]).diff(&u[j].product(&v[i]));
+    let cross2 = |u: &V3, v: &V3| u[i].product(&v[j]).diff(&u[j].product(&v[i]));
     let mut lo = Param::zero();
     let mut hi = matches!(line, Line::Segment(..)).then(Param::one);
     for e in 0..3 {
         let (u, v) = (t[e], t[(e + 1) % 3]);
-        let uv = sub(v, u);
-        let a = cross2(&uv, &sub(p, u));
+        let uv = sub_f(v, u);
+        let a = cross2(&uv, &sub_f(p, u));
         let b = cross2(&uv, &d);
         let (sa, sb) = (a.sign().times(s), b.sign().times(s));
         if sb == Sign::Zero {

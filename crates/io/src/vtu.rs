@@ -1,16 +1,19 @@
 //! VTK XML: `.vtu` unstructured grids and `.vtp` poly data.
 
-use std::io::{Read, Write};
+use std::fmt::Write as _;
+use std::io::{Read, Write as _};
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use wireframes_core::{Error, Mesh, Result};
+use wireframes_core::{Error, Mesh, Result, Table};
 
+use crate::common::{FromBytes, Scanner, Ty, find, fmt_err, lossy, unsup};
 use crate::vtk::{
-    Array, Cells, PolyData, Ty, Values, concat_tables, data_to_poly, flatten, grid_problem,
-    grid_to_data, mesh_to_grid, poly_to_data, to_points, unflatten,
+    Array, Cells, PolyData, Values, concat_tables, data_to_poly, flatten, grid_problem,
+    grid_to_data, mesh_to_grid, parse_cell_types, poly_to_data, to_points, unflatten,
 };
 use crate::{Data, UnstructuredGrid, WriteOptions};
 
+#[derive(Clone)]
 struct Tag {
     name: String,
     attrs: Vec<(String, String)>,
@@ -34,89 +37,93 @@ impl Tag {
             Some(v) => v
                 .trim()
                 .parse()
-                .map_err(|_| Error::format(format!("{} {k}={v:?} is not a count", self.name))),
+                .map_err(|_| fmt_err!("{} {k}={v:?} is not a count", self.name)),
         }
     }
 }
 
-fn find(h: &[u8], n: &[u8]) -> Option<usize> {
-    h.windows(n.len()).position(|w| w == n)
+fn replace_all(s: &str, pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .fold(s.to_string(), |acc, &(a, b)| acc.replace(a, b))
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+    replace_all(
+        s,
+        &[
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&amp;", "&"),
+        ],
+    )
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    replace_all(
+        s,
+        &[
+            ("&", "&amp;"),
+            ("<", "&lt;"),
+            (">", "&gt;"),
+            ("\"", "&quot;"),
+        ],
+    )
 }
 
 /// One tag starting at `b[start] == b'<'`.
 fn scan_tag(b: &[u8], start: usize) -> Result<Tag> {
-    let bad = |m: &str| Error::format(format!("malformed xml tag at byte {start}: {m}"));
+    let bad = |m: &str| fmt_err!("malformed xml tag at byte {start}: {m}");
     let close = b.get(start + 1) == Some(&b'/');
-    let mut j = start + 1 + close as usize;
-    let ns = j;
-    while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' {
-        j += 1;
-    }
-    let name = String::from_utf8_lossy(&b[ns..j]).into_owned();
-    let mut attrs = Vec::new();
-    let mut empty = false;
-    loop {
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
+    let mut s = Scanner::at(b, start + 1 + close as usize, 1);
+    let take_ident = |s: &mut Scanner<'_>, stop: &[u8]| {
+        let a = s.pos;
+        while s.pos < b.len() && !b[s.pos].is_ascii_whitespace() && !stop.contains(&b[s.pos]) {
+            s.pos += 1;
         }
-        match b.get(j) {
+        lossy(&b[a..s.pos]).into_owned()
+    };
+    let name = take_ident(&mut s, b">/");
+    let (mut attrs, mut empty) = (Vec::new(), false);
+    loop {
+        s.skip_ws();
+        match b.get(s.pos) {
             None => return Err(bad("unterminated")),
             Some(b'>') => {
-                j += 1;
+                s.pos += 1;
                 break;
             }
             Some(b'/') => {
-                if b.get(j + 1) != Some(&b'>') {
+                if b.get(s.pos + 1) != Some(&b'>') {
                     return Err(bad("stray '/'"));
                 }
                 empty = true;
-                j += 2;
+                s.pos += 2;
                 break;
             }
             _ => {}
         }
-        let ks = j;
-        while j < b.len() && b[j] != b'=' && !b[j].is_ascii_whitespace() && b[j] != b'>' {
-            j += 1;
-        }
-        let key = String::from_utf8_lossy(&b[ks..j]).into_owned();
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if b.get(j) != Some(&b'=') {
+        let key = take_ident(&mut s, b"=>");
+        s.skip_ws();
+        if b.get(s.pos) != Some(&b'=') {
             return Err(bad("attribute without value"));
         }
-        j += 1;
-        while j < b.len() && b[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let q = *b.get(j).ok_or_else(|| bad("unterminated"))?;
+        s.pos += 1;
+        s.skip_ws();
+        let q = *b.get(s.pos).ok_or_else(|| bad("unterminated"))?;
         if q != b'"' && q != b'\'' {
             return Err(bad("unquoted attribute"));
         }
-        let vs = j + 1;
+        let vs = s.pos + 1;
         let ve = vs
             + b[vs..]
                 .iter()
                 .position(|&c| c == q)
                 .ok_or_else(|| bad("unterminated attribute"))?;
-        attrs.push((key, unescape(&String::from_utf8_lossy(&b[vs..ve]))));
-        j = ve + 1;
+        attrs.push((key, unescape(&lossy(&b[vs..ve]))));
+        s.pos = ve + 1;
     }
     Ok(Tag {
         name,
@@ -124,7 +131,7 @@ fn scan_tag(b: &[u8], start: usize) -> Result<Tag> {
         close,
         empty,
         start,
-        after: j,
+        after: s.pos,
     })
 }
 
@@ -134,17 +141,19 @@ fn scan(b: &[u8]) -> Result<Vec<Tag>> {
     while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
         let start = i + off;
         let rest = &b[start..];
-        let skip = |end: &[u8]| {
-            find(rest, end)
-                .map(|e| start + e + end.len())
-                .ok_or_else(|| Error::format("unterminated xml declaration or comment"))
-        };
-        if rest.starts_with(b"<?") {
-            i = skip(b"?>")?;
+        let end_marker: Option<&[u8]> = if rest.starts_with(b"<?") {
+            Some(b"?>")
         } else if rest.starts_with(b"<!--") {
-            i = skip(b"-->")?;
+            Some(b"-->")
         } else if rest.starts_with(b"<!") {
-            i = skip(b">")?;
+            Some(b">")
+        } else {
+            None
+        };
+        if let Some(end) = end_marker {
+            i = find(rest, end)
+                .map(|e| start + e + end.len())
+                .ok_or_else(|| Error::format("unterminated xml declaration or comment"))?;
         } else {
             let t = scan_tag(b, start)?;
             i = t.after;
@@ -152,17 +161,6 @@ fn scan(b: &[u8]) -> Result<Vec<Tag>> {
         }
     }
     Ok(tags)
-}
-
-fn b64_value(c: u8) -> Option<u32> {
-    Some(match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => return None,
-    } as u32)
 }
 
 /// Decodes four characters at a time, so separately encoded chunks
@@ -178,16 +176,20 @@ fn b64_decode(text: &[u8]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     for g in s.chunks_exact(4) {
-        let mut n = 0u32;
-        let mut pad = 0;
+        let (mut n, mut pad) = (0u32, 0);
         for (i, &c) in g.iter().enumerate() {
-            let v = if c == b'=' && i >= 2 {
-                pad += 1;
-                0
-            } else if pad > 0 {
-                return Err(Error::format("bad base64 padding"));
-            } else {
-                b64_value(c).ok_or_else(|| Error::format(format!("bad base64 byte {c:#x}")))?
+            let v = match c {
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ if pad > 0 => return Err(Error::format("bad base64 padding")),
+                b'A'..=b'Z' => (c - b'A') as u32,
+                b'a'..=b'z' => (c - b'a' + 26) as u32,
+                b'0'..=b'9' => (c - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(fmt_err!("bad base64 byte {c:#x}")),
             };
             n = n << 6 | v;
         }
@@ -212,11 +214,10 @@ impl Ctx<'_> {
             .checked_mul(self.header)
             .and_then(|a| b.get(a..a + self.header))
             .ok_or_else(|| Error::format("binary array header ends early"))?;
-        Ok(match (self.header, self.big) {
-            (4, true) => u32::from_be_bytes(s.try_into().expect("4 bytes")) as u64,
-            (4, false) => u32::from_le_bytes(s.try_into().expect("4 bytes")) as u64,
-            (_, true) => u64::from_be_bytes(s.try_into().expect("8 bytes")),
-            (_, false) => u64::from_le_bytes(s.try_into().expect("8 bytes")),
+        Ok(if self.header == 4 {
+            u32::from_endian(s, self.big) as u64
+        } else {
+            u64::from_endian(s, self.big)
         })
     }
 
@@ -236,8 +237,7 @@ impl Ctx<'_> {
         if nb == 0 {
             return Ok(Vec::new());
         }
-        let bs = self.header(b, 1)?;
-        let lbs = self.header(b, 2)?;
+        let (bs, lbs) = (self.header(b, 1)?, self.header(b, 2)?);
         let mut pos = nb
             .checked_add(3)
             .and_then(|n| n.checked_mul(self.header))
@@ -254,12 +254,12 @@ impl Ctx<'_> {
             ZlibDecoder::new(block)
                 .take(expect.saturating_add(1))
                 .read_to_end(&mut d)
-                .map_err(|e| Error::format(format!("bad zlib block: {e}")))?;
+                .map_err(|e| fmt_err!("bad zlib block: {e}"))?;
             if d.len() as u64 != expect {
-                return Err(Error::format(format!(
+                return Err(fmt_err!(
                     "zlib block {k} holds {} bytes, header says {expect}",
                     d.len()
-                )));
+                ));
             }
             out.extend(d);
         }
@@ -279,15 +279,16 @@ fn xml_ty(name: &str) -> Result<Ty> {
         "UInt64" => Ty::U64,
         "Float32" => Ty::F32,
         "Float64" => Ty::F64,
-        other => return Err(Error::format(format!("unknown DataArray type {other:?}"))),
+        other => return Err(fmt_err!("unknown DataArray type {other:?}")),
     })
 }
 
 fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Array> {
     let name = t.attr("Name").unwrap_or("").to_string();
-    let ncomp = match t.attr("NumberOfComponents") {
-        Some(_) => t.count("NumberOfComponents")?,
-        None => 1,
+    let ncomp = if t.attr("NumberOfComponents").is_some() {
+        t.count("NumberOfComponents")?
+    } else {
+        1
     };
     let ty = xml_ty(t.attr("type").unwrap_or(""))?;
     let format = t.attr("format").unwrap_or("ascii");
@@ -297,7 +298,7 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
     };
     let what = |e: Error| match e {
         Error::Format { message, .. } => {
-            Error::format(format!("array {name:?} with data at byte {at}: {message}"))
+            fmt_err!("array {name:?} with data at byte {at}: {message}")
         }
         e => e,
     };
@@ -306,12 +307,11 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
             let s =
                 std::str::from_utf8(content).map_err(|_| Error::format("non-text ascii array"))?;
             let toks: Vec<&str> = s.split_whitespace().collect();
-            ty.parse_text(&toks).map_err(what)?
+            Values::parse_text(ty, &toks).map_err(what)?
         }
         "binary" => {
             let bytes = b64_decode(content).map_err(what)?;
-            ty.decode(&ctx.payload(&bytes).map_err(what)?, ctx.big)
-                .map_err(what)?
+            Values::decode(ty, &ctx.payload(&bytes).map_err(what)?, ctx.big).map_err(what)?
         }
         "appended" => {
             let off = t.count("offset")?;
@@ -319,10 +319,10 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
                 .appended
                 .ok_or_else(|| what(Error::format("appended array without AppendedData")))?;
             let rest = app.get(off..).ok_or_else(|| {
-                what(Error::format(format!(
+                what(fmt_err!(
                     "appended offset {off} is past the data, which ends at byte {}",
                     ctx.app_start + app.len()
-                )))
+                ))
             })?;
             let bytes = if raw {
                 ctx.payload(rest).map_err(what)?
@@ -335,16 +335,16 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
                 ctx.payload(&b64_decode(&app[off..end]).map_err(what)?)
                     .map_err(what)?
             };
-            ty.decode(&bytes, ctx.big).map_err(what)?
+            Values::decode(ty, &bytes, ctx.big).map_err(what)?
         }
-        other => return Err(Error::format(format!("unknown DataArray format {other:?}"))),
+        other => return Err(fmt_err!("unknown DataArray format {other:?}")),
     };
     if coords && let Some(k) = values.to_f64().iter().position(|x| !x.is_finite()) {
-        return Err(what(Error::format(format!(
+        return Err(what(fmt_err!(
             "point {} coordinate {} is not finite",
             k / 3,
             k % 3
-        ))));
+        )));
     }
     Ok(Array {
         name,
@@ -377,8 +377,7 @@ impl Piece {
 
     fn points(&mut self) -> Result<Vec<[f64; 3]>> {
         let n = self.tag.count("NumberOfPoints")?;
-        let arrays = self.section("Points");
-        let Some(a) = arrays.into_iter().next() else {
+        let Some(a) = self.section("Points").into_iter().next() else {
             return if n == 0 {
                 Ok(Vec::new())
             } else {
@@ -386,37 +385,31 @@ impl Piece {
             };
         };
         if a.ncomp != 3 || n.checked_mul(3) != Some(a.values.len()) {
-            return Err(Error::format(format!(
+            return Err(fmt_err!(
                 "Points array has {} values for {n} points",
                 a.values.len()
-            )));
+            ));
         }
         Ok(to_points(a.values.to_f64()))
     }
 
     fn cells(&mut self, sec: &str, n: usize) -> Result<Cells> {
-        let conn = self.take(sec, "connectivity");
-        let ends = self.take(sec, "offsets");
-        let (conn, ends) = match (conn, ends) {
-            (Some(c), Some(e)) => (c.to_i64("connectivity")?, e.to_i64("offsets")?),
-            (None, None) if n == 0 => return Ok(Cells::new()),
-            _ => {
-                return Err(Error::format(format!(
-                    "{sec} needs connectivity and offsets"
-                )));
-            }
-        };
-        Ok(full_offsets(ends, Some(n), conn))
+        match (self.take(sec, "connectivity"), self.take(sec, "offsets")) {
+            (Some(c), Some(e)) => Ok(full_offsets(
+                e.to_i64("offsets")?,
+                Some(n),
+                c.to_i64("connectivity")?,
+            )),
+            (None, None) if n == 0 => Ok(Cells::new()),
+            _ => Err(fmt_err!("{sec} needs connectivity and offsets")),
+        }
     }
 
-    fn data(
-        &mut self,
-        rows_points: usize,
-        rows_cells: usize,
-    ) -> Result<(wireframes_core::Table, wireframes_core::Table)> {
-        let pd = unflatten(self.section("PointData"), rows_points, "point")?;
-        let cd = unflatten(self.section("CellData"), rows_cells, "cell")?;
-        Ok((pd, cd))
+    fn data(&mut self, rows_points: usize, rows_cells: usize) -> Result<(Table, Table)> {
+        Ok((
+            unflatten(self.section("PointData"), rows_points, "point")?,
+            unflatten(self.section("CellData"), rows_cells, "cell")?,
+        ))
     }
 }
 
@@ -434,16 +427,15 @@ fn full_offsets(o: Vec<i64>, count: Option<usize>, conn: Vec<i64>) -> Cells {
 }
 
 fn polyhedra(p: &mut Piece, n: usize) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
-    let faces = p.take("Cells", "faces");
-    let faceoffsets = p.take("Cells", "faceoffsets");
-    if let (Some(f), Some(o)) = (faces, faceoffsets) {
+    if let (Some(f), Some(o)) = (p.take("Cells", "faces"), p.take("Cells", "faceoffsets")) {
         return Ok(Some((o.to_i64("faceoffsets")?, f.to_i64("faces")?)));
     }
-    let fc = p.take("Cells", "face_connectivity");
-    let fo = p.take("Cells", "face_offsets");
-    let pf = p.take("Cells", "polyhedron_to_faces");
-    let po = p.take("Cells", "polyhedron_offsets");
-    let (Some(fc), Some(fo), Some(pf), Some(po)) = (fc, fo, pf, po) else {
+    let (Some(fc), Some(fo), Some(pf), Some(po)) = (
+        p.take("Cells", "face_connectivity"),
+        p.take("Cells", "face_offsets"),
+        p.take("Cells", "polyhedron_to_faces"),
+        p.take("Cells", "polyhedron_offsets"),
+    ) else {
         return Ok(None);
     };
     let faces = full_offsets(
@@ -459,31 +451,24 @@ fn polyhedra(p: &mut Piece, n: usize) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
     fn range(c: &Cells, i: i64) -> Result<&[i64]> {
         let bad = || Error::format("polyhedron face arrays are inconsistent");
         let i = usize::try_from(i).map_err(|_| bad())?;
-        let (a, b) = (
-            *c.offsets.get(i).ok_or_else(bad)?,
-            *c.offsets.get(i + 1).ok_or_else(bad)?,
-        );
-        let (a, b) = (
-            usize::try_from(a).map_err(|_| bad())?,
-            usize::try_from(b).map_err(|_| bad())?,
-        );
+        let a = usize::try_from(*c.offsets.get(i).ok_or_else(bad)?).map_err(|_| bad())?;
+        let b = usize::try_from(*c.offsets.get(i + 1).ok_or_else(bad)?).map_err(|_| bad())?;
         c.conn.get(a..b).ok_or_else(bad)
     }
-    let mut stream = Vec::new();
-    let mut offsets = Vec::with_capacity(n);
+    let (mut stream, mut offsets) = (Vec::new(), Vec::with_capacity(n));
     for c in 0..n {
         let fs = range(&cells, c as i64)?;
         if fs.is_empty() {
             offsets.push(-1);
-            continue;
+        } else {
+            stream.push(fs.len() as i64);
+            for &f in fs {
+                let ids = range(&faces, f)?;
+                stream.push(ids.len() as i64);
+                stream.extend_from_slice(ids);
+            }
+            offsets.push(stream.len() as i64);
         }
-        stream.push(fs.len() as i64);
-        for &f in fs {
-            let ids = range(&faces, f)?;
-            stream.push(ids.len() as i64);
-            stream.extend_from_slice(ids);
-        }
-        offsets.push(stream.len() as i64);
     }
     Ok(Some((offsets, stream)))
 }
@@ -498,16 +483,13 @@ fn grid_piece(mut p: Piece) -> Result<UnstructuredGrid> {
         None => return Err(Error::format("Cells has no types array")),
     };
     if types.len() != nc || cells.len() != nc {
-        return Err(Error::format(format!(
+        return Err(fmt_err!(
             "piece declares {nc} cells but has {} types and {} offsets",
             types.len(),
             cells.len()
-        )));
+        ));
     }
-    let cell_types = types
-        .iter()
-        .map(|&t| u8::try_from(t).map_err(|_| Error::format(format!("bad cell type {t}"))))
-        .collect::<Result<Vec<u8>>>()?;
+    let cell_types = parse_cell_types(&types)?;
     let faces = polyhedra(&mut p, nc)?;
     let (point_data, cell_data) = p.data(points.len(), nc)?;
     Ok(UnstructuredGrid {
@@ -535,9 +517,7 @@ fn shift_stream(s: &[i64], by: i64) -> Result<Vec<i64>> {
                 .checked_add(np)
                 .filter(|&e| e <= s.len())
                 .ok_or_else(bad)?;
-            for v in &mut out[i + 1..end] {
-                *v += by;
-            }
+            out[i + 1..end].iter_mut().for_each(|v| *v += by);
             i = end;
         }
     }
@@ -553,19 +533,20 @@ fn merge_grids(mut gs: Vec<UnstructuredGrid>) -> Result<UnstructuredGrid> {
             return Err(Error::format(m));
         }
     }
-    let any_faces = gs.iter().any(|g| g.faces.is_some());
     let mut out = UnstructuredGrid {
         points: Vec::new(),
         cell_types: Vec::new(),
         offsets: vec![0],
         connectivity: Vec::new(),
-        faces: any_faces.then(|| (Vec::new(), Vec::new())),
+        faces: gs
+            .iter()
+            .any(|g| g.faces.is_some())
+            .then(|| (Vec::new(), Vec::new())),
         point_data: concat_tables(&gs.iter().map(|g| g.point_data.clone()).collect::<Vec<_>>())?,
         cell_data: concat_tables(&gs.iter().map(|g| g.cell_data.clone()).collect::<Vec<_>>())?,
     };
     for g in gs {
-        let base = out.points.len() as i64;
-        let cbase = out.connectivity.len() as i64;
+        let (base, cbase) = (out.points.len() as i64, out.connectivity.len() as i64);
         out.offsets.extend(g.offsets[1..].iter().map(|o| o + cbase));
         out.connectivity
             .extend(g.connectivity.iter().map(|i| i + base));
@@ -599,10 +580,7 @@ fn poly_piece(mut p: Piece) -> Result<PolyData> {
         let n = p.tag.count(key)?;
         let c = p.cells(sec, n)?;
         if c.len() != n {
-            return Err(Error::format(format!(
-                "{sec} declares {n} cells but has {}",
-                c.len()
-            )));
+            return Err(fmt_err!("{sec} declares {n} cells but has {}", c.len()));
         }
         secs.push(c);
     }
@@ -625,8 +603,8 @@ fn merge_polys(mut ps: Vec<PolyData>) -> Result<PolyData> {
         return Ok(ps.remove(0));
     }
     let mut points = Vec::new();
-    let mut sections: Vec<Cells> = (0..4).map(|_| Cells::new()).collect();
-    let mut tables: [Vec<wireframes_core::Table>; 4] = Default::default();
+    let mut sections: [Cells; 4] = std::array::from_fn(|_| Cells::new());
+    let mut tables: [Vec<Table>; 4] = Default::default();
     for p in &ps {
         let base = points.len() as i64;
         points.extend_from_slice(&p.points);
@@ -638,11 +616,7 @@ fn merge_polys(mut ps: Vec<PolyData>) -> Result<PolyData> {
             }
             tables[s].push(p.cell_data.take(&(row..row + n).collect::<Vec<_>>()));
             row += n;
-            let cbase = sections[s].conn.len() as i64;
-            sections[s]
-                .offsets
-                .extend(c.offsets[1..].iter().map(|o| o + cbase));
-            sections[s].conn.extend(c.conn.iter().map(|i| i + base));
+            sections[s].extend_shifted(c, base);
         }
     }
     let point_data = concat_tables(&ps.iter().map(|p| p.point_data.clone()).collect::<Vec<_>>())?;
@@ -651,8 +625,7 @@ fn merge_polys(mut ps: Vec<PolyData>) -> Result<PolyData> {
         .map(|t| concat_tables(t))
         .collect::<Result<Vec<_>>>()?;
     let cell_data = concat_tables(&per_section)?;
-    let [verts, lines, polys, strips]: [Cells; 4] =
-        sections.try_into().ok().expect("four sections");
+    let [verts, lines, polys, strips] = sections;
     Ok(PolyData {
         points,
         point_data,
@@ -676,21 +649,17 @@ pub fn read(r: &[u8]) -> Result<Data> {
     let big = match file.attr("byte_order") {
         None | Some("LittleEndian") => false,
         Some("BigEndian") => true,
-        Some(o) => return Err(Error::format(format!("unknown byte_order {o:?}"))),
+        Some(o) => return Err(fmt_err!("unknown byte_order {o:?}")),
     };
     let header = match file.attr("header_type") {
         None | Some("UInt32") => 4,
         Some("UInt64") => 8,
-        Some(o) => return Err(Error::format(format!("unknown header_type {o:?}"))),
+        Some(o) => return Err(fmt_err!("unknown header_type {o:?}")),
     };
     let zlib = match file.attr("compressor") {
         None | Some("") => false,
         Some("vtkZLibDataCompressor") => true,
-        Some(o) => {
-            return Err(Error::Unsupported(format!(
-                "compressor {o} is not supported; only zlib is"
-            )));
-        }
+        Some(o) => return Err(unsup!("compressor {o} is not supported; only zlib is")),
     };
     let mut app_start = r.len();
     let appended = match app_at {
@@ -700,30 +669,25 @@ pub fn read(r: &[u8]) -> Result<Data> {
             let raw = match t.attr("encoding").unwrap_or("raw") {
                 "raw" => true,
                 "base64" => false,
-                o => {
-                    return Err(Error::format(format!(
-                        "unknown AppendedData encoding {o:?}"
-                    )));
-                }
+                o => return Err(fmt_err!("unknown AppendedData encoding {o:?}")),
             };
-            let mut j = t.after;
-            while j < r.len() && r[j].is_ascii_whitespace() {
-                j += 1;
-            }
+            let j = t.after
+                + r[t.after..]
+                    .iter()
+                    .position(|c| !c.is_ascii_whitespace())
+                    .unwrap_or(r.len() - t.after);
             if r.get(j) != Some(&b'_') {
                 return Err(Error::format("AppendedData does not start with '_'"));
             }
             app_start = j + 1;
-            let data = &r[j + 1..];
-            let data = if raw {
-                data
-            } else {
+            let mut data = &r[app_start..];
+            if !raw {
                 let end = data
                     .windows(b"</AppendedData".len())
                     .rposition(|w| w == b"</AppendedData")
                     .unwrap_or(data.len());
-                &data[..end]
-            };
+                data = &data[..end];
+            }
             Some((data, raw))
         }
     };
@@ -762,14 +726,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
         }
         match (t.name.as_str(), t.close) {
             ("Piece", false) => pieces.push(Piece {
-                tag: Tag {
-                    name: t.name.clone(),
-                    attrs: t.attrs.clone(),
-                    close: false,
-                    empty: t.empty,
-                    start: t.start,
-                    after: t.after,
-                },
+                tag: t.clone(),
                 arrays: Vec::new(),
             }),
             ("DataArray", false) => {
@@ -779,9 +736,9 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 let content = if t.empty {
                     &head[0..0]
                 } else {
-                    let next = tags.get(k + 1).ok_or_else(|| {
-                        Error::format(format!("DataArray at byte {} is not closed", t.start))
-                    })?;
+                    let next = tags
+                        .get(k + 1)
+                        .ok_or_else(|| fmt_err!("DataArray at byte {} is not closed", t.start))?;
                     &head[t.after..next.start]
                 };
                 let a = decode_array(t, content, &ctx, sec == "Points")?;
@@ -794,10 +751,10 @@ pub fn read(r: &[u8]) -> Result<Data> {
         }
     }
     if !r.trim_ascii_end().ends_with(b"</VTKFile>") {
-        return Err(Error::format(format!(
+        return Err(fmt_err!(
             "file ends at byte {} without </VTKFile>; it is truncated",
             r.len()
-        )));
+        ));
     }
     match kind.as_str() {
         "UnstructuredGrid" => {
@@ -806,9 +763,10 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 .map(grid_piece)
                 .collect::<Result<Vec<_>>>()?;
             if gs.is_empty() {
-                return Ok(Data::default());
+                Ok(Data::default())
+            } else {
+                grid_to_data(merge_grids(gs)?)
             }
-            grid_to_data(merge_grids(gs)?)
         }
         "PolyData" => {
             let ps = pieces
@@ -816,13 +774,14 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 .map(poly_piece)
                 .collect::<Result<Vec<_>>>()?;
             if ps.is_empty() {
-                return Ok(Data::default());
+                Ok(Data::default())
+            } else {
+                poly_to_data(merge_polys(ps)?)
             }
-            poly_to_data(merge_polys(ps)?)
         }
-        other => Err(Error::Unsupported(format!(
+        other => Err(unsup!(
             "vtk xml type {other:?} is not supported; use UnstructuredGrid or PolyData"
-        ))),
+        )),
     }
 }
 
@@ -833,36 +792,65 @@ struct XmlOut {
 }
 
 impl XmlOut {
-    fn array(&mut self, name: &str, ncomp: usize, v: &Values) -> Result<()> {
-        let (ty, raw): (&str, Vec<u8>) = match v {
-            Values::F64(v) => ("Float64", v.iter().flat_map(|x| x.to_le_bytes()).collect()),
-            Values::I64(v) => ("Int64", v.iter().flat_map(|x| x.to_le_bytes()).collect()),
-            Values::U8(v) => ("UInt8", v.clone()),
+    fn start(
+        points: &[[f64; 3]],
+        point_data: &Table,
+        cell_data: &Table,
+        opts: &WriteOptions,
+        format: &str,
+    ) -> Result<XmlOut> {
+        let (pa, ca) = (
+            flatten(point_data, opts, format)?,
+            flatten(cell_data, opts, format)?,
+        );
+        let mut w = XmlOut {
+            body: String::new(),
+            app: Vec::new(),
+            zlib: opts.zlib,
         };
+        w.arrays("PointData", &pa)?;
+        w.arrays("CellData", &ca)?;
+        w.section("Points", |w| {
+            w.array(
+                "Points",
+                3,
+                &Values::F64(points.iter().flatten().copied().collect()),
+            )
+        })?;
+        Ok(w)
+    }
+
+    fn array(&mut self, name: &str, ncomp: usize, v: &Values) -> Result<()> {
+        let ty = match v {
+            Values::F64(_) => "Float64",
+            Values::I64(_) => "Int64",
+            Values::U8(_) => "UInt8",
+        };
+        let mut raw = Vec::new();
+        v.encode(false, false, &mut raw);
         let offset = self.app.len();
         let n = raw.len() as u64;
         if self.zlib {
             if raw.is_empty() {
-                [0u64, 0, 0]
-                    .iter()
-                    .for_each(|h| self.app.extend(h.to_le_bytes()));
+                [0u64, 0, 0].iter().for_each(|h| h.push_le(&mut self.app));
             } else {
                 let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
                 enc.write_all(&raw)?;
                 let c = enc.finish()?;
                 [1u64, n, n, c.len() as u64]
                     .iter()
-                    .for_each(|h| self.app.extend(h.to_le_bytes()));
+                    .for_each(|h| h.push_le(&mut self.app));
                 self.app.extend(c);
             }
         } else {
-            self.app.extend(n.to_le_bytes());
+            n.push_le(&mut self.app);
             self.app.extend(raw);
         }
-        self.body.push_str(&format!(
-            "        <DataArray type=\"{ty}\" Name=\"{}\" NumberOfComponents=\"{ncomp}\" format=\"appended\" offset=\"{offset}\"/>\n",
+        let _ = writeln!(
+            self.body,
+            "        <DataArray type=\"{ty}\" Name=\"{}\" NumberOfComponents=\"{ncomp}\" format=\"appended\" offset=\"{offset}\"/>",
             escape(name)
-        ));
+        );
         Ok(())
     }
 
@@ -870,36 +858,23 @@ impl XmlOut {
         if arrays.is_empty() {
             return Ok(());
         }
-        self.body.push_str(&format!("      <{tag}>\n"));
-        for a in arrays {
-            self.array(&a.name, a.ncomp, &a.values)?;
-        }
-        self.body.push_str(&format!("      </{tag}>\n"));
-        Ok(())
+        self.section(tag, |w| {
+            arrays
+                .iter()
+                .try_for_each(|a| w.array(&a.name, a.ncomp, &a.values))
+        })
     }
 
     fn section(&mut self, tag: &str, f: impl FnOnce(&mut XmlOut) -> Result<()>) -> Result<()> {
-        self.body.push_str(&format!("      <{tag}>\n"));
+        let _ = writeln!(self.body, "      <{tag}>");
         f(self)?;
-        self.body.push_str(&format!("      </{tag}>\n"));
+        let _ = writeln!(self.body, "      </{tag}>");
         Ok(())
     }
 
-    fn cells(&mut self, tag: &str, offsets: &[i64], conn: &[i64]) -> Result<()> {
-        self.section(tag, |w| {
-            w.array("connectivity", 1, &Values::I64(conn.to_vec()))?;
-            w.array("offsets", 1, &Values::I64(offsets[1..].to_vec()))
-        })
-    }
-
-    fn points(&mut self, p: &[[f64; 3]]) -> Result<()> {
-        self.section("Points", |w| {
-            w.array(
-                "Points",
-                3,
-                &Values::F64(p.iter().flatten().copied().collect()),
-            )
-        })
+    fn cell_conn(&mut self, conn: &[i64], offsets: &[i64]) -> Result<()> {
+        self.array("connectivity", 1, &Values::I64(conn.to_vec()))?;
+        self.array("offsets", 1, &Values::I64(offsets[1..].to_vec()))
     }
 
     fn finish(self, kind: &str, piece: &str) -> Vec<u8> {
@@ -939,28 +914,17 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
             }
             g
         }
-        (None, Some(m)) => {
-            owned = mesh_to_grid(m)?;
-            &owned
-        }
-        (None, None) => {
-            owned = mesh_to_grid(&Mesh::empty())?;
+        (None, m) => {
+            owned = match m {
+                Some(m) => mesh_to_grid(m)?,
+                None => mesh_to_grid(&Mesh::empty())?,
+            };
             &owned
         }
     };
-    let pa = flatten(&g.point_data, opts, "vtu")?;
-    let ca = flatten(&g.cell_data, opts, "vtu")?;
-    let mut w = XmlOut {
-        body: String::new(),
-        app: Vec::new(),
-        zlib: opts.zlib,
-    };
-    w.arrays("PointData", &pa)?;
-    w.arrays("CellData", &ca)?;
-    w.points(&g.points)?;
+    let mut w = XmlOut::start(&g.points, &g.point_data, &g.cell_data, opts, "vtu")?;
     w.section("Cells", |w| {
-        w.array("connectivity", 1, &Values::I64(g.connectivity.clone()))?;
-        w.array("offsets", 1, &Values::I64(g.offsets[1..].to_vec()))?;
+        w.cell_conn(&g.connectivity, &g.offsets)?;
         w.array("types", 1, &Values::U8(g.cell_types.clone()))?;
         if let Some((fo, fs)) = &g.faces {
             w.array("faces", 1, &Values::I64(fs.clone()))?;
@@ -984,23 +948,14 @@ pub fn write_vtp(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         ));
     }
     let pd = data_to_poly(data)?;
-    let pa = flatten(&pd.point_data, opts, "vtp")?;
-    let ca = flatten(&pd.cell_data, opts, "vtp")?;
-    let mut w = XmlOut {
-        body: String::new(),
-        app: Vec::new(),
-        zlib: opts.zlib,
-    };
-    w.arrays("PointData", &pa)?;
-    w.arrays("CellData", &ca)?;
-    w.points(&pd.points)?;
+    let mut w = XmlOut::start(&pd.points, &pd.point_data, &pd.cell_data, opts, "vtp")?;
     for (tag, c) in [
         ("Verts", &pd.verts),
         ("Lines", &pd.lines),
         ("Polys", &pd.polys),
     ] {
         if c.len() > 0 {
-            w.cells(tag, &c.offsets, &c.conn)?;
+            w.section(tag, |w| w.cell_conn(&c.conn, &c.offsets))?;
         }
     }
     let piece = format!(

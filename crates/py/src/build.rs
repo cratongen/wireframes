@@ -1,7 +1,9 @@
 use pyo3::prelude::*;
 use wireframes_build::{DecimateOptions, DtmOptions, LoftOptions};
 
-use crate::containers::{PyMesh, PyPolylines, floats, labels_of, vec3};
+use crate::containers::{
+    PyMesh, PyPolylines, detach_into, floats, labels_of, register_items, vec3,
+};
 use crate::errors::to_py;
 use crate::query::finite_points;
 
@@ -81,10 +83,7 @@ fn dtm(
 #[pyfunction]
 fn triangulate(py: Python, polygons: PyRef<PyPolylines>) -> PyResult<PyMesh> {
     let p = &polygons.inner;
-    Ok(py
-        .detach(|| wireframes_build::triangulate_polygons(p))
-        .map_err(to_py)?
-        .into())
+    detach_into!(py, wireframes_build::triangulate_polygons(p))
 }
 
 /// Solid linking consecutive section rings, one ring per feature.
@@ -119,12 +118,8 @@ fn triangulate(py: Python, polygons: PyRef<PyPolylines>) -> PyResult<PyMesh> {
 #[pyfunction]
 #[pyo3(signature = (sections, *, cap_ends=true))]
 fn loft(py: Python, sections: PyRef<PyPolylines>, cap_ends: bool) -> PyResult<PyMesh> {
-    let s = &sections.inner;
-    let opts = LoftOptions { cap_ends };
-    Ok(py
-        .detach(|| wireframes_build::loft(s, &opts))
-        .map_err(to_py)?
-        .into())
+    let (s, opts) = (&sections.inner, LoftOptions { cap_ends });
+    detach_into!(py, wireframes_build::loft(s, &opts))
 }
 
 /// Solid swept by each closed ring along `vector`.
@@ -151,12 +146,8 @@ fn loft(py: Python, sections: PyRef<PyPolylines>, cap_ends: bool) -> PyResult<Py
 /// 120.0
 #[pyfunction]
 fn extrude(py: Python, polygons: PyRef<PyPolylines>, vector: &Bound<PyAny>) -> PyResult<PyMesh> {
-    let v = vec3(vector, "vector")?;
-    let p = &polygons.inner;
-    Ok(py
-        .detach(|| wireframes_build::extrude(p, v))
-        .map_err(to_py)?
-        .into())
+    let (p, v) = (&polygons.inner, vec3(vector, "vector")?);
+    detach_into!(py, wireframes_build::extrude(p, v))
 }
 
 #[pymethods]
@@ -192,10 +183,7 @@ impl PyMesh {
     /// >>> s.close_to_elevation(4.0).volume
     /// 600.0
     fn close_to_elevation(&self, py: Python, z: f64) -> PyResult<PyMesh> {
-        Ok(py
-            .detach(|| wireframes_build::close_to_elevation(&self.inner, z))
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_build::close_to_elevation(&self.inner, z))
     }
 
     /// A copy with fewer triangles, by quadric edge collapse.
@@ -227,10 +215,7 @@ impl PyMesh {
             max_error,
             preserve_boundary,
         };
-        Ok(py
-            .detach(|| wireframes_build::decimate(&self.inner, &opts))
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_build::decimate(&self.inner, &opts))
     }
 
     /// A copy smoothed by Taubin's lambda and mu steps, boundary vertices fixed.
@@ -267,18 +252,10 @@ impl PyMesh {
         mu: f64,
         preserve_volume: bool,
     ) -> PyResult<PyMesh> {
-        Ok(py
-            .detach(|| {
-                wireframes_build::smooth_taubin(
-                    &self.inner,
-                    iterations,
-                    lambda_,
-                    mu,
-                    preserve_volume,
-                )
-            })
-            .map_err(to_py)?
-            .into())
+        detach_into!(
+            py,
+            wireframes_build::smooth_taubin(&self.inner, iterations, lambda_, mu, preserve_volume)
+        )
     }
 
     /// A copy with every vertex moved by `distance` along its vertex normal,
@@ -308,10 +285,7 @@ impl PyMesh {
     /// >>> m.offset(0.1).volume > m.volume
     /// True
     fn offset(&self, py: Python, distance: f64) -> PyResult<PyMesh> {
-        Ok(py
-            .detach(|| wireframes_build::offset(&self.inner, distance))
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_build::offset(&self.inner, distance))
     }
 
     /// A copy remeshed towards edges of length `edge_length` (isotropic).
@@ -334,10 +308,10 @@ impl PyMesh {
     /// (True, True)
     #[pyo3(signature = (edge_length, *, iterations=5))]
     fn remesh(&self, py: Python, edge_length: f64, iterations: usize) -> PyResult<PyMesh> {
-        Ok(py
-            .detach(|| wireframes_build::remesh(&self.inner, edge_length, iterations))
-            .map_err(to_py)?
-            .into())
+        detach_into!(
+            py,
+            wireframes_build::remesh(&self.inner, edge_length, iterations)
+        )
     }
 
     /// Contour lines of the surface at each elevation in `levels`.
@@ -363,17 +337,10 @@ impl PyMesh {
     /// ([2.5, 5.0], [10.0, 10.0])
     fn contours(&self, py: Python, levels: &Bound<PyAny>) -> PyResult<PyPolylines> {
         let l = floats(levels, "levels")?;
-        Ok(py
-            .detach(|| wireframes_build::contours(&self.inner, &l))
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_build::contours(&self.inner, &l))
     }
 }
 
 pub(crate) fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(dtm, m)?)?;
-    m.add_function(wrap_pyfunction!(triangulate, m)?)?;
-    m.add_function(wrap_pyfunction!(loft, m)?)?;
-    m.add_function(wrap_pyfunction!(extrude, m)?)?;
-    Ok(())
+    register_items!(m; []; [dtm, triangulate, loft, extrude])
 }

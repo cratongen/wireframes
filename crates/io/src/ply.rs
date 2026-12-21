@@ -2,60 +2,28 @@ use std::io::Write;
 
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
-use crate::common::{polygon_corners, polygon_groups};
-use crate::obj::{Polygons, as_str, push_f64, tokens, unsupported_column};
+use crate::common::{
+    F64_EXACT_INT, FromBytes, Num, PolygonFan, SKIP_HINT, Scanner, Ty, as_str, fits_exact_f64,
+    fmt_at, fmt_err, is_valid_ply_name, lossy, mesh_only, parse_int_lenient, polygon_corners,
+    polygon_groups, push_xyz, tokens, unsup, unsupported_column, valid_mask,
+};
 use crate::{Data, WriteOptions};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ty {
-    I8,
-    U8,
-    I16,
-    U16,
-    I32,
-    U32,
-    F32,
-    F64,
-}
-
-impl Ty {
-    fn parse(t: &[u8], line: u64) -> Result<Ty> {
-        Ok(match t {
-            b"char" | b"int8" => Ty::I8,
-            b"uchar" | b"uint8" => Ty::U8,
-            b"short" | b"int16" => Ty::I16,
-            b"ushort" | b"uint16" => Ty::U16,
-            b"int" | b"int32" => Ty::I32,
-            b"uint" | b"uint32" => Ty::U32,
-            b"float" | b"float32" => Ty::F32,
-            b"double" | b"float64" => Ty::F64,
-            b"int64" | b"uint64" | b"long" | b"ulong" => {
-                return Err(Error::Unsupported(format!(
-                    "ply property type {} is not supported",
-                    as_str(t)
-                )));
-            }
-            _ => {
-                return Err(Error::format_at(
-                    line,
-                    format!("unknown ply type {:?}", String::from_utf8_lossy(t)),
-                ));
-            }
-        })
-    }
-
-    fn size(self) -> usize {
-        match self {
-            Ty::I8 | Ty::U8 => 1,
-            Ty::I16 | Ty::U16 => 2,
-            Ty::I32 | Ty::U32 | Ty::F32 => 4,
-            Ty::F64 => 8,
+fn ply_ty(t: &[u8], line: u64) -> Result<Ty> {
+    Ok(match t {
+        b"char" | b"int8" => Ty::I8,
+        b"uchar" | b"uint8" => Ty::U8,
+        b"short" | b"int16" => Ty::I16,
+        b"ushort" | b"uint16" => Ty::U16,
+        b"int" | b"int32" => Ty::I32,
+        b"uint" | b"uint32" => Ty::U32,
+        b"float" | b"float32" => Ty::F32,
+        b"double" | b"float64" => Ty::F64,
+        b"int64" | b"uint64" | b"long" | b"ulong" => {
+            return Err(unsup!("ply property type {} is not supported", as_str(t)));
         }
-    }
-
-    fn is_float(self) -> bool {
-        matches!(self, Ty::F32 | Ty::F64)
-    }
+        _ => return Err(fmt_at!(line, "unknown ply type {:?}", lossy(t))),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,15 +32,10 @@ enum Kind {
     List(Ty, Ty),
 }
 
-struct Prop {
-    name: String,
-    kind: Kind,
-}
-
 struct Element {
     name: String,
     count: usize,
-    props: Vec<Prop>,
+    props: Vec<(String, Kind)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,108 +45,41 @@ enum Enc {
     Be,
 }
 
-#[derive(Clone, Copy)]
-enum Num {
-    I(i64),
-    F(f64),
-}
-
-impl Num {
-    fn f64(self) -> f64 {
-        match self {
-            Num::I(i) => i as f64,
-            Num::F(x) => x,
-        }
-    }
-}
-
 struct Body<'a> {
-    d: &'a [u8],
-    pos: usize,
-    line: u64,
+    s: Scanner<'a>,
     enc: Enc,
 }
 
 impl<'a> Body<'a> {
     fn err(&self, msg: impl Into<String>) -> Error {
         match self.enc {
-            Enc::Ascii => Error::format_at(self.line, msg),
-            _ => Error::format(format!("{} (at byte {})", msg.into(), self.pos)),
+            Enc::Ascii => Error::format_at(self.s.line, msg),
+            _ => fmt_err!("{} (at byte {})", msg.into(), self.s.pos),
         }
     }
 
     fn token(&mut self) -> Result<&'a [u8]> {
-        while let Some(&b) = self.d.get(self.pos) {
-            if !b.is_ascii_whitespace() {
-                break;
-            }
-            if b == b'\n' {
-                self.line += 1;
-            }
-            self.pos += 1;
-        }
-        let start = self.pos;
-        while self.pos < self.d.len() && !self.d[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err(self.err("unexpected end of data"));
-        }
-        Ok(&self.d[start..self.pos])
-    }
-
-    fn bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let b = self
-            .d
-            .get(self.pos..self.pos + N)
-            .ok_or_else(|| self.err("unexpected end of data"))?;
-        self.pos += N;
-        Ok(b.try_into().expect("sized slice"))
+        self.s
+            .next_token()
+            .ok_or_else(|| self.err("unexpected end of data"))
     }
 
     fn num(&mut self, t: Ty) -> Result<Num> {
-        macro_rules! bin {
-            ($ty:ty, $n:literal) => {{
-                let b = self.bytes::<$n>()?;
-                if self.enc == Enc::Le {
-                    <$ty>::from_le_bytes(b)
-                } else {
-                    <$ty>::from_be_bytes(b)
-                }
-            }};
-        }
         if self.enc == Enc::Ascii {
             let tok = self.token()?;
             let s = as_str(tok);
-            if t.is_float() {
-                return s.parse::<f64>().map(Num::F).map_err(|_| {
-                    self.err(format!(
-                        "expected a number, found {:?}",
-                        String::from_utf8_lossy(tok)
-                    ))
-                });
-            }
-            if let Ok(i) = s.parse::<i64>() {
-                return Ok(Num::I(i));
-            }
-            return match s.parse::<f64>() {
-                Ok(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => Ok(Num::I(x as i64)),
-                _ => Err(self.err(format!(
-                    "expected an integer, found {:?}",
-                    String::from_utf8_lossy(tok)
-                ))),
+            return if t.is_float() {
+                s.parse::<f64>()
+                    .map(Num::F)
+                    .map_err(|_| self.err(format!("expected a number, found {:?}", lossy(tok))))
+            } else {
+                parse_int_lenient(s)
+                    .map(Num::I)
+                    .ok_or_else(|| self.err(format!("expected an integer, found {:?}", lossy(tok))))
             };
         }
-        Ok(match t {
-            Ty::I8 => Num::I(self.bytes::<1>()?[0] as i8 as i64),
-            Ty::U8 => Num::I(self.bytes::<1>()?[0] as i64),
-            Ty::I16 => Num::I(bin!(i16, 2) as i64),
-            Ty::U16 => Num::I(bin!(u16, 2) as i64),
-            Ty::I32 => Num::I(bin!(i32, 4) as i64),
-            Ty::U32 => Num::I(bin!(u32, 4) as i64),
-            Ty::F32 => Num::F(bin!(f32, 4) as f64),
-            Ty::F64 => Num::F(bin!(f64, 8)),
-        })
+        t.read_one(&mut self.s, self.enc == Enc::Be)
+            .ok_or_else(|| self.err("unexpected end of data"))
     }
 
     fn int(&mut self, t: Ty) -> Result<i64> {
@@ -196,7 +92,7 @@ impl<'a> Body<'a> {
     fn count(&mut self, t: Ty, item: Ty) -> Result<usize> {
         let n = self.int(t)?;
         let n = usize::try_from(n).map_err(|_| self.err(format!("list length {n} is negative")))?;
-        if self.enc != Enc::Ascii && n.saturating_mul(item.size()) > self.d.len() - self.pos {
+        if self.enc != Enc::Ascii && n.saturating_mul(item.size()) > self.s.b.len() - self.s.pos {
             return Err(self.err(format!("list of {n} items runs past the end of data")));
         }
         Ok(n)
@@ -214,7 +110,7 @@ impl<'a> Body<'a> {
                         self.token()?;
                     }
                 } else {
-                    self.pos += n * t.size();
+                    self.s.pos += n * t.size();
                 }
             }
         }
@@ -230,9 +126,7 @@ struct Header {
 }
 
 fn header(r: &[u8]) -> Result<Header> {
-    let mut pos = 0;
-    let mut no = 0u64;
-    let mut enc = None;
+    let (mut pos, mut no, mut enc) = (0, 0u64, None);
     let mut elements: Vec<Element> = Vec::new();
     loop {
         let Some(len) = r[pos..].iter().position(|&b| b == b'\n') else {
@@ -258,12 +152,7 @@ fn header(r: &[u8]) -> Result<Header> {
                     b"ascii" => Enc::Ascii,
                     b"binary_little_endian" => Enc::Le,
                     b"binary_big_endian" => Enc::Be,
-                    f => {
-                        return Err(Error::format_at(
-                            no,
-                            format!("unknown ply format {:?}", String::from_utf8_lossy(f)),
-                        ));
-                    }
+                    f => return Err(fmt_at!(no, "unknown ply format {:?}", lossy(f))),
                 });
             }
             b"element" => {
@@ -275,7 +164,7 @@ fn header(r: &[u8]) -> Result<Header> {
                     .and_then(|c| as_str(c).parse::<usize>().ok())
                     .ok_or_else(|| Error::format_at(no, "element needs a non-negative count"))?;
                 elements.push(Element {
-                    name: String::from_utf8_lossy(name).into_owned(),
+                    name: lossy(name).into_owned(),
                     count,
                     props: Vec::new(),
                 });
@@ -288,31 +177,23 @@ fn header(r: &[u8]) -> Result<Header> {
                     .next()
                     .ok_or_else(|| Error::format_at(no, "property needs a type"))?;
                 let kind = if first == b"list" {
-                    let c = Ty::parse(t.next().unwrap_or_default(), no)?;
-                    let i = Ty::parse(t.next().unwrap_or_default(), no)?;
+                    let c = ply_ty(t.next().unwrap_or_default(), no)?;
+                    let i = ply_ty(t.next().unwrap_or_default(), no)?;
                     if c.is_float() {
                         return Err(Error::format_at(no, "list count type must be an integer"));
                     }
                     Kind::List(c, i)
                 } else {
-                    Kind::Scalar(Ty::parse(first, no)?)
+                    Kind::Scalar(ply_ty(first, no)?)
                 };
                 let name = t
                     .next()
                     .ok_or_else(|| Error::format_at(no, "property needs a name"))?;
-                el.props.push(Prop {
-                    name: String::from_utf8_lossy(name).into_owned(),
-                    kind,
-                });
+                el.props.push((lossy(name).into_owned(), kind));
             }
             b"end_header" => break,
             b"comment" | b"obj_info" | b"" => {}
-            _ => {
-                return Err(Error::format_at(
-                    no,
-                    format!("unknown ply header line {:?}", String::from_utf8_lossy(kw)),
-                ));
-            }
+            _ => return Err(fmt_at!(no, "unknown ply header line {:?}", lossy(kw))),
         }
     }
     let enc = enc.ok_or_else(|| Error::format("ply header has no format line"))?;
@@ -366,91 +247,61 @@ enum Target {
 }
 
 fn table(rows: usize, bufs: Vec<(String, Buf)>) -> Result<Table> {
-    let mut t = Table::new(rows);
-    for (name, b) in bufs {
-        t = t.with_column(&name, b.column()?)?;
-    }
-    Ok(t)
-}
-
-fn index_ty(p: &Prop) -> Option<Ty> {
-    match p.kind {
-        Kind::List(_, t) if !t.is_float() => Some(t),
-        _ => None,
-    }
+    bufs.into_iter().try_fold(Table::new(rows), |t, (name, b)| {
+        t.with_column(&name, b.column()?)
+    })
 }
 
 pub fn read(r: &[u8]) -> Result<Data> {
     let h = header(r)?;
     let mut b = Body {
-        d: r,
-        pos: h.body,
-        line: h.lines + 1,
+        s: Scanner::at(r, h.body, h.lines + 1),
         enc: h.enc,
     };
     let mut data = Data::default();
     let mut verts: Option<Vec<[f64; 3]>> = None;
-    let mut vbufs: Vec<(String, Buf)> = Vec::new();
-    let mut fbufs: Vec<(String, Buf)> = Vec::new();
-    let mut polys = Polygons::default();
-    let mut face_rows: Vec<Option<u32>> = Vec::new();
-    let mut n_face_tris = 0usize;
-    let mut saw_strips = false;
-    let mut saw_face = false;
-    let mut corners: Vec<u32> = Vec::new();
-    let mut rec: Vec<Num> = Vec::new();
-    let mut skipped_lists: Vec<String> = Vec::new();
+    let (mut vbufs, mut fbufs) = (Vec::new(), Vec::new());
+    let mut polys = PolygonFan::default();
+    let (mut face_rows, mut n_face_tris) = (Vec::new(), 0usize);
+    let (mut saw_strips, mut saw_face) = (false, false);
+    let (mut corners, mut rec, mut skipped_lists) = (Vec::new(), Vec::new(), Vec::new());
 
     for el in &h.elements {
-        let is = |n: &str| el.name == n;
-        let role = if is("vertex") {
-            0
-        } else if is("face") {
-            1
-        } else if is("tristrips") {
-            2
-        } else {
-            3
+        let role = match el.name.as_str() {
+            "vertex" => 0,
+            "face" => 1,
+            "tristrips" => 2,
+            _ => 3,
         };
         if (role == 0 && verts.is_some()) || (role == 1 && saw_face) {
-            return Err(Error::format(format!(
-                "duplicate ply element {:?}",
-                el.name
-            )));
+            return Err(fmt_err!("duplicate ply element {:?}", el.name));
         }
         let mut targets = Vec::with_capacity(el.props.len());
-        let mut have_indices = false;
-        let mut coords = [false; 3];
-        for p in &el.props {
-            let t = match (role, p.kind) {
-                (0, Kind::Scalar(_)) if matches!(p.name.as_str(), "x" | "y" | "z") => {
-                    let a = (p.name.as_bytes()[0] - b'x') as usize;
+        let (mut have_indices, mut coords) = (false, [false; 3]);
+        for (name, kind) in &el.props {
+            let t = match (role, *kind) {
+                (0, Kind::Scalar(_)) if matches!(name.as_str(), "x" | "y" | "z") => {
+                    let a = (name.as_bytes()[0] - b'x') as usize;
                     coords[a] = true;
                     Target::Coord(a)
                 }
-                (0, Kind::Scalar(t)) => {
-                    vbufs.push((p.name.clone(), Buf::new(t)));
-                    Target::Attr(vbufs.len() - 1)
+                (0 | 1, Kind::Scalar(t)) => {
+                    let bufs = if role == 0 { &mut vbufs } else { &mut fbufs };
+                    bufs.push((name.clone(), Buf::new(t)));
+                    Target::Attr(bufs.len() - 1)
                 }
-                (1, Kind::Scalar(t)) => {
-                    fbufs.push((p.name.clone(), Buf::new(t)));
-                    Target::Attr(fbufs.len() - 1)
-                }
-                (1 | 2, Kind::List(..))
+                (1 | 2, Kind::List(_, t))
                     if !have_indices
-                        && matches!(p.name.as_str(), "vertex_indices" | "vertex_index") =>
+                        && matches!(name.as_str(), "vertex_indices" | "vertex_index") =>
                 {
-                    if index_ty(p).is_none() {
-                        return Err(Error::format(format!(
-                            "ply {} {} must hold integers",
-                            el.name, p.name
-                        )));
+                    if t.is_float() {
+                        return Err(fmt_err!("ply {} {} must hold integers", el.name, name));
                     }
                     have_indices = true;
                     Target::Indices
                 }
                 (0 | 1, Kind::List(..)) => {
-                    skipped_lists.push(format!("{}.{}", el.name, p.name));
+                    skipped_lists.push(format!("{}.{name}", el.name));
                     Target::Skip
                 }
                 _ => Target::Skip,
@@ -460,35 +311,38 @@ pub fn read(r: &[u8]) -> Result<Data> {
         if role == 0
             && let Some(a) = coords.iter().position(|c| !c)
         {
-            return Err(Error::format(format!(
+            return Err(fmt_err!(
                 "ply vertex element lacks property {}",
                 ["x", "y", "z"][a]
-            )));
+            ));
         }
         if (role == 1 || role == 2) && !have_indices {
-            return Err(Error::format(format!(
+            return Err(fmt_err!(
                 "ply {} element lacks a vertex_indices list",
                 el.name
-            )));
+            ));
         }
         saw_face |= role == 1;
         if el.props.is_empty() {
             continue;
         }
-        let cap = el.count.min(b.d.len());
-        let mut vs = Vec::with_capacity(if role == 0 { cap } else { 0 });
+        let mut vs = Vec::with_capacity(if role == 0 {
+            el.count.min(b.s.b.len())
+        } else {
+            0
+        });
         for _ in 0..el.count {
             let mut p = [0.0; 3];
             corners.clear();
             rec.clear();
-            for (prop, t) in el.props.iter().zip(&targets) {
-                match (*t, prop.kind) {
+            for ((_, kind), t) in el.props.iter().zip(&targets) {
+                match (*t, *kind) {
                     (Target::Coord(a), Kind::Scalar(ty)) => {
-                        let at = b.pos;
+                        let at = b.s.pos;
                         let x = b.num(ty)?.f64();
                         if !x.is_finite() {
                             if b.enc != Enc::Ascii {
-                                b.pos = at;
+                                b.s.pos = at;
                             }
                             return Err(b.err(format!("vertex coordinate {x} is not finite")));
                         }
@@ -503,8 +357,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
                         }
                     }
                     (Target::Indices, Kind::List(c, ty)) => {
-                        let n = b.count(c, ty)?;
-                        for _ in 0..n {
+                        for _ in 0..b.count(c, ty)? {
                             let i = b.int(ty)?;
                             if role == 2 && i == -1 {
                                 corners.push(u32::MAX);
@@ -521,29 +374,19 @@ pub fn read(r: &[u8]) -> Result<Data> {
             match role {
                 0 => vs.push(p),
                 1 => {
-                    let n = polys.push(&corners);
+                    let n = polys.push(&corners, 0);
                     let start = n_face_tris as u32;
                     face_rows.extend((start..start + n as u32).map(Some));
                     n_face_tris += n;
-                    let mut vals = rec.iter();
-                    for (_, buf) in fbufs.iter_mut() {
-                        buf.push(*vals.next().expect("one value per attribute"), n);
+                    for ((_, buf), &v) in fbufs.iter_mut().zip(&rec) {
+                        buf.push(v, n);
                     }
                 }
                 2 => {
                     saw_strips = true;
                     for strip in corners.split(|&i| i == u32::MAX) {
-                        for k in 0..strip.len().saturating_sub(2) {
-                            let t = if k % 2 == 0 {
-                                [strip[k], strip[k + 1], strip[k + 2]]
-                            } else {
-                                [strip[k + 1], strip[k], strip[k + 2]]
-                            };
-                            if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
-                                polys.push(&t);
-                                face_rows.push(None);
-                            }
-                        }
+                        let added = polys.strip(strip, 0, true);
+                        face_rows.extend(std::iter::repeat_n(None, added));
                     }
                 }
                 _ => {}
@@ -560,7 +403,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
             skipped_lists.join(", ")
         ));
     }
-    polys.warn(&mut data.warnings);
+    polys.warn_skipped(&mut data.warnings);
     let Some(verts) = verts else {
         if !polys.tris.is_empty() {
             return Err(Error::format("ply has faces but no vertex element"));
@@ -569,9 +412,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
     };
     let n = verts.len();
     if let Some(&i) = polys.tris.iter().flatten().find(|&&i| i as usize >= n) {
-        return Err(Error::format(format!(
-            "face index {i} is out of range for {n} vertices"
-        )));
+        return Err(fmt_err!("face index {i} is out of range for {n} vertices"));
     }
     let (tris, polygon) = polys.finish();
     let vt = table(n, vbufs)?;
@@ -596,8 +437,6 @@ pub fn read(r: &[u8]) -> Result<Data> {
     Ok(data)
 }
 
-pub(crate) const F64_EXACT_INT: i64 = 1 << 53;
-
 /// A float column whose valid values are all integers that `f64` holds exactly,
 /// as Int64; the writer stores an Int64 `polygon` column with nulls as double.
 fn integral(c: &Column) -> Option<Column> {
@@ -613,8 +452,7 @@ fn integral(c: &Column) -> Option<Column> {
         .iter()
         .map(|&x| if x.is_nan() { 0 } else { x as i64 })
         .collect();
-    let valid = (0..v.len()).map(|i| c.is_valid(i)).collect();
-    Column::i64(ids).with_valid(valid).ok()
+    Column::i64(ids).with_valid(valid_mask(c)).ok()
 }
 
 enum Out<'a> {
@@ -631,6 +469,47 @@ impl Out<'_> {
             Out::UChar(_) => "uchar",
         }
     }
+
+    fn write(&self, out: &mut Vec<u8>, row: usize, ascii: bool) -> Result<()> {
+        match self {
+            Out::Double(c) => {
+                let x = if !c.is_valid(row) {
+                    f64::NAN
+                } else {
+                    match &c.data {
+                        ColumnData::Float64(v) => v[row],
+                        ColumnData::Int64(v) => v[row] as f64,
+                        _ => unreachable!("planned as double"),
+                    }
+                };
+                if ascii {
+                    write!(out, "{x:?}")?;
+                } else {
+                    x.push_le(out);
+                }
+            }
+            Out::Int(v) => {
+                let x = v[row] as i32;
+                if ascii {
+                    write!(out, "{x}")?;
+                } else {
+                    x.push_le(out);
+                }
+            }
+            Out::UChar(c) => {
+                let ColumnData::Bool(v) = &c.data else {
+                    unreachable!("planned as uchar")
+                };
+                let x = u8::from(c.is_valid(row) && v[row]);
+                if ascii {
+                    write!(out, "{x}")?;
+                } else {
+                    out.push(x);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn plan<'a>(
@@ -641,81 +520,39 @@ fn plan<'a>(
 ) -> Result<Vec<(&'a str, Out<'a>)>> {
     let mut out = Vec::new();
     for (name, c) in t.names().iter().zip(t.columns()) {
-        let bad_name = name.is_empty()
-            || name
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || !b.is_ascii())
-            || reserved.contains(&name.as_str());
-        if bad_name {
-            unsupported_column("ply", kind, name, opts)?;
+        if !is_valid_ply_name(name, reserved) {
+            unsupported_column("ply", kind, name, SKIP_HINT, opts)?;
             continue;
         }
         let o = match &c.data {
             ColumnData::Float64(_) => Out::Double(c),
-            ColumnData::Int64(v) => {
-                if c.valid.is_none() && v.iter().all(|&x| i32::try_from(x).is_ok()) {
-                    Out::Int(v)
-                } else if v.iter().all(|&x| x.unsigned_abs() <= F64_EXACT_INT as u64) {
-                    Out::Double(c)
-                } else {
-                    if !opts.skip_unsupported_columns {
-                        return Err(Error::Unsupported(format!(
-                            "ply cannot store {kind} column {name:?}: it has nulls or values outside int32, and values beyond 2^53 do not fit a double exactly; set skip_unsupported_columns to drop it"
-                        )));
-                    }
-                    continue;
-                }
+            ColumnData::Int64(v)
+                if c.valid.is_none() && v.iter().all(|&x| i32::try_from(x).is_ok()) =>
+            {
+                Out::Int(v)
+            }
+            ColumnData::Int64(v) if fits_exact_f64(c, v) => Out::Double(c),
+            ColumnData::Int64(_) => {
+                unsupported_column(
+                    "ply",
+                    kind,
+                    name,
+                    &format!(
+                        ": it has nulls or values outside int32, and values beyond 2^53 do not fit a double exactly{SKIP_HINT}"
+                    ),
+                    opts,
+                )?;
+                continue;
             }
             ColumnData::Bool(_) => Out::UChar(c),
             ColumnData::Utf8(_) => {
-                unsupported_column("ply", kind, name, opts)?;
+                unsupported_column("ply", kind, name, SKIP_HINT, opts)?;
                 continue;
             }
         };
         out.push((name.as_str(), o));
     }
     Ok(out)
-}
-
-fn put_value(out: &mut Vec<u8>, o: &Out, row: usize, ascii: bool) -> Result<()> {
-    match o {
-        Out::Double(c) => {
-            let x = if !c.is_valid(row) {
-                f64::NAN
-            } else {
-                match &c.data {
-                    ColumnData::Float64(v) => v[row],
-                    ColumnData::Int64(v) => v[row] as f64,
-                    _ => unreachable!("planned as double"),
-                }
-            };
-            if ascii {
-                push_f64(out, x)?;
-            } else {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        Out::Int(v) => {
-            let x = v[row] as i32;
-            if ascii {
-                write!(out, "{x}")?;
-            } else {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        Out::UChar(c) => {
-            let x = match &c.data {
-                ColumnData::Bool(v) => c.is_valid(row) && v[row],
-                _ => unreachable!("planned as uchar"),
-            } as u8;
-            if ascii {
-                write!(out, "{x}")?;
-            } else {
-                out.push(x);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The reader numbers polygons 0, 1, ... and records them only when some polygon
@@ -740,41 +577,55 @@ pub(crate) fn regenerated_by_reader(m: &Mesh, groups: &[std::ops::Range<usize>])
             .all(|(k, g)| v[g.clone()].iter().all(|&id| id == k as i64))
 }
 
-pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    if data.polylines.is_some() || data.points.is_some() || data.grid.is_some() {
-        return Err(Error::Unsupported(
-            "ply stores only a mesh, not polylines, points or a grid".into(),
-        ));
+fn write_row_attrs(
+    out: &mut Vec<u8>,
+    cols: &[(&str, Out<'_>)],
+    row: usize,
+    ascii: bool,
+) -> Result<()> {
+    for (_, o) in cols {
+        if ascii {
+            out.push(b' ');
+        }
+        o.write(out, row, ascii)?;
     }
-    let empty = Mesh::empty();
-    let m = data.mesh.as_ref().unwrap_or(&empty);
+    if ascii {
+        out.push(b'\n');
+    }
+    Ok(())
+}
+
+pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let m = mesh_only(data, "ply")?;
     if m.n_vertices() > i32::MAX as usize {
-        return Err(Error::Unsupported(format!(
+        return Err(unsup!(
             "ply indices are int; {} vertices exceed {}",
             m.n_vertices(),
             i32::MAX
-        )));
+        ));
     }
     let vcols = plan(m.vertex_attributes(), &["x", "y", "z"], "vertex", opts)?;
-    let groups = polygon_groups(m)?;
+    let groups = polygon_groups(&m)?;
     let mut fcols = plan(
         m.face_attributes(),
         &["vertex_indices", "vertex_index"],
         "face",
         opts,
     )?;
-    if regenerated_by_reader(m, &groups) {
+    if regenerated_by_reader(&m, &groups) {
         fcols.retain(|(name, _)| *name != "polygon");
     }
-    let tris = m.triangles();
-    let wide = groups.iter().any(|g| g.len() + 2 > 255);
-    let ascii = opts.ascii;
+    let (tris, wide, ascii) = (
+        m.triangles(),
+        groups.iter().any(|g| g.len() + 2 > 255),
+        opts.ascii,
+    );
 
     let mut out =
         Vec::with_capacity(256 + m.n_vertices() * (24 + 8 * vcols.len()) + groups.len() * 16);
     writeln!(
         out,
-        "ply\nformat {} 1.0\ncomment wireframes\nelement vertex {}",
+        "ply\nformat {} 1.0\ncomment wireframes\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z",
         if ascii {
             "ascii"
         } else {
@@ -782,7 +633,6 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         },
         m.n_vertices()
     )?;
-    out.extend_from_slice(b"property double x\nproperty double y\nproperty double z\n");
     for (name, o) in &vcols {
         writeln!(out, "property {} {name}", o.ty())?;
     }
@@ -798,25 +648,12 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
     out.extend_from_slice(b"end_header\n");
 
     for (i, p) in m.vertices().iter().enumerate() {
-        for (k, x) in p.iter().enumerate() {
-            if ascii {
-                if k > 0 {
-                    out.push(b' ');
-                }
-                push_f64(&mut out, *x)?;
-            } else {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        for (_, o) in &vcols {
-            if ascii {
-                out.push(b' ');
-            }
-            put_value(&mut out, o, i, ascii)?;
-        }
         if ascii {
-            out.push(b'\n');
+            push_xyz(&mut out, p)?;
+        } else {
+            p.iter().for_each(|&x| x.push_le(&mut out));
         }
+        write_row_attrs(&mut out, &vcols, i, ascii)?;
     }
     let mut corners = Vec::new();
     for g in &groups {
@@ -829,23 +666,13 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
             }
         } else {
             if wide {
-                out.extend_from_slice(&(n as i32).to_le_bytes());
+                (n as i32).push_le(&mut out);
             } else {
                 out.push(n as u8);
             }
-            for &i in &corners {
-                out.extend_from_slice(&(i as i32).to_le_bytes());
-            }
+            corners.iter().for_each(|&i| (i as i32).push_le(&mut out));
         }
-        for (_, o) in &fcols {
-            if ascii {
-                out.push(b' ');
-            }
-            put_value(&mut out, o, g.start, ascii)?;
-        }
-        if ascii {
-            out.push(b'\n');
-        }
+        write_row_attrs(&mut out, &fcols, g.start, ascii)?;
     }
     Ok(out)
 }

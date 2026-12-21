@@ -6,20 +6,14 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use wireframes_core::exact::{Expansion, quotient_estimate, round_quotient, split_f64};
+use wireframes_core::exact::{
+    Expansion, V3, cross, dot, dot_f, normal, quotient_estimate, round_quotient, split_f64, sub_f,
+};
 use wireframes_core::predicates::{Sign, kept_axes, orient2d_axis, side_of_plane};
-
-fn ord(s: Sign) -> Ordering {
-    match s {
-        Sign::Negative => Ordering::Less,
-        Sign::Zero => Ordering::Equal,
-        Sign::Positive => Ordering::Greater,
-    }
-}
 
 #[derive(Debug)]
 pub(crate) struct Hp {
-    x: [Expansion; 3],
+    x: V3,
     w: Expansion,
     approx: [f64; 3],
 }
@@ -35,19 +29,14 @@ pub(crate) enum Pt {
 #[derive(Clone, Debug)]
 pub(crate) struct Plane {
     pub c: [[f64; 3]; 3],
-    n: [Expansion; 3],
+    n: V3,
     d: Expansion,
 }
 
 impl Plane {
     pub(crate) fn new(c: [[f64; 3]; 3]) -> Plane {
-        let u = [0, 1, 2].map(|k| Expansion::diff_f64(c[1][k], c[0][k]));
-        let v = [0, 1, 2].map(|k| Expansion::diff_f64(c[2][k], c[0][k]));
-        let n = [0, 1, 2].map(|k| {
-            let (i, j) = kept_axes(k);
-            u[i].product(&v[j]).diff(&u[j].product(&v[i]))
-        });
-        let d = (0..3).fold(Expansion::zero(), |acc, k| acc.sum(&n[k].scale(c[0][k])));
+        let n = normal(c[0], c[1], c[2]);
+        let d = dot_f(&n, c[0]);
         Plane { c, n, d }
     }
 
@@ -57,13 +46,17 @@ impl Plane {
         self.n[k].sign()
     }
 
-    pub(crate) fn normal_exp(&self) -> &[Expansion; 3] {
+    pub(crate) fn normal_exp(&self) -> &V3 {
         &self.n
+    }
+
+    pub(crate) fn normal_f64(&self) -> [f64; 3] {
+        std::array::from_fn(|k| self.n[k].estimate())
     }
 }
 
 impl Hp {
-    fn point(mut x: [Expansion; 3], mut w: Expansion) -> Pt {
+    fn point(mut x: V3, mut w: Expansion) -> Pt {
         match w.sign() {
             Sign::Zero => panic!("homogeneous point with zero weight"),
             Sign::Negative => {
@@ -125,14 +118,12 @@ impl Pt {
 
     /// Line through `p, q` meets `plane`; the line must not be parallel to it.
     pub(crate) fn lpi(p: [f64; 3], q: [f64; 3], plane: &Plane) -> Pt {
-        let dot = |a: [f64; 3]| {
-            (0..3).fold(Expansion::zero(), |acc, k| {
-                acc.sum(&plane.n[k].product(&Expansion::diff_f64(a[k], p[k])))
-            })
-        };
-        let d = dot(q);
-        let n = dot(plane.c[0]);
-        Pt::on_line(p, q, &n, &d)
+        Pt::on_line(
+            p,
+            q,
+            &dot(&plane.n, &sub_f(plane.c[0], p)),
+            &dot(&plane.n, &sub_f(q, p)),
+        )
     }
 
     /// Proper crossing of coplanar segments `a0 a1` and `b0 b1`, decided in the
@@ -169,12 +160,12 @@ impl Pt {
     /// Segment `a b` meets the plane `(p - origin) . normal = 0`; `a` and `b`
     /// must lie strictly on opposite sides.
     pub(crate) fn plane_cross(a: [f64; 3], b: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Pt {
-        let dot = |p: [f64; 3]| {
-            (0..3).fold(Expansion::zero(), |acc, k| {
-                acc.sum(&Expansion::diff_f64(p[k], a[k]).scale(normal[k]))
-            })
-        };
-        Pt::on_line(a, b, &dot(origin), &dot(b))
+        Pt::on_line(
+            a,
+            b,
+            &dot_f(&sub_f(origin, a), normal),
+            &dot_f(&sub_f(b, a), normal),
+        )
     }
 }
 
@@ -200,11 +191,11 @@ pub(crate) fn cmp_axis(a: &Pt, b: &Pt, k: usize) -> Ordering {
     if let (Pt::E(a), Pt::E(b)) = (a, b) {
         return a[k].partial_cmp(&b[k]).expect("finite coordinates");
     }
-    ord(a
-        .num(k)
+    a.num(k)
         .product(&b.den())
         .diff(&b.num(k).product(&a.den()))
-        .sign())
+        .sign()
+        .to_ordering()
 }
 
 pub(crate) fn cmp_lex(a: &Pt, b: &Pt) -> Ordering {
@@ -224,35 +215,23 @@ pub(crate) fn cmp_proj(a: &Pt, b: &Pt, drop: usize) -> Ordering {
 pub(crate) fn side(p: &Pt, plane: &Plane) -> Sign {
     match p {
         Pt::E(q) => side_of_plane(*q, plane.c[0], plane.c[1], plane.c[2]),
-        Pt::H(h) => {
-            let dot = (0..3).fold(Expansion::zero(), |acc, k| {
-                acc.sum(&plane.n[k].product(&h.x[k]))
-            });
-            dot.diff(&plane.d.product(&h.w)).sign()
-        }
+        Pt::H(h) => dot(&plane.n, &h.x).diff(&plane.d.product(&h.w)).sign(),
     }
 }
 
 /// `q - p` scaled by the positive weights of both points.
-pub(crate) fn direction(p: &Pt, q: &Pt) -> [Expansion; 3] {
+pub(crate) fn direction(p: &Pt, q: &Pt) -> V3 {
     [0, 1, 2].map(|k| q.num(k).product(&p.den()).diff(&p.num(k).product(&q.den())))
 }
 
 /// Sign of the determinant of the rows `d, a, b`.
-pub(crate) fn det3(d: &[Expansion; 3], a: &[Expansion; 3], b: &[Expansion; 3]) -> Sign {
-    (0..3)
-        .fold(Expansion::zero(), |acc, k| {
-            let (i, j) = kept_axes(k);
-            acc.sum(&d[k].product(&a[i].product(&b[j]).diff(&a[j].product(&b[i]))))
-        })
-        .sign()
+pub(crate) fn det3(d: &V3, a: &V3, b: &V3) -> Sign {
+    dot(d, &cross(a, b)).sign()
 }
 
 /// Sign of `a . b`.
-pub(crate) fn dot3(a: &[Expansion; 3], b: &[Expansion; 3]) -> Sign {
-    (0..3)
-        .fold(Expansion::zero(), |acc, k| acc.sum(&a[k].product(&b[k])))
-        .sign()
+pub(crate) fn dot3(a: &V3, b: &V3) -> Sign {
+    dot(a, b).sign()
 }
 
 /// Sign of `z_top(x, y) - z_bottom(x, y)` at the plan position of `p`, for

@@ -1,6 +1,9 @@
 use rayon::prelude::*;
+use wireframes_core::intersect::closest_on_triangle_origin as closest_on_triangle;
 use wireframes_core::predicates::Sign;
+use wireframes_core::tolerance::check_finite;
 use wireframes_core::validate::degenerate_mask;
+use wireframes_core::vec3::{add, dot, sub};
 use wireframes_core::{Aabb, Bvh, Error, Mesh, Result};
 
 use crate::Hit;
@@ -20,85 +23,6 @@ pub struct SurfaceIndex {
     closed: bool,
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn lerp(a: [f64; 3], d: [f64; 3], t: f64) -> [f64; 3] {
-    [a[0] + t * d[0], a[1] + t * d[1], a[2] + t * d[2]]
-}
-
-/// Closest point of segment `ab` to the origin.
-fn closest_on_segment(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    let ab = sub(b, a);
-    let l2 = dot(ab, ab);
-    if l2 == 0.0 {
-        return a;
-    }
-    lerp(a, ab, (-dot(a, ab) / l2).clamp(0.0, 1.0))
-}
-
-/// Closest point of triangle `abc` to the origin (Ericson, Real-Time Collision
-/// Detection, 5.1.5). Degenerate triangles use their three edges.
-fn closest_on_triangle(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
-    let [a, b, c] = t;
-    if degenerate {
-        return [
-            closest_on_segment(a, b),
-            closest_on_segment(b, c),
-            closest_on_segment(c, a),
-        ]
-        .into_iter()
-        .min_by(|x, y| dot(*x, *x).total_cmp(&dot(*y, *y)))
-        .expect("three edges");
-    }
-    let (ab, ac) = (sub(b, a), sub(c, a));
-    let ap = [-a[0], -a[1], -a[2]];
-    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = [-b[0], -b[1], -b[2]];
-    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return lerp(a, ab, d1 / (d1 - d3));
-    }
-    let cp = [-c[0], -c[1], -c[2]];
-    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return lerp(a, ac, d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
-        return lerp(b, sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let denom = 1.0 / (va + vb + vc);
-    let (v, w) = (vb * denom, vc * denom);
-    [0, 1, 2].map(|k| a[k] + ab[k] * v + ac[k] * w)
-}
-
-pub(crate) fn check_finite(what: &str, points: &[[f64; 3]]) -> Result<()> {
-    match points.iter().position(|p| p.iter().any(|x| !x.is_finite())) {
-        None => Ok(()),
-        Some(i) => Err(Error::invalid(format!(
-            "{what} must be finite: {what} {i} is {:?}",
-            points[i]
-        ))),
-    }
-}
-
 fn check_pairs(names: [&str; 2], a: &[[f64; 3]], b: &[[f64; 3]]) -> Result<()> {
     if a.len() != b.len() {
         return Err(Error::invalid(format!(
@@ -109,8 +33,8 @@ fn check_pairs(names: [&str; 2], a: &[[f64; 3]], b: &[[f64; 3]]) -> Result<()> {
             b.len()
         )));
     }
-    check_finite(names[0], a)?;
-    check_finite(names[1], b)
+    check_finite(a, names[0])?;
+    check_finite(b, names[1])
 }
 
 impl SurfaceIndex {
@@ -138,7 +62,7 @@ impl SurfaceIndex {
             Some((face, d2)) => {
                 let q = rel(face);
                 Closest {
-                    point: [p[0] + q[0], p[1] + q[1], p[2] + q[2]],
+                    point: add(p, q),
                     face,
                     distance: d2.sqrt(),
                 }

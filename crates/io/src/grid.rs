@@ -1,6 +1,6 @@
-use wireframes_core::{Error, Mesh, Result, Table};
+use wireframes_core::{Mesh, Result, Table};
 
-use crate::vtk::Fan;
+use crate::common::{PolygonFan, invalid};
 
 /// Volume and mixed cells kept as data for round trips; not a modeling type.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,39 +25,43 @@ impl UnstructuredGrid {
     pub fn surface(&self) -> Result<Mesh> {
         let n = self.n_cells();
         if self.offsets.len() != n + 1 {
-            return Err(Error::invalid(format!(
+            return Err(invalid!(
                 "offsets has {} values, there are {n} cells",
                 self.offsets.len()
-            )));
+            ));
         }
-        let mut fan = Fan::default();
+        let mut fan = PolygonFan::default();
         for c in 0..n {
             let (a, b) = (self.offsets[c], self.offsets[c + 1]);
             if a < 0 || b < a || b as usize > self.connectivity.len() {
-                return Err(Error::invalid(format!("cell {c} has offsets {a}..{b}")));
+                return Err(invalid!("cell {c} has offsets {a}..{b}"));
             }
             let ids: Vec<u32> = self.connectivity[a as usize..b as usize]
                 .iter()
-                .map(|&i| {
-                    u32::try_from(i).map_err(|_| Error::invalid(format!("cell {c} uses point {i}")))
-                })
+                .map(|&i| u32::try_from(i).map_err(|_| invalid!("cell {c} uses point {i}")))
                 .collect::<Result<_>>()?;
             match self.cell_types[c] {
-                5 | 7 | 9 if ids.len() >= 3 => fan.polygon(&ids, c as u32),
-                6 if ids.len() >= 3 => fan.strip(&ids, c as u32),
-                8 if ids.len() == 4 => fan.polygon(&[ids[0], ids[1], ids[3], ids[2]], c as u32),
+                5 | 7 | 9 if ids.len() >= 3 => {
+                    fan.push(&ids, c as u32);
+                }
+                6 if ids.len() >= 3 => {
+                    fan.strip(&ids, c as u32, false);
+                }
+                8 if ids.len() == 4 => {
+                    fan.push(&[ids[0], ids[1], ids[3], ids[2]], c as u32);
+                }
                 5..=9 => {
-                    return Err(Error::invalid(format!(
+                    return Err(invalid!(
                         "cell {c} of type {} has {} points",
                         self.cell_types[c],
                         ids.len()
-                    )));
+                    ));
                 }
                 _ => {}
             }
         }
         let faces = self.cell_data.take(&fan.source);
-        fan.mesh(self.points.clone(), self.point_data.clone(), faces)
+        fan.into_mesh(self.points.clone(), self.point_data.clone(), faces)
     }
 
     pub fn n_cells(&self) -> usize {

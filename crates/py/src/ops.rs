@@ -1,12 +1,15 @@
-use numpy::{PyArray1, PyArray2, PyReadonlyArray2};
+use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use wireframes_core::{Column, Table};
+use wireframes_core::Column;
 use wireframes_ops::{HoleFill, RepairAction, RepairOptions, RepairReport, ThicknessMode};
 
-use crate::containers::{PyMesh, PyTable, array_n, array1, floats, plan_arg, points_arg, vec3};
+use crate::containers::{
+    PyMesh, PyTable, array_n, array1, build_table, floats, impl_from, plan_arg, points_arg,
+    py_getters, vec3,
+};
 use crate::errors::{invalid, to_py};
-use crate::validate::{nullable_i64, nullable_utf8, summary_dict};
+use crate::validate::{nullable_col, summary_dict};
 
 /// What ``Mesh.repair`` changed, step by step, and how input vertices and
 /// faces map to the output.
@@ -14,6 +17,8 @@ use crate::validate::{nullable_i64, nullable_utf8, summary_dict};
 pub(crate) struct PyRepairReport {
     pub(crate) inner: RepairReport,
 }
+
+impl_from!(RepairReport => PyRepairReport);
 
 const ACTIONS: [&str; 6] = [
     "vertex_merged",
@@ -24,20 +29,53 @@ const ACTIONS: [&str; 6] = [
     "face_added",
 ];
 
-fn action_name(a: &RepairAction) -> &'static str {
-    ACTIONS[match a {
+fn action_index(a: &RepairAction) -> usize {
+    match a {
         RepairAction::VertexMerged { .. } => 0,
         RepairAction::VertexSplit { .. } => 1,
         RepairAction::VertexRemoved { .. } => 2,
         RepairAction::FaceRemoved { .. } => 3,
         RepairAction::FaceFlipped { .. } => 4,
         RepairAction::FaceAdded { .. } => 5,
-    }]
+    }
 }
 
 fn index_map<'py>(py: Python<'py>, map: &[Option<u32>]) -> Bound<'py, PyArray1<i64>> {
-    PyArray1::from_vec(py, map.iter().map(|m| m.map_or(-1, i64::from)).collect())
+    array1(py, map.iter().map(|m| m.map_or(-1, i64::from)).collect())
 }
+
+impl PyRepairReport {
+    fn action_counts(&self) -> [(&'static str, usize); 6] {
+        let mut counts = [0usize; 6];
+        for a in &self.inner.actions {
+            counts[action_index(a)] += 1;
+        }
+        std::array::from_fn(|i| (ACTIONS[i], counts[i]))
+    }
+}
+
+py_getters!(PyRepairReport;
+    /// Boundary loops left open.
+    holes_left -> usize : |self| self.inner.holes_left;
+);
+py_getters!(PyRepairReport; <'py>;
+    /// Output vertex of each input vertex, -1 when removed.
+    vertex_map -> Bound<'py, PyArray1<i64>> : |self, py| index_map(py, &self.inner.vertex_map);
+    /// Output face of each input face, -1 when removed.
+    face_map -> Bound<'py, PyArray1<i64>> : |self, py| index_map(py, &self.inner.face_map);
+    /// Validation summary of the input.
+    before -> PyResult<Bound<'py, PyDict>> : |self, py| summary_dict(py, &self.inner.before);
+    /// Validation summary of the output.
+    after -> PyResult<Bound<'py, PyDict>> : |self, py| summary_dict(py, &self.inner.after);
+    /// Number of actions of each kind.
+    summary -> PyResult<Bound<'py, PyDict>> : |self, py| {
+        let d = PyDict::new(py);
+        for (name, n) in self.action_counts() {
+            d.set_item(name, n)?;
+        }
+        Ok(d)
+    };
+);
 
 #[pymethods]
 impl PyRepairReport {
@@ -70,63 +108,24 @@ impl PyRepairReport {
             other.push(o.map(i64::from));
             reason.push(r);
         }
-        let table = Table::new(a.len())
-            .with_column(
-                "action",
-                Column::utf8(a.iter().map(|x| action_name(x).to_string()).collect()),
-            )
-            .and_then(|t| t.with_column("vertex", nullable_i64(vertex)))
-            .and_then(|t| t.with_column("face", nullable_i64(face)))
-            .and_then(|t| t.with_column("other", nullable_i64(other)))
-            .and_then(|t| t.with_column("reason", nullable_utf8(reason)))
-            .map_err(to_py)?;
-        Ok(table.into())
-    }
-
-    /// Output vertex of each input vertex, -1 when removed.
-    #[getter]
-    fn vertex_map<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        index_map(py, &self.inner.vertex_map)
-    }
-
-    /// Output face of each input face, -1 when removed.
-    #[getter]
-    fn face_map<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        index_map(py, &self.inner.face_map)
-    }
-
-    /// Validation summary of the input.
-    #[getter]
-    fn before<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        summary_dict(py, &self.inner.before)
-    }
-
-    /// Validation summary of the output.
-    #[getter]
-    fn after<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        summary_dict(py, &self.inner.after)
-    }
-
-    /// Boundary loops left open.
-    #[getter]
-    fn holes_left(&self) -> usize {
-        self.inner.holes_left
-    }
-
-    /// Number of actions of each kind.
-    #[getter]
-    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for name in ACTIONS {
-            let n = self
-                .inner
-                .actions
-                .iter()
-                .filter(|a| action_name(a) == name)
-                .count();
-            d.set_item(name, n)?;
-        }
-        Ok(d)
+        Ok(build_table(
+            a.len(),
+            [
+                (
+                    "action",
+                    Column::utf8(
+                        a.iter()
+                            .map(|x| ACTIONS[action_index(x)].to_string())
+                            .collect(),
+                    ),
+                ),
+                ("vertex", nullable_col(vertex, Column::i64)),
+                ("face", nullable_col(face, Column::i64)),
+                ("other", nullable_col(other, Column::i64)),
+                ("reason", nullable_col(reason, Column::utf8)),
+            ],
+        )?
+        .into())
     }
 
     fn __len__(&self) -> usize {
@@ -134,17 +133,10 @@ impl PyRepairReport {
     }
 
     fn __repr__(&self) -> String {
-        let counts: Vec<String> = ACTIONS
-            .iter()
-            .map(|name| {
-                let n = self
-                    .inner
-                    .actions
-                    .iter()
-                    .filter(|a| action_name(a) == *name)
-                    .count();
-                format!("{name}={n}")
-            })
+        let counts: Vec<String> = self
+            .action_counts()
+            .into_iter()
+            .map(|(name, n)| format!("{name}={n}"))
             .collect();
         format!(
             "RepairReport({}, holes_left={})",
@@ -165,27 +157,9 @@ fn hole_fill(name: Option<&str>) -> PyResult<Option<HoleFill>> {
     }
 }
 
-fn matrix4(obj: &Bound<PyAny>) -> PyResult<[[f64; 4]; 4]> {
-    let bad = || invalid("matrix must be a (4, 4) array of numbers");
-    let a: PyReadonlyArray2<f64> = crate::containers::numpy(obj.py())?
-        .call_method1("ascontiguousarray", (obj, "float64"))
-        .and_then(|a| Ok(a.extract()?))
-        .map_err(|_| bad())?;
-    let a = a.as_array();
-    if a.dim() != (4, 4) {
-        return Err(bad());
-    }
-    Ok(std::array::from_fn(|i| std::array::from_fn(|j| a[[i, j]])))
-}
-
-#[pymethods]
-impl PyMesh {
+py_getters!(PyMesh;
     /// Total triangle area.
-    #[getter]
-    fn area(&self) -> f64 {
-        wireframes_ops::area(&self.inner)
-    }
-
+    area -> f64 : |self| wireframes_ops::area(&self.inner);
     /// Signed enclosed volume, positive for an outward solid.
     ///
     /// Self-intersections are not checked: shells that overlap count the
@@ -195,57 +169,31 @@ impl PyMesh {
     /// ------
     /// InvalidMesh
     ///     When the mesh is not closed and consistently wound.
-    #[getter]
-    fn volume(&self) -> PyResult<f64> {
-        wireframes_ops::volume(&self.inner).map_err(to_py)
-    }
-
+    volume -> PyResult<f64> : |self| wireframes_ops::volume(&self.inner).map_err(to_py);
+);
+py_getters!(PyMesh; <'py>;
     /// Volume centroid, under the same rule as ``volume``.
-    #[getter]
-    fn centroid<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        Ok(array1(
-            py,
-            wireframes_ops::centroid(&self.inner)
-                .map_err(to_py)?
-                .to_vec(),
-        ))
-    }
-
+    centroid -> PyResult<Bound<'py, PyArray1<f64>>> : |self, py| {
+        Ok(array1(py, wireframes_ops::centroid(&self.inner).map_err(to_py)?.to_vec()))
+    };
     /// Area of each triangle.
-    #[getter]
-    fn face_areas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        array1(py, wireframes_ops::face_areas(&self.inner))
-    }
-
+    face_areas -> Bound<'py, PyArray1<f64>> : |self, py| array1(py, wireframes_ops::face_areas(&self.inner));
     /// ``(m, 3)`` unit normal of each triangle, zero for degenerate ones.
-    #[getter]
-    fn face_normals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        array_n(py, &wireframes_ops::face_normals(&self.inner))
-    }
-
+    face_normals -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::face_normals(&self.inner));
     /// ``(m, 3)`` centroid of each triangle.
-    #[getter]
-    fn face_centroids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        array_n(py, &wireframes_ops::face_centroids(&self.inner))
-    }
-
+    face_centroids -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::face_centroids(&self.inner));
     /// ``(n, 3)`` angle-weighted unit normal of each vertex, zero for isolated ones.
-    #[getter]
-    fn vertex_normals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        array_n(py, &wireframes_ops::vertex_normals(&self.inner))
-    }
-
+    vertex_normals -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::vertex_normals(&self.inner));
     /// ``(m, 2)`` dip (0 to 90 degrees) and dip direction (0 to 360 degrees
     /// clockwise from +y) of each triangle; NaN dip direction when horizontal.
-    #[getter]
-    fn dip<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
-        let d: Vec<[f64; 2]> = wireframes_ops::dip(&self.inner)
-            .into_iter()
-            .map(|(a, b)| [a, b])
-            .collect();
+    dip -> Bound<'py, PyArray2<f64>> : |self, py| {
+        let d: Vec<[f64; 2]> = wireframes_ops::dip(&self.inner).into_iter().map(|(a, b)| [a, b]).collect();
         array_n(py, &d)
-    }
+    };
+);
 
+#[pymethods]
+impl PyMesh {
     /// A copy with the affine transform `matrix` applied; faces flip when its
     /// determinant is negative, so a solid stays outward.
     ///
@@ -260,7 +208,7 @@ impl PyMesh {
     /// >>> m.transform(np.diag([2.0, 2.0, 2.0, 1.0])).volume
     /// 64.0
     fn transform(&self, matrix: &Bound<PyAny>) -> PyResult<PyMesh> {
-        let m = matrix4(matrix)?;
+        let m = crate::containers::matrix::<4>(matrix, "matrix")?;
         Ok(wireframes_ops::transform(&self.inner, m)
             .map_err(to_py)?
             .into())
@@ -391,7 +339,7 @@ impl PyMesh {
         let (mesh, report) = py
             .detach(|| wireframes_ops::repair(&self.inner, &opts))
             .map_err(to_py)?;
-        Ok((mesh.into(), PyRepairReport { inner: report }))
+        Ok((mesh.into(), report.into()))
     }
 
     /// One mesh per edge-connected component, in order of first face; shells
@@ -418,7 +366,7 @@ impl PyMesh {
     /// >>> np.bincount(wf.concat([a, b]).component_labels()).tolist()
     /// [12, 12]
     fn component_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        PyArray1::from_vec(
+        array1(
             py,
             wireframes_ops::component_labels(&self.inner)
                 .into_iter()
@@ -459,10 +407,11 @@ impl PyMesh {
         edges: &Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let e = floats(edges, "edges")?;
-        let v = py
-            .detach(|| wireframes_ops::volume_by_elevation(&self.inner, &e))
-            .map_err(to_py)?;
-        Ok(array1(py, v))
+        Ok(array1(
+            py,
+            py.detach(|| wireframes_ops::volume_by_elevation(&self.inner, &e))
+                .map_err(to_py)?,
+        ))
     }
 
     /// Highest surface elevation above each point, NaN where no face covers it.
@@ -483,8 +432,10 @@ impl PyMesh {
         points: &Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let xy = plan_arg(points, "points")?;
-        let z = py.detach(|| wireframes_ops::surface_z(&self.inner, &xy));
-        Ok(array1(py, z))
+        Ok(array1(
+            py,
+            py.detach(|| wireframes_ops::surface_z(&self.inner, &xy)),
+        ))
     }
 
     /// Point elevation minus ``surface_z``: positive above the surface.
@@ -505,8 +456,10 @@ impl PyMesh {
         points: &Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let p = points_arg(points, "points", false)?;
-        let d = py.detach(|| wireframes_ops::vertical_distance(&self.inner, &p));
-        Ok(array1(py, d))
+        Ok(array1(
+            py,
+            py.detach(|| wireframes_ops::vertical_distance(&self.inner, &p)),
+        ))
     }
 
     /// Thickness between this surface (top) and `bottom` at each point.
@@ -550,12 +503,12 @@ impl PyMesh {
                 )));
             }
         };
-        let xy = plan_arg(points, "points")?;
-        let bottom = &bottom.inner;
-        let t = py
-            .detach(|| wireframes_ops::thickness(&self.inner, bottom, &xy, mode))
-            .map_err(to_py)?;
-        Ok(array1(py, t))
+        let (xy, bottom) = (plan_arg(points, "points")?, &bottom.inner);
+        Ok(array1(
+            py,
+            py.detach(|| wireframes_ops::thickness(&self.inner, bottom, &xy, mode))
+                .map_err(to_py)?,
+        ))
     }
 }
 

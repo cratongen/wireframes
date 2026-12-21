@@ -1,5 +1,7 @@
 use rayon::prelude::*;
+use wireframes_core::topology::Shells;
 use wireframes_core::validate::degenerate_mask;
+use wireframes_core::vec3::{cross, det3, dot, face_normal, norm, normalize, sub};
 use wireframes_core::{EdgeMap, Error, Mesh, Result, validate};
 
 const CHUNK: usize = 4096;
@@ -31,26 +33,6 @@ pub(crate) fn sum_by<const K: usize>(n: usize, f: impl Fn(usize) -> [f64; K] + S
     neumaier(partials.into_iter())
 }
 
-pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-pub(crate) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(crate) fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
-
 fn origin(mesh: &Mesh) -> [f64; 3] {
     mesh.bounds().map_or([0.0; 3], |b| b.min)
 }
@@ -60,7 +42,7 @@ fn local_corners(mesh: &Mesh, f: usize, o: [f64; 3]) -> [[f64; 3]; 3] {
 }
 
 fn area2(c: [[f64; 3]; 3]) -> f64 {
-    norm(cross(sub(c[1], c[0]), sub(c[2], c[0])))
+    norm(face_normal(c))
 }
 
 pub fn area(mesh: &Mesh) -> f64 {
@@ -81,13 +63,10 @@ pub fn face_normals(mesh: &Mesh) -> Vec<[f64; 3]> {
     (0..mesh.n_faces())
         .into_par_iter()
         .map(|f| {
-            let c = mesh.corners(f as u32);
-            let n = cross(sub(c[1], c[0]), sub(c[2], c[0]));
-            let l = norm(n);
-            if degenerate[f] || l == 0.0 {
+            if degenerate[f] {
                 [0.0; 3]
             } else {
-                n.map(|x| x / l)
+                normalize(face_normal(mesh.corners(f as u32)))
             }
         })
         .collect()
@@ -120,12 +99,7 @@ pub fn vertex_normals(mesh: &Mesh) -> Vec<[f64; 3]> {
             }
         }
     }
-    acc.into_iter()
-        .map(|n| {
-            let l = norm(n);
-            if l == 0.0 { [0.0; 3] } else { n.map(|x| x / l) }
-        })
-        .collect()
+    acc.into_iter().map(normalize).collect()
 }
 
 /// Per face `(dip, dip direction)` in degrees: dip 0 to 90, direction 0 to 360
@@ -159,29 +133,8 @@ pub(crate) fn check_closed_oriented(mesh: &Mesh, what: &str) -> Result<Vec<bool>
     }
     let degenerate = degenerate_mask(mesh);
     let edges = EdgeMap::new(mesh, Some(&degenerate));
-    let tris = mesh.triangles();
-    let forward = |f: u32, e: u32| {
-        let t = tris[f as usize];
-        let k = edges.face_edges[f as usize]
-            .iter()
-            .position(|&x| x == e)
-            .expect("face holds edge");
-        t[k] < t[(k + 1) % 3]
-    };
-    let mut contacts = false;
-    let ok = degenerate.contains(&false)
-        && (0..edges.edges.len() as u32).all(|e| match *edges.faces_of_edge(e) {
-            [a, b] => forward(a, e) != forward(b, e),
-            [_] => false,
-            _ => {
-                contacts = true;
-                true
-            }
-        })
-        && (!contacts
-            || wireframes_core::topology::Shells::new(mesh, &edges)
-                .non_manifold
-                .is_empty());
+    let shells = Shells::new(mesh, &edges);
+    let ok = shells.count > 0 && shells.closed_oriented(mesh, &edges).into_iter().all(|c| c);
     if ok {
         Ok(degenerate)
     } else {
@@ -192,10 +145,6 @@ pub(crate) fn check_closed_oriented(mesh: &Mesh, what: &str) -> Result<Vec<bool>
     }
 }
 
-fn det(c: [[f64; 3]; 3]) -> f64 {
-    dot(c[0], cross(c[1], c[2]))
-}
-
 /// Signed volume; `InvalidMesh` unless closed and consistently wound.
 pub fn volume(mesh: &Mesh) -> Result<f64> {
     let degenerate = check_closed_oriented(mesh, "volume")?;
@@ -204,49 +153,44 @@ pub fn volume(mesh: &Mesh) -> Result<f64> {
         if degenerate[f] {
             [0.0]
         } else {
-            [det(local_corners(mesh, f, o))]
+            [det3(local_corners(mesh, f, o))]
         }
     });
     Ok(s[0] / 6.0)
 }
 
+fn weighted_centroid(
+    mesh: &Mesh,
+    divisor: f64,
+    weight: impl Fn(usize, [[f64; 3]; 3]) -> f64 + Sync,
+) -> Option<[f64; 3]> {
+    let o = origin(mesh);
+    let s = sum_by(mesh.n_faces(), |f| {
+        let c = local_corners(mesh, f, o);
+        let w = weight(f, c);
+        if w == 0.0 {
+            return [0.0; 4];
+        }
+        [
+            w * (c[0][0] + c[1][0] + c[2][0]),
+            w * (c[0][1] + c[1][1] + c[2][1]),
+            w * (c[0][2] + c[1][2] + c[2][2]),
+            w,
+        ]
+    });
+    (s[3] != 0.0).then(|| std::array::from_fn(|k| o[k] + s[k] / (divisor * s[3])))
+}
+
 /// Volume centroid, same precondition as `volume`; `InvalidInput` when the volume is 0.
 pub fn centroid(mesh: &Mesh) -> Result<[f64; 3]> {
     let degenerate = check_closed_oriented(mesh, "centroid")?;
-    let o = origin(mesh);
-    let s = sum_by(mesh.n_faces(), |f| {
-        if degenerate[f] {
-            return [0.0; 4];
-        }
-        let c = local_corners(mesh, f, o);
-        let d = det(c);
-        [
-            d * (c[0][0] + c[1][0] + c[2][0]),
-            d * (c[0][1] + c[1][1] + c[2][1]),
-            d * (c[0][2] + c[1][2] + c[2][2]),
-            d,
-        ]
-    });
-    if s[3] == 0.0 {
-        return Err(Error::invalid("centroid needs a non-zero volume, got 0"));
-    }
-    Ok(std::array::from_fn(|k| o[k] + s[k] / (4.0 * s[3])))
+    weighted_centroid(mesh, 4.0, |f, c| if degenerate[f] { 0.0 } else { det3(c) })
+        .ok_or_else(|| Error::invalid("centroid needs a non-zero volume, got 0"))
 }
 
 /// `None` when the area is 0.
 pub fn area_centroid(mesh: &Mesh) -> Option<[f64; 3]> {
-    let o = origin(mesh);
-    let s = sum_by(mesh.n_faces(), |f| {
-        let c = local_corners(mesh, f, o);
-        let a = area2(c);
-        [
-            a * (c[0][0] + c[1][0] + c[2][0]),
-            a * (c[0][1] + c[1][1] + c[2][1]),
-            a * (c[0][2] + c[1][2] + c[2][2]),
-            a,
-        ]
-    });
-    (s[3] != 0.0).then(|| std::array::from_fn(|k| o[k] + s[k] / (3.0 * s[3])))
+    weighted_centroid(mesh, 3.0, |_, c| area2(c))
 }
 
 #[cfg(test)]

@@ -55,6 +55,20 @@ impl Bvh {
         &self.boxes[i as usize]
     }
 
+    fn leaf_items(&self, node: &Node) -> &[u32] {
+        &self.items[node.start as usize..node.end as usize]
+    }
+
+    fn leaf_pairs(&self, na: &Node, other: &Bvh, nb: &Node, mut f: impl FnMut(u32, u32)) {
+        for &i in self.leaf_items(na) {
+            for &j in other.leaf_items(nb) {
+                if self.boxes[i as usize].intersects(&other.boxes[j as usize]) {
+                    f(i, j);
+                }
+            }
+        }
+    }
+
     fn walk(&self, mut enter: impl FnMut(&Aabb) -> bool, mut f: impl FnMut(u32)) {
         if self.nodes.is_empty() {
             return;
@@ -66,7 +80,7 @@ impl Bvh {
                 continue;
             }
             if node.leaf {
-                for &i in &self.items[node.start as usize..node.end as usize] {
+                for &i in self.leaf_items(node) {
                     if enter(&self.boxes[i as usize]) {
                         f(i);
                     }
@@ -95,33 +109,15 @@ impl Bvh {
                 continue;
             }
             match (na.leaf, nb.leaf) {
-                (true, true) => {
-                    for &i in &self.items[na.start as usize..na.end as usize] {
-                        for &j in &other.items[nb.start as usize..nb.end as usize] {
-                            if self.boxes[i as usize].intersects(&other.boxes[j as usize]) {
-                                f(i, j);
-                            }
-                        }
-                    }
-                }
-                (false, true) => {
-                    stack.push((na.end, b));
-                    stack.push((na.start, b));
-                }
-                (true, false) => {
-                    stack.push((a, nb.end));
-                    stack.push((a, nb.start));
-                }
-                (false, false) => {
-                    for (x, y) in [
-                        (na.end, nb.end),
-                        (na.end, nb.start),
-                        (na.start, nb.end),
-                        (na.start, nb.start),
-                    ] {
-                        stack.push((x, y));
-                    }
-                }
+                (true, true) => self.leaf_pairs(na, other, nb, &mut f),
+                (false, true) => stack.extend([(na.end, b), (na.start, b)]),
+                (true, false) => stack.extend([(a, nb.end), (a, nb.start)]),
+                (false, false) => stack.extend([
+                    (na.end, nb.end),
+                    (na.end, nb.start),
+                    (na.start, nb.end),
+                    (na.start, nb.start),
+                ]),
             }
         }
     }
@@ -139,7 +135,7 @@ impl Bvh {
             }
             if a == b {
                 if na.leaf {
-                    let items = &self.items[na.start as usize..na.end as usize];
+                    let items = self.leaf_items(na);
                     for (k, &i) in items.iter().enumerate() {
                         for &j in &items[k + 1..] {
                             if self.boxes[i as usize].intersects(&self.boxes[j as usize]) {
@@ -148,30 +144,14 @@ impl Bvh {
                         }
                     }
                 } else {
-                    stack.push((na.end, na.end));
-                    stack.push((na.start, na.end));
-                    stack.push((na.start, na.start));
+                    stack.extend([(na.end, na.end), (na.start, na.end), (na.start, na.start)]);
                 }
                 continue;
             }
             match (na.leaf, nb.leaf) {
-                (true, true) => {
-                    for &i in &self.items[na.start as usize..na.end as usize] {
-                        for &j in &self.items[nb.start as usize..nb.end as usize] {
-                            if self.boxes[i as usize].intersects(&self.boxes[j as usize]) {
-                                f(i.min(j), i.max(j));
-                            }
-                        }
-                    }
-                }
-                (false, _) => {
-                    stack.push((na.end, b));
-                    stack.push((na.start, b));
-                }
-                (true, false) => {
-                    stack.push((a, nb.end));
-                    stack.push((a, nb.start));
-                }
+                (true, true) => self.leaf_pairs(na, self, nb, |i, j| f(i.min(j), i.max(j))),
+                (false, _) => stack.extend([(na.end, b), (na.start, b)]),
+                (true, false) => stack.extend([(a, nb.end), (a, nb.start)]),
             }
         }
     }
@@ -219,7 +199,7 @@ impl Bvh {
             }
             let node = &self.nodes[n as usize];
             if node.leaf {
-                for &i in &self.items[node.start as usize..node.end as usize] {
+                for &i in self.leaf_items(node) {
                     if best.is_some_and(|(_, b)| self.boxes[i as usize].distance2(p) > b) {
                         continue;
                     }
@@ -230,18 +210,12 @@ impl Bvh {
                     };
                 }
             } else {
-                let (l, r) = (node.start, node.end);
-                let (dl, dr) = (
-                    self.nodes[l as usize].bounds.distance2(p),
-                    self.nodes[r as usize].bounds.distance2(p),
-                );
-                if dl <= dr {
-                    stack.push((r, dr));
-                    stack.push((l, dl));
-                } else {
-                    stack.push((l, dl));
-                    stack.push((r, dr));
+                let mut kids =
+                    [node.start, node.end].map(|c| (c, self.nodes[c as usize].bounds.distance2(p)));
+                if kids[0].1 <= kids[1].1 {
+                    kids.swap(0, 1);
                 }
+                stack.extend(kids);
             }
         }
         best

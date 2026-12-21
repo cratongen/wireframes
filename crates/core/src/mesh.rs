@@ -1,4 +1,4 @@
-use crate::{Aabb, Column, Error, MeshReport, Result, Table, units};
+use crate::{Aabb, Column, Error, MeshReport, Result, Table, tolerance, units};
 
 /// Triangle mesh: an open surface or a closed solid, with per-vertex and
 /// per-face attributes.
@@ -12,31 +12,77 @@ pub struct Mesh {
     pub length_unit: Option<String>,
 }
 
-pub(crate) fn check_finite(what: &str, points: &[[f64; 3]]) -> Result<()> {
-    match points.iter().position(|p| p.iter().any(|x| !x.is_finite())) {
-        None => Ok(()),
-        Some(i) => Err(Error::invalid(format!(
-            "{what} must be finite: {what} {i} is {:?}",
-            points[i]
-        ))),
+pub(crate) fn check_rows(what: &str, table: &Table, rows: usize, kind: Option<&str>) -> Result<()> {
+    if table.rows() == rows {
+        return Ok(());
     }
+    Err(Error::invalid(match kind {
+        Some(k) => format!(
+            "{what} table has {} rows, there are {rows} {k}",
+            table.rows()
+        ),
+        None => format!("{what} table has {} rows, expected {rows}", table.rows()),
+    }))
 }
 
-fn check_rows(what: &str, table: &Table, rows: usize) -> Result<()> {
-    if table.rows() == rows {
-        Ok(())
-    } else {
-        Err(Error::invalid(format!(
-            "{what} table has {} rows, expected {rows}",
-            table.rows()
-        )))
+pub(crate) fn replace_points(
+    slot: &mut Vec<[f64; 3]>,
+    points: Vec<[f64; 3]>,
+    what: &str,
+    owner: &str,
+) -> Result<()> {
+    if points.len() != slot.len() {
+        return Err(Error::invalid(format!(
+            "{what} has {} rows, {owner} {}",
+            points.len(),
+            slot.len()
+        )));
     }
+    tolerance::check_finite(&points, what)?;
+    *slot = points;
+    Ok(())
 }
+
+macro_rules! impl_spatial_meta {
+    ($ty:ty, $field:ident, $what:literal, $owner:literal) => {
+        impl $ty {
+            pub fn with_crs(mut self, crs: Option<String>) -> Self {
+                self.crs = crs;
+                self
+            }
+
+            pub fn with_length_unit(mut self, unit: Option<String>) -> Self {
+                self.length_unit = unit;
+                self
+            }
+
+            pub fn with_meta(mut self, crs: &Option<String>, length_unit: &Option<String>) -> Self {
+                self.crs.clone_from(crs);
+                self.length_unit.clone_from(length_unit);
+                self
+            }
+
+            /// Box of every coordinate, used or not; `None` when empty.
+            pub fn bounds(&self) -> Option<$crate::Aabb> {
+                (!self.$field.is_empty()).then(|| $crate::Aabb::from_points(&self.$field))
+            }
+
+            /// The same structure and attributes on new coordinates.
+            pub fn with_vertices(mut self, points: Vec<[f64; 3]>) -> $crate::Result<Self> {
+                $crate::mesh::replace_points(&mut self.$field, points, $what, $owner)?;
+                Ok(self)
+            }
+        }
+    };
+}
+pub(crate) use impl_spatial_meta;
+
+impl_spatial_meta!(Mesh, vertices, "vertices", "mesh has");
 
 impl Mesh {
     /// Checks that coordinates are finite and triangles index existing vertices.
     pub fn new(vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Result<Mesh> {
-        check_finite("vertices", &vertices)?;
+        tolerance::check_finite(&vertices, "vertices")?;
         let n = vertices.len() as u64;
         if let Some((f, t)) = triangles
             .iter()
@@ -107,40 +153,15 @@ impl Mesh {
     }
 
     pub fn with_attributes(mut self, vertex: Table, face: Table) -> Result<Mesh> {
-        check_rows("vertex attribute", &vertex, self.vertices.len())?;
-        check_rows("face attribute", &face, self.triangles.len())?;
+        check_rows("vertex attribute", &vertex, self.vertices.len(), None)?;
+        check_rows("face attribute", &face, self.triangles.len(), None)?;
         self.vertex_attributes = vertex;
         self.face_attributes = face;
         Ok(self)
     }
 
-    /// The same topology and attributes on new coordinates.
-    pub fn with_vertices(mut self, vertices: Vec<[f64; 3]>) -> Result<Mesh> {
-        if vertices.len() != self.vertices.len() {
-            return Err(Error::invalid(format!(
-                "vertices has {} rows, mesh has {}",
-                vertices.len(),
-                self.vertices.len()
-            )));
-        }
-        check_finite("vertices", &vertices)?;
-        self.vertices = vertices;
-        Ok(self)
-    }
-
-    pub fn with_crs(mut self, crs: Option<String>) -> Mesh {
-        self.crs = crs;
-        self
-    }
-
-    pub fn with_length_unit(mut self, unit: Option<String>) -> Mesh {
-        self.length_unit = unit;
-        self
-    }
-
-    /// Box of every vertex, used or not; `None` without vertices.
-    pub fn bounds(&self) -> Option<Aabb> {
-        (!self.vertices.is_empty()).then(|| Aabb::from_points(&self.vertices))
+    pub fn with_meta_from(self, src: &Mesh) -> Self {
+        self.with_meta(&src.crs, &src.length_unit)
     }
 
     pub fn face_aabbs(&self) -> Vec<Aabb> {
@@ -205,9 +226,7 @@ impl Mesh {
             out.triangles
                 .extend(m.triangles.iter().map(|t| t.map(|i| i + offset)));
         }
-        out.crs = labelled.0;
-        out.length_unit = labelled.1;
-        Ok(out)
+        Ok(out.with_meta(&labelled.0, &labelled.1))
     }
 
     pub fn validate(&self, tolerance: f64) -> Result<MeshReport> {

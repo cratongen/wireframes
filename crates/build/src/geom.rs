@@ -3,47 +3,15 @@ use std::collections::HashMap;
 use spade::handles::FixedVertexHandle;
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use wireframes_core::predicates::{kept_axes, orient2d};
+use wireframes_core::tolerance::key2;
+pub use wireframes_core::vec3::{add, cross, dist, dot, face_normal, norm, normalize, scale, sub};
 use wireframes_core::{Error, Result};
 
-pub fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-pub fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-pub fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-pub fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
-}
-
-pub fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
-    norm(sub(a, b))
-}
-
-pub fn normalize(a: [f64; 3]) -> [f64; 3] {
-    let n = norm(a);
-    if n > 0.0 { scale(a, 1.0 / n) } else { [0.0; 3] }
-}
-
-pub fn face_normal(t: [[f64; 3]; 3]) -> [f64; 3] {
-    cross(sub(t[1], t[0]), sub(t[2], t[0]))
+/// Reverses winding of every triangle in place.
+pub(crate) fn flip_tris(tris: &mut [[u32; 3]]) {
+    for t in tris {
+        t.swap(1, 2);
+    }
 }
 
 /// Newell normal of a closed ring, length twice the vector area, about the
@@ -64,16 +32,6 @@ pub fn newell(ring: &[[f64; 3]]) -> [f64; 3] {
 pub fn centroid(points: &[[f64; 3]]) -> [f64; 3] {
     let s = points.iter().fold([0.0; 3], |s, &p| add(s, p));
     scale(s, 1.0 / points.len() as f64)
-}
-
-pub fn check_finite(what: &str, points: &[[f64; 3]]) -> Result<()> {
-    match points.iter().position(|p| p.iter().any(|c| !c.is_finite())) {
-        Some(i) => Err(Error::invalid(format!(
-            "{what} must be finite: point {i} is {:?}",
-            points[i]
-        ))),
-        None => Ok(()),
-    }
 }
 
 pub fn check_distinct_corners(triangles: &[[u32; 3]]) -> Result<()> {
@@ -107,11 +65,6 @@ pub fn even_odd(rings: &[Vec<[f64; 2]>], p: [f64; 2]) -> bool {
     inside
 }
 
-fn key(p: [f64; 2]) -> (u64, u64) {
-    let c = wireframes_core::tolerance::canonical;
-    (c(p[0]).to_bits(), c(p[1]).to_bits())
-}
-
 /// Planar constrained Delaunay triangulation in a frame `(u, v, w)`: `u, v` are
 /// the plan coordinates and `w` is carried along, interpolated on split vertices.
 pub struct Cdt {
@@ -119,7 +72,6 @@ pub struct Cdt {
     pub verts: Vec<[f64; 3]>,
     handle_of: Vec<FixedVertexHandle>,
     id_of: Vec<u32>,
-    by_pos: HashMap<(u64, u64), u32>,
     pinned: Vec<bool>,
 }
 
@@ -128,7 +80,7 @@ impl Cdt {
     pub fn new(verts: Vec<[f64; 3]>) -> Result<Cdt> {
         let mut by_pos = HashMap::with_capacity(verts.len());
         for (i, p) in verts.iter().enumerate() {
-            if by_pos.insert(key([p[0], p[1]]), i as u32).is_some() {
+            if by_pos.insert(key2([p[0], p[1]]), i as u32).is_some() {
                 return Err(Error::invalid("cdt vertices must be distinct in plan"));
             }
         }
@@ -139,7 +91,7 @@ impl Cdt {
         let mut id_of = vec![u32::MAX; tri.num_vertices()];
         for v in tri.fixed_vertices() {
             let p = tri.vertex(v).position();
-            let id = by_pos[&key([p.x, p.y])];
+            let id = by_pos[&key2([p.x, p.y])];
             handle_of[id as usize] = v;
             id_of[v.index()] = id;
         }
@@ -149,7 +101,6 @@ impl Cdt {
             verts,
             handle_of,
             id_of,
-            by_pos,
             pinned,
         })
     }
@@ -168,7 +119,6 @@ impl Cdt {
             self.id_of.resize(h.index() + 1, u32::MAX);
         }
         self.id_of[h.index()] = id;
-        self.by_pos.insert(key([p[0], p[1]]), id);
         id
     }
 
@@ -176,10 +126,10 @@ impl Cdt {
     /// vertex takes `w` interpolated along the constraint it splits (the one
     /// inserted first). An unpinned vertex the constraint passes through takes
     /// `w` interpolated along `a -> b`. Every vertex on the constraint is then
-    /// pinned. Returns the number of vertices it created.
-    pub fn constrain(&mut self, a: u32, b: u32) -> usize {
+    /// pinned.
+    pub fn constrain(&mut self, a: u32, b: u32) {
         if a == b {
-            return 0;
+            return;
         }
         let (ha, hb) = (self.handle_of[a as usize], self.handle_of[b as usize]);
         let crossed: Vec<[u32; 2]> = self
@@ -215,7 +165,6 @@ impl Cdt {
             let w = self.lerp_w(along, p);
             self.push([p[0], p[1], w], h);
         }
-        after - before
     }
 
     fn uv(&self, id: u32) -> [f64; 2] {
@@ -225,13 +174,7 @@ impl Cdt {
 
     fn lerp_w(&self, [u, v]: [u32; 2], p: [f64; 2]) -> f64 {
         let (a, b) = (self.verts[u as usize], self.verts[v as usize]);
-        let d = [b[0] - a[0], b[1] - a[1]];
-        let l2 = d[0] * d[0] + d[1] * d[1];
-        let t = if l2 > 0.0 {
-            (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = seg_param_2d([a[0], a[1]], [b[0], b[1]], p);
         a[2] + t * (b[2] - a[2])
     }
 
@@ -244,15 +187,22 @@ impl Cdt {
     }
 }
 
-fn seg_dist2(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+fn seg_param_2d(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     let d = [b[0] - a[0], b[1] - a[1]];
     let l2 = d[0] * d[0] + d[1] * d[1];
-    let t = if l2 > 0.0 {
+    if l2 > 0.0 {
         (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    let q = [a[0] + t * d[0] - p[0], a[1] + t * d[1] - p[1]];
+    }
+}
+
+fn seg_dist2(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+    let t = seg_param_2d(a, b, p);
+    let q = [
+        a[0] + t * (b[0] - a[0]) - p[0],
+        a[1] + t * (b[1] - a[1]) - p[1],
+    ];
     q[0] * q[0] + q[1] * q[1]
 }
 
@@ -275,7 +225,7 @@ pub fn triangulate_rings(
         let mut r = vec![];
         for &p in ring {
             let q = to_uvw(p);
-            let id = *seen.entry(key([q[0], q[1]])).or_insert_with(|| {
+            let id = *seen.entry(key2([q[0], q[1]])).or_insert_with(|| {
                 first.push(q);
                 (first.len() - 1) as u32
             });

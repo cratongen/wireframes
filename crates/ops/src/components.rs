@@ -1,4 +1,4 @@
-use wireframes_core::topology::Shells;
+use wireframes_core::topology::{Shells, UnionFind};
 use wireframes_core::validate::degenerate_mask;
 use wireframes_core::{EdgeMap, Mesh, Result};
 
@@ -9,18 +9,7 @@ pub fn component_labels(mesh: &Mesh) -> Vec<u32> {
     let n = mesh.n_faces();
     let skip = degenerate_mask(mesh);
     let shells = Shells::new(mesh, &EdgeMap::new(mesh, Some(&skip)));
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn root(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            parent[i as usize] = parent[parent[i as usize] as usize];
-            i = parent[i as usize];
-        }
-        i
-    }
-    let mut join = |a: u32, b: u32| {
-        let (a, b) = (root(&mut parent, a), root(&mut parent, b));
-        parent[a.max(b) as usize] = a.min(b);
-    };
+    let mut uf = UnionFind::new(n);
     let mut first: Vec<u32> = vec![u32::MAX; shells.count];
     for f in 0..n as u32 {
         let s = shells.of[f as usize];
@@ -28,7 +17,7 @@ pub fn component_labels(mesh: &Mesh) -> Vec<u32> {
             if first[s as usize] == u32::MAX {
                 first[s as usize] = f;
             }
-            join(first[s as usize], f);
+            uf.union(first[s as usize], f);
         }
     }
     if skip.contains(&true) {
@@ -37,7 +26,7 @@ pub fn component_labels(mesh: &Mesh) -> Vec<u32> {
             let fs = all.faces_of_edge(e);
             if fs.iter().any(|&f| skip[f as usize]) {
                 for &g in &fs[1..] {
-                    join(fs[0], g);
+                    uf.union(fs[0], g);
                 }
             }
         }
@@ -46,7 +35,7 @@ pub fn component_labels(mesh: &Mesh) -> Vec<u32> {
     let mut next = 0;
     let mut of_root: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     for f in 0..n as u32 {
-        let r = root(&mut parent, f);
+        let r = uf.find(f);
         label[f as usize] = *of_root.entry(r).or_insert_with(|| {
             next += 1;
             next - 1
@@ -86,8 +75,7 @@ pub fn components(mesh: &Mesh) -> Result<Vec<Mesh>> {
                     mesh.vertex_attributes().take(&verts),
                     mesh.face_attributes().take(fs),
                 )?
-                .with_crs(mesh.crs.clone())
-                .with_length_unit(mesh.length_unit.clone()))
+                .with_meta_from(mesh))
         })
         .collect()
 }

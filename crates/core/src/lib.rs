@@ -17,6 +17,7 @@ pub mod tolerance;
 pub mod topology;
 pub mod units;
 pub mod validate;
+pub mod vec3;
 
 pub use aabb::Aabb;
 pub use bvh::Bvh;

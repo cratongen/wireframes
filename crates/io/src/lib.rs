@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use wireframes_core::{Error, Mesh, PointSet, Polylines, Result};
 
+use crate::common::{invalid, unsup};
+
 pub mod common;
 pub mod datamine_csv;
 pub mod dxf;
@@ -33,6 +35,35 @@ pub struct Data {
     pub warnings: Vec<String>,
 }
 
+impl Data {
+    pub(crate) fn apply_metadata(&mut self, crs: Option<&str>, length_unit: Option<&str>) {
+        if let Some(crs) = crs {
+            let c = || Some(crs.to_string());
+            self.mesh = self.mesh.take().map(|m| m.with_crs(c()));
+            self.polylines = self.polylines.take().map(|p| p.with_crs(c()));
+            self.points = self.points.take().map(|p| p.with_crs(c()));
+        }
+        if let Some(unit) = length_unit {
+            let u = || Some(unit.to_string());
+            self.mesh = self.mesh.take().map(|m| m.with_length_unit(u()));
+            self.polylines = self.polylines.take().map(|p| p.with_length_unit(u()));
+            self.points = self.points.take().map(|p| p.with_length_unit(u()));
+        }
+    }
+
+    pub(crate) fn first_length_unit(&self) -> Option<&str> {
+        self.length_unit
+            .as_deref()
+            .or_else(|| self.mesh.as_ref().and_then(|m| m.length_unit.as_deref()))
+            .or_else(|| {
+                self.polylines
+                    .as_ref()
+                    .and_then(|p| p.length_unit.as_deref())
+            })
+            .or_else(|| self.points.as_ref().and_then(|p| p.length_unit.as_deref()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Obj,
@@ -46,6 +77,39 @@ pub enum Format {
     DatamineCsv,
     Msh,
     Medit,
+}
+
+impl Format {
+    pub(crate) fn read_bytes(self, bytes: &[u8]) -> Result<Data> {
+        match self {
+            Format::Obj => obj::read(bytes),
+            Format::Ply => ply::read(bytes),
+            Format::Off => off::read(bytes),
+            Format::Stl => stl::read(bytes),
+            Format::Dxf => dxf::read(bytes),
+            Format::Vtk => vtk::read(bytes),
+            Format::Vtu | Format::Vtp => vtu::read(bytes),
+            Format::Msh => msh::read(bytes),
+            Format::Medit => medit::read(bytes),
+            Format::DatamineCsv => unreachable!("datamine csv is read as a pair"),
+        }
+    }
+
+    pub(crate) fn write_bytes(self, data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+        match self {
+            Format::Obj => obj::write(data, opts),
+            Format::Ply => ply::write(data, opts),
+            Format::Off => off::write(data, opts),
+            Format::Stl => stl::write(data, opts),
+            Format::Dxf => dxf::write(data, opts),
+            Format::Vtk => vtk::write(data, opts),
+            Format::Vtu => vtu::write(data, opts),
+            Format::Vtp => vtu::write_vtp(data, opts),
+            Format::Msh => msh::write(data, opts),
+            Format::Medit => medit::write(data, opts),
+            Format::DatamineCsv => unreachable!("datamine csv is written as a pair"),
+        }
+    }
 }
 
 /// Labels set on every returned object.
@@ -79,7 +143,7 @@ pub fn detect(path: &Path) -> Result<Format> {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
     Ok(match ext {
         "obj" => Format::Obj,
         "ply" => Format::Ply,
@@ -93,18 +157,18 @@ pub fn detect(path: &Path) -> Result<Format> {
         "mesh" => Format::Medit,
         "csv" if name.ends_with("_tr.csv") || name.ends_with("_pt.csv") => Format::DatamineCsv,
         "csv" => {
-            return Err(Error::Unsupported(format!(
+            return Err(unsup!(
                 "{}: a csv must be a datamine pair named <name>_tr.csv and <name>_pt.csv",
                 path.display()
-            )));
+            ));
         }
         _ => {
-            return Err(Error::Unsupported(format!(
+            return Err(unsup!(
                 "{}: unknown file extension {ext:?}; wireframes reads and writes .obj, .ply, \
                  .off, .stl, .dxf, .vtk, .vtu, .vtp, .msh, .mesh and datamine pairs named \
                  <name>_tr.csv and <name>_pt.csv",
                 path.display()
-            )));
+            ));
         }
     })
 }
@@ -137,22 +201,19 @@ fn datamine_pair(path: &Path) -> (PathBuf, PathBuf) {
     }
 }
 
+fn io_err(path: &Path, e: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {e}", path.display()),
+    ))
+}
+
 fn load(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| {
-        Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("{}: {e}", path.display()),
-        ))
-    })
+    std::fs::read(path).map_err(|e| io_err(path, e))
 }
 
 fn save(path: &Path, bytes: &[u8]) -> Result<()> {
-    std::fs::write(path, bytes).map_err(|e| {
-        Error::Io(std::io::Error::new(
-            e.kind(),
-            format!("{}: {e}", path.display()),
-        ))
-    })
+    std::fs::write(path, bytes).map_err(|e| io_err(path, e))
 }
 
 pub fn read(path: impl AsRef<Path>) -> Result<Data> {
@@ -165,38 +226,12 @@ pub fn read_with(path: impl AsRef<Path>, opts: &ReadOptions) -> Result<Data> {
     let parsed = match format {
         Format::DatamineCsv => {
             let (pt, tr) = datamine_pair(path);
-            let (pt_bytes, tr_bytes) = (load(&pt)?, load(&tr)?);
-            datamine_csv::read_pair(&pt_bytes, &tr_bytes, Some((&pt, &tr)))
+            datamine_csv::read_pair(&load(&pt)?, &load(&tr)?, Some((&pt, &tr)))
         }
-        _ => {
-            let bytes = load(path)?;
-            match format {
-                Format::Obj => obj::read(&bytes),
-                Format::Ply => ply::read(&bytes),
-                Format::Off => off::read(&bytes),
-                Format::Stl => stl::read(&bytes),
-                Format::Dxf => dxf::read(&bytes),
-                Format::Vtk => vtk::read(&bytes),
-                Format::Vtu | Format::Vtp => vtu::read(&bytes),
-                Format::Msh => msh::read(&bytes),
-                Format::Medit => medit::read(&bytes),
-                Format::DatamineCsv => unreachable!("read as a pair above"),
-            }
-        }
+        _ => format.read_bytes(&load(path)?),
     };
     let mut data = parsed.map_err(|e| e.with_path(path))?;
-    if let Some(crs) = &opts.crs {
-        data.mesh = data.mesh.map(|m| m.with_crs(Some(crs.clone())));
-        data.polylines = data.polylines.map(|p| p.with_crs(Some(crs.clone())));
-        data.points = data.points.map(|p| p.with_crs(Some(crs.clone())));
-    }
-    if let Some(unit) = &opts.length_unit {
-        data.mesh = data.mesh.map(|m| m.with_length_unit(Some(unit.clone())));
-        data.polylines = data
-            .polylines
-            .map(|p| p.with_length_unit(Some(unit.clone())));
-        data.points = data.points.map(|p| p.with_length_unit(Some(unit.clone())));
-    }
+    data.apply_metadata(opts.crs.as_deref(), opts.length_unit.as_deref());
     Ok(data)
 }
 
@@ -206,53 +241,46 @@ pub fn write(path: impl AsRef<Path>, data: &Data) -> Result<()> {
 
 pub fn write_with(path: impl AsRef<Path>, data: &Data, opts: &WriteOptions) -> Result<()> {
     let path = path.as_ref();
-    let bytes = match detect(path)? {
-        Format::Obj => obj::write(data, opts)?,
-        Format::Ply => ply::write(data, opts)?,
-        Format::Off => off::write(data, opts)?,
-        Format::Stl => stl::write(data, opts)?,
-        Format::Dxf => dxf::write(data, opts)?,
-        Format::Vtk => vtk::write(data, opts)?,
-        Format::Vtu => vtu::write(data, opts)?,
-        Format::Vtp => vtu::write_vtp(data, opts)?,
-        Format::Msh => msh::write(data, opts)?,
-        Format::Medit => medit::write(data, opts)?,
+    match detect(path)? {
         Format::DatamineCsv => {
             let (pt_bytes, tr_bytes) = datamine_csv::write(data, opts)?;
             let (pt, tr) = datamine_pair(path);
             save(&pt, &pt_bytes)?;
-            return save(&tr, &tr_bytes);
+            save(&tr, &tr_bytes)
         }
-    };
-    save(path, &bytes)
+        format => save(path, &format.write_bytes(data, opts)?),
+    }
+}
+
+fn read_only<T>(
+    path: impl AsRef<Path>,
+    what: &str,
+    get: impl FnOnce(Data) -> Option<T>,
+) -> Result<T> {
+    let path = path.as_ref();
+    get(read(path)?).ok_or_else(|| invalid!("{}: file holds no {what}", path.display()))
 }
 
 /// `InvalidInput("file holds no mesh")` when the file has none.
 pub fn read_mesh(path: impl AsRef<Path>) -> Result<Mesh> {
-    let path = path.as_ref();
-    read(path)?
-        .mesh
-        .ok_or_else(|| Error::invalid(format!("{}: file holds no mesh", path.display())))
+    read_only(path, "mesh", |d| d.mesh)
 }
 
 pub fn write_mesh(path: impl AsRef<Path>, mesh: &Mesh, opts: &WriteOptions) -> Result<()> {
-    let data = Data {
-        mesh: Some(mesh.clone()),
-        ..Data::default()
-    };
-    write_with(path, &data, opts)
+    write_with(
+        path,
+        &Data {
+            mesh: Some(mesh.clone()),
+            ..Data::default()
+        },
+        opts,
+    )
 }
 
 pub fn read_polylines(path: impl AsRef<Path>) -> Result<Polylines> {
-    let path = path.as_ref();
-    read(path)?
-        .polylines
-        .ok_or_else(|| Error::invalid(format!("{}: file holds no polylines", path.display())))
+    read_only(path, "polylines", |d| d.polylines)
 }
 
 pub fn read_points(path: impl AsRef<Path>) -> Result<PointSet> {
-    let path = path.as_ref();
-    read(path)?
-        .points
-        .ok_or_else(|| Error::invalid(format!("{}: file holds no points", path.display())))
+    read_only(path, "points", |d| d.points)
 }

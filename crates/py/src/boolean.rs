@@ -2,8 +2,9 @@ use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use wireframes_boolean::{BooleanOptions, Op, RoundingReport};
+use wireframes_core::Mesh;
 
-use crate::containers::{PyMesh, PyPolylines, floats, vec3};
+use crate::containers::{PyMesh, PyPolylines, floats, impl_from, py_dict, register_items, vec3};
 use crate::errors::to_py;
 use crate::ops::PyRepairReport;
 
@@ -55,67 +56,47 @@ pub(crate) struct PyRoundingReport {
     pub(crate) inner: RoundingReport,
 }
 
+impl_from!(RoundingReport => PyRoundingReport);
+
+macro_rules! rounding_getters {
+    ($($field:ident: $ty:ty),* $(,)?; vec3: $($vfield:ident),* $(,)?) => {
+        #[pymethods]
+        impl PyRoundingReport {
+            $(
+                #[getter]
+                fn $field(&self) -> $ty {
+                    self.inner.$field
+                }
+            )*
+            $(
+                #[getter]
+                fn $vfield(&self) -> (f64, f64, f64) {
+                    let m = self.inner.$vfield;
+                    (m[0], m[1], m[2])
+                }
+            )*
+        }
+    };
+}
+
+rounding_getters!(
+    rounded_vertices: usize,
+    moved_vertices: usize,
+    moved_input_vertices: usize,
+    merged_vertices: usize,
+    collapsed_edges: usize,
+    inserted_points: usize,
+    flipped_edges: usize,
+    removed_shells: usize,
+    cancelled_faces: usize,
+    volume_bound: f64,
+    steps: usize,
+    step_bound: usize;
+    vec3: max_move, move_bound,
+);
+
 #[pymethods]
 impl PyRoundingReport {
-    #[getter]
-    fn rounded_vertices(&self) -> usize {
-        self.inner.rounded_vertices
-    }
-    #[getter]
-    fn moved_vertices(&self) -> usize {
-        self.inner.moved_vertices
-    }
-    #[getter]
-    fn moved_input_vertices(&self) -> usize {
-        self.inner.moved_input_vertices
-    }
-    #[getter]
-    fn max_move(&self) -> (f64, f64, f64) {
-        let m = self.inner.max_move;
-        (m[0], m[1], m[2])
-    }
-    #[getter]
-    fn move_bound(&self) -> (f64, f64, f64) {
-        let m = self.inner.move_bound;
-        (m[0], m[1], m[2])
-    }
-    #[getter]
-    fn merged_vertices(&self) -> usize {
-        self.inner.merged_vertices
-    }
-    #[getter]
-    fn collapsed_edges(&self) -> usize {
-        self.inner.collapsed_edges
-    }
-    #[getter]
-    fn inserted_points(&self) -> usize {
-        self.inner.inserted_points
-    }
-    #[getter]
-    fn flipped_edges(&self) -> usize {
-        self.inner.flipped_edges
-    }
-    #[getter]
-    fn removed_shells(&self) -> usize {
-        self.inner.removed_shells
-    }
-    #[getter]
-    fn cancelled_faces(&self) -> usize {
-        self.inner.cancelled_faces
-    }
-    #[getter]
-    fn volume_bound(&self) -> f64 {
-        self.inner.volume_bound
-    }
-    #[getter]
-    fn steps(&self) -> usize {
-        self.inner.steps
-    }
-    #[getter]
-    fn step_bound(&self) -> usize {
-        self.inner.step_bound
-    }
-
     fn __repr__(&self) -> String {
         let r = &self.inner;
         format!(
@@ -139,11 +120,9 @@ fn run(
         .detach(|| wireframes_boolean::boolean(&a.inner, &b.inner, op, &opts))
         .map_err(to_py)?;
     let mesh = PyMesh::from(result.mesh);
-    let rounding = PyRoundingReport {
-        inner: result.rounding,
-    };
-    let report = |r: Option<wireframes_ops::RepairReport>| PyRepairReport {
-        inner: r.expect("repair=True repairs both inputs"),
+    let rounding = PyRoundingReport::from(result.rounding);
+    let report = |r: Option<wireframes_ops::RepairReport>| {
+        PyRepairReport::from(r.expect("repair=True repairs both inputs"))
     };
     let [ra, rb] = result.repairs;
     match (repair, rounding_report) {
@@ -280,157 +259,92 @@ fn cut_fill<'py>(
     let r = py
         .detach(|| wireframes_boolean::cut_fill(base, design, boundary))
         .map_err(to_py)?;
-    let d = PyDict::new(py);
-    for (k, v) in [
-        ("cut", r.cut),
-        ("fill", r.fill),
-        ("net", r.net),
-        ("cut_area", r.cut_area),
-        ("fill_area", r.fill_area),
-        ("area", r.area),
-    ] {
-        d.set_item(k, v)?;
+    py_dict!(
+        py,
+        "cut" => r.cut,
+        "fill" => r.fill,
+        "net" => r.net,
+        "cut_area" => r.cut_area,
+        "fill_area" => r.fill_area,
+        "area" => r.area,
+    )
+}
+
+macro_rules! boolean_method {
+    ($name:ident, $op:expr, $vol:literal) => {
+        #[pymethods]
+        impl PyMesh {
+            #[doc = concat!("``wireframes.", stringify!($name), "(self, other, repair=repair)``.")]
+            ///
+            /// Parameters
+            /// ----------
+            /// other : Mesh
+            ///     The second solid, with equal or undeclared ``crs`` and ``length_unit``.
+            /// repair : bool
+            ///     Repair both inputs with ``Mesh.repair()`` defaults first and return the
+            ///     reports.
+            /// rounding_report : bool
+            ///     Also return the ``RoundingReport``, last.
+            ///
+            /// Examples
+            /// --------
+            #[doc = concat!(
+                ">>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([1, 1, 1], [3, 3, 3])\n",
+                ">>> a.", stringify!($name), "(b).volume\n",
+                $vol
+            )]
+            #[pyo3(signature = (other, *, repair=false, rounding_report=false))]
+            fn $name(
+                &self,
+                py: Python,
+                other: PyRef<PyMesh>,
+                repair: bool,
+                rounding_report: bool,
+            ) -> PyResult<Py<PyAny>> {
+                run(py, self, &other, $op, repair, rounding_report)
+            }
+        }
+    };
+}
+
+boolean_method!(union, Op::Union, "15.0");
+boolean_method!(intersection, Op::Intersection, "1.0");
+boolean_method!(difference, Op::Difference, "7.0");
+boolean_method!(symmetric_difference, Op::SymmetricDifference, "14.0");
+
+#[pymethods]
+impl PyMesh {
+    fn __or__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
+        run(py, self, &other, Op::Union, false, false)
     }
-    Ok(d)
+    fn __and__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
+        run(py, self, &other, Op::Intersection, false, false)
+    }
+    fn __sub__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
+        run(py, self, &other, Op::Difference, false, false)
+    }
+    fn __xor__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
+        run(py, self, &other, Op::SymmetricDifference, false, false)
+    }
+}
+
+fn pair_result(
+    py: Python,
+    a: Mesh,
+    b: Mesh,
+    reports: [RoundingReport; 2],
+    rounding_report: bool,
+) -> PyResult<Py<PyAny>> {
+    let (a, b) = (PyMesh::from(a), PyMesh::from(b));
+    if !rounding_report {
+        return (a, b).into_py_any(py);
+    }
+    let [lo, hi] = reports.map(PyRoundingReport::from);
+    (a, b, (lo, hi)).into_py_any(py)
 }
 
 #[pymethods]
 impl PyMesh {
-    /// ``wireframes.union(self, other, repair=repair)``.
-    ///
-    /// Parameters
-    /// ----------
-    /// other : Mesh
-    ///     The second solid, with equal or undeclared ``crs`` and ``length_unit``.
-    /// repair : bool
-    ///     Repair both inputs with ``Mesh.repair()`` defaults first and return the
-    ///     reports.
-    /// rounding_report : bool
-    ///     Also return the ``RoundingReport``, last.
-    ///
-    /// Examples
-    /// --------
-    /// >>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([1, 1, 1], [3, 3, 3])
-    /// >>> a.union(b).volume
-    /// 15.0
-    #[pyo3(signature = (other, *, repair=false, rounding_report=false))]
-    fn union(
-        &self,
-        py: Python,
-        other: PyRef<PyMesh>,
-        repair: bool,
-        rounding_report: bool,
-    ) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Union, repair, rounding_report)
-    }
-
-    /// ``wireframes.intersection(self, other, repair=repair)``.
-    ///
-    /// Parameters
-    /// ----------
-    /// other : Mesh
-    ///     The second solid, with equal or undeclared ``crs`` and ``length_unit``.
-    /// repair : bool
-    ///     Repair both inputs with ``Mesh.repair()`` defaults first and return the
-    ///     reports.
-    /// rounding_report : bool
-    ///     Also return the ``RoundingReport``, last.
-    ///
-    /// Examples
-    /// --------
-    /// >>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([1, 1, 1], [3, 3, 3])
-    /// >>> a.intersection(b).volume
-    /// 1.0
-    #[pyo3(signature = (other, *, repair=false, rounding_report=false))]
-    fn intersection(
-        &self,
-        py: Python,
-        other: PyRef<PyMesh>,
-        repair: bool,
-        rounding_report: bool,
-    ) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Intersection, repair, rounding_report)
-    }
-
-    /// ``wireframes.difference(self, other, repair=repair)``.
-    ///
-    /// Parameters
-    /// ----------
-    /// other : Mesh
-    ///     The second solid, with equal or undeclared ``crs`` and ``length_unit``.
-    /// repair : bool
-    ///     Repair both inputs with ``Mesh.repair()`` defaults first and return the
-    ///     reports.
-    /// rounding_report : bool
-    ///     Also return the ``RoundingReport``, last.
-    ///
-    /// Examples
-    /// --------
-    /// >>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([1, 1, 1], [3, 3, 3])
-    /// >>> a.difference(b).volume
-    /// 7.0
-    #[pyo3(signature = (other, *, repair=false, rounding_report=false))]
-    fn difference(
-        &self,
-        py: Python,
-        other: PyRef<PyMesh>,
-        repair: bool,
-        rounding_report: bool,
-    ) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Difference, repair, rounding_report)
-    }
-
-    /// ``wireframes.symmetric_difference(self, other, repair=repair)``.
-    ///
-    /// Parameters
-    /// ----------
-    /// other : Mesh
-    ///     The second solid, with equal or undeclared ``crs`` and ``length_unit``.
-    /// repair : bool
-    ///     Repair both inputs with ``Mesh.repair()`` defaults first and return the
-    ///     reports.
-    /// rounding_report : bool
-    ///     Also return the ``RoundingReport``, last.
-    ///
-    /// Examples
-    /// --------
-    /// >>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([1, 1, 1], [3, 3, 3])
-    /// >>> a.symmetric_difference(b).volume
-    /// 14.0
-    #[pyo3(signature = (other, *, repair=false, rounding_report=false))]
-    fn symmetric_difference(
-        &self,
-        py: Python,
-        other: PyRef<PyMesh>,
-        repair: bool,
-        rounding_report: bool,
-    ) -> PyResult<Py<PyAny>> {
-        run(
-            py,
-            self,
-            &other,
-            Op::SymmetricDifference,
-            repair,
-            rounding_report,
-        )
-    }
-
-    fn __or__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Union, false, false)
-    }
-
-    fn __and__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Intersection, false, false)
-    }
-
-    fn __sub__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::Difference, false, false)
-    }
-
-    fn __xor__(&self, py: Python, other: PyRef<PyMesh>) -> PyResult<Py<PyAny>> {
-        run(py, self, &other, Op::SymmetricDifference, false, false)
-    }
-
     /// The solid cut in two by an open `surface`, each part capped.
     ///
     /// Parameters
@@ -485,12 +399,7 @@ impl PyMesh {
         let r = py
             .detach(|| wireframes_boolean::clip_by_surface(&self.inner, surface, &opts))
             .map_err(to_py)?;
-        let (below, above) = (PyMesh::from(r.below), PyMesh::from(r.above));
-        if !rounding_report {
-            return (below, above).into_py_any(py);
-        }
-        let [lo, hi] = r.rounding.map(|inner| PyRoundingReport { inner });
-        (below, above, (lo, hi)).into_py_any(py)
+        pair_result(py, r.below, r.above, r.rounding, rounding_report)
     }
 
     /// The mesh split by the plane through `origin` with `normal`, decided exactly.
@@ -541,12 +450,7 @@ impl PyMesh {
         let (neg, pos, reports) = py
             .detach(|| wireframes_boolean::split_by_plane_report(&self.inner, o, n))
             .map_err(to_py)?;
-        let (neg, pos) = (PyMesh::from(neg), PyMesh::from(pos));
-        if !rounding_report {
-            return (neg, pos).into_py_any(py);
-        }
-        let [lo, hi] = reports.map(|inner| PyRoundingReport { inner });
-        (neg, pos, (lo, hi)).into_py_any(py)
+        pair_result(py, neg, pos, reports, rounding_report)
     }
 
     /// Section lines where planes parallel to the one through `origin` with
@@ -580,23 +484,14 @@ impl PyMesh {
         offsets: Option<&Bound<PyAny>>,
     ) -> PyResult<PyPolylines> {
         let (o, n) = (vec3(origin, "origin")?, vec3(normal, "normal")?);
-        let offsets = match offsets {
-            Some(x) => floats(x, "offsets")?,
-            None => vec![],
-        };
-        let lines = py
+        let offsets = offsets.map_or_else(|| Ok(vec![]), |x| floats(x, "offsets"))?;
+        Ok(py
             .detach(|| wireframes_boolean::slice_by_plane(&self.inner, o, n, &offsets))
-            .map_err(to_py)?;
-        Ok(lines.into())
+            .map_err(to_py)?
+            .into())
     }
 }
 
 pub(crate) fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_class::<PyRoundingReport>()?;
-    m.add_function(wrap_pyfunction!(union, m)?)?;
-    m.add_function(wrap_pyfunction!(intersection, m)?)?;
-    m.add_function(wrap_pyfunction!(difference, m)?)?;
-    m.add_function(wrap_pyfunction!(symmetric_difference, m)?)?;
-    m.add_function(wrap_pyfunction!(cut_fill, m)?)?;
-    Ok(())
+    register_items!(m; [PyRoundingReport]; [union, intersection, difference, symmetric_difference, cut_fill])
 }

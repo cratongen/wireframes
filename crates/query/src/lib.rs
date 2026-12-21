@@ -6,6 +6,7 @@ pub mod ray;
 pub mod solid;
 pub mod trace;
 
+use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Mesh, Result};
 
 pub use distance::{Closest, SurfaceIndex};
@@ -14,15 +15,13 @@ pub use ray::{Hit, HitKind};
 pub use solid::{Location, SolidIndex};
 pub use trace::{Interval, Trace};
 
-use distance::check_finite;
-
 pub fn locate(solid: &Mesh, points: &[[f64; 3]]) -> Result<Vec<Location>> {
-    check_finite("points", points)?;
+    check_finite(points, "points")?;
     Ok(SolidIndex::new(solid)?.locate_all(points))
 }
 
 pub fn signed_distance(solid: &Mesh, points: &[[f64; 3]]) -> Result<Vec<f64>> {
-    check_finite("points", points)?;
+    check_finite(points, "points")?;
     Ok(SolidIndex::new(solid)?.signed_distance(points))
 }
 

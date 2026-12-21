@@ -34,6 +34,10 @@ impl Aabb {
         (0..3).all(|k| self.min[k] <= p[k] && p[k] <= self.max[k])
     }
 
+    pub fn contains_box(&self, inner: &Aabb) -> bool {
+        (0..3).all(|k| self.min[k] <= inner.min[k] && inner.max[k] <= self.max[k])
+    }
+
     pub fn center(&self) -> [f64; 3] {
         [0, 1, 2].map(|k| 0.5 * (self.min[k] + self.max[k]))
     }

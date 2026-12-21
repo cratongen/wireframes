@@ -5,85 +5,55 @@
 use std::collections::HashMap;
 
 use numpy::ndarray::{ArrayView1, ArrayView2};
-use numpy::{Element, PyArray, PyArray1, PyArray2, PyArrayMethods};
+use numpy::{Element, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use wireframes_core::{Column, ColumnData, Table};
 
-use crate::containers::{PyMesh, PyPointSet, PyPolylines, PyTable, frozen, numpy};
+use crate::containers::{
+    PyMesh, PyPointSet, PyPolylines, PyTable, array1, frozen, frozen_array, numpy, py_dict,
+    set_items,
+};
 use crate::errors::invalid;
 
-fn seal<'py, T, D>(array: &Bound<'py, PyArray<T, D>>)
-where
-    T: Element,
-    D: numpy::ndarray::Dimension,
-{
-    array.readwrite().make_nonwriteable();
-}
-
-fn view1<'py, T>(data: &[T], owner: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>>
-where
-    T: Element,
-{
-    let view = ArrayView1::from_shape(data.len(), data).map_err(|err| invalid(err.to_string()))?;
+fn view1<'py, T: Element>(data: &[T], owner: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    let view = ArrayView1::from_shape(data.len(), data).map_err(|e| invalid(e.to_string()))?;
     // SAFETY: `data` is a field of the frozen object `owner`. That object does
     // not reallocate the field, and the array holds `owner` for its lifetime.
-    let array = unsafe { PyArray1::borrow_from_array(&view, owner.clone()) };
-    seal(&array);
-    Ok(array.into_any())
+    Ok(frozen_array(unsafe { PyArray1::borrow_from_array(&view, owner.clone()) }).into_any())
 }
 
-fn view_rows<'py, T, const N: usize>(
+fn view_rows<'py, T: Element, const N: usize>(
     rows: &[[T; N]],
     owner: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>>
-where
-    T: Element,
-{
+) -> PyResult<Bound<'py, PyAny>> {
     debug_assert_eq!(size_of::<[T; N]>(), N * size_of::<T>());
-    let n = rows.len();
-    let len = n
+    let len = rows
+        .len()
         .checked_mul(N)
         .ok_or_else(|| invalid("coords is too large to view"))?;
-    let view = ArrayView2::from_shape((n, N), unsafe {
-        // SAFETY: `[T; N]` is `N` contiguous `T`s. `rows` lives in `owner`,
-        // which the array holds, and the frozen object does not reallocate it.
-        std::slice::from_raw_parts(rows.as_ptr().cast::<T>(), len)
-    })
-    .map_err(|err| invalid(err.to_string()))?;
-    let array = unsafe { PyArray2::borrow_from_array(&view, owner.clone()) };
-    seal(&array);
-    Ok(array.into_any())
-}
-
-fn owned<'py>(array: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    frozen(array)
+    // SAFETY: `[T; N]` is `N` contiguous `T`s. `rows` lives in `owner`,
+    // which the array holds, and the frozen object does not reallocate it.
+    let slice = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<T>(), len) };
+    let view =
+        ArrayView2::from_shape((rows.len(), N), slice).map_err(|e| invalid(e.to_string()))?;
+    Ok(frozen_array(unsafe { PyArray2::borrow_from_array(&view, owner.clone()) }).into_any())
 }
 
 fn unicode<'py>(py: Python<'py>, values: &[String]) -> PyResult<Bound<'py, PyAny>> {
-    let list = PyList::new(py, values.iter().map(String::as_str))?;
     let np = numpy(py)?;
-    let array = np.call_method1("asarray", (list, np.getattr("str_")?))?;
-    owned(array)
+    let list = PyList::new(py, values.iter().map(String::as_str))?;
+    frozen(np.call_method1("asarray", (list, np.getattr("str_")?))?)
 }
 
-fn category<'py>(py: Python<'py>, names: &[String]) -> PyResult<Bound<'py, PyDict>> {
-    let entry = PyDict::new(py);
-    entry.set_item("names", PyList::new(py, names.iter().map(String::as_str))?)?;
-    entry.set_item("colors", py.None())?;
-    entry.set_item("mapping", PyDict::new(py))?;
-    entry.set_item("other", py.None())?;
-    Ok(entry)
-}
-
-fn reject_inf(name: &str, values: &[f64], valid: impl Fn(usize) -> bool) -> PyResult<()> {
-    if let Some(i) = (0..values.len()).find(|&i| valid(i) && values[i].is_infinite()) {
-        return Err(invalid(format!(
-            "column {name:?} must be finite: row {i} is {}",
-            values[i]
-        )));
-    }
-    Ok(())
+fn category<'py>(py: Python<'py>, names: &[impl AsRef<str>]) -> PyResult<Bound<'py, PyDict>> {
+    py_dict!(
+        py,
+        "names" => PyList::new(py, names.iter().map(AsRef::as_ref))?,
+        "colors" => py.None(),
+        "mapping" => PyDict::new(py),
+        "other" => py.None(),
+    )
 }
 
 fn label(what: &str, value: &Option<String>) -> PyResult<()> {
@@ -95,169 +65,162 @@ fn label(what: &str, value: &Option<String>) -> PyResult<()> {
     Ok(())
 }
 
-struct Exported {
-    values: Py<PyAny>,
-    unit: Option<String>,
-    category: Option<Py<PyDict>>,
+fn check_coords(coords: &[[f64; 3]], limit: Option<(usize, &str)>) -> PyResult<()> {
+    if let Some((max, what)) = limit
+        && coords.len() > max
+    {
+        return Err(invalid(format!(
+            "coords has {} rows; {what} at most {max} rows",
+            coords.len()
+        )));
+    }
+    if coords.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(invalid("coords must be finite"));
+    }
+    Ok(())
 }
 
-fn export_column(
-    py: Python,
+fn export_column<'py>(
+    py: Python<'py>,
     name: &str,
     column: &Column,
-    owner: &Bound<PyAny>,
-) -> PyResult<Exported> {
+    owner: &Bound<'py, PyAny>,
+) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyDict>>)> {
     if name.is_empty() {
         return Err(invalid("a column name is empty"));
     }
     if column.unit.as_ref().is_some_and(|u| u.trim().is_empty()) {
         return Err(invalid(format!("column {name:?} has a blank unit")));
     }
-    let n = column.len();
-    let masked = column.valid.is_some();
-    let (values, category) = match &column.data {
+    let (n, masked) = (column.len(), column.valid.is_some());
+    let masked_f64 = |get: &dyn Fn(usize) -> f64| {
+        let out = (0..n)
+            .map(|i| if column.is_valid(i) { get(i) } else { f64::NAN })
+            .collect();
+        frozen_array(array1(py, out)).into_any()
+    };
+    let (values, cat) = match &column.data {
         ColumnData::Float64(v) => {
-            reject_inf(name, v, |i| column.is_valid(i))?;
-            let values = if masked {
-                let out: Vec<f64> = (0..n)
-                    .map(|i| if column.is_valid(i) { v[i] } else { f64::NAN })
-                    .collect();
-                owned(PyArray1::from_vec(py, out).into_any())?
+            if let Some(i) = (0..n).find(|&i| column.is_valid(i) && v[i].is_infinite()) {
+                return Err(invalid(format!(
+                    "column {name:?} must be finite: row {i} is {}",
+                    v[i]
+                )));
+            }
+            (
+                if masked {
+                    masked_f64(&|i| v[i])
+                } else {
+                    view1(v, owner)?
+                },
+                None,
+            )
+        }
+        ColumnData::Int64(v) => (
+            if masked {
+                masked_f64(&|i| v[i] as f64)
             } else {
                 view1(v, owner)?
-            };
-            (values, None)
-        }
-        ColumnData::Int64(v) => {
-            if masked {
-                let out: Vec<f64> = (0..n)
-                    .map(|i| {
-                        if column.is_valid(i) {
-                            v[i] as f64
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .collect();
-                (owned(PyArray1::from_vec(py, out).into_any())?, None)
-            } else {
-                (view1(v, owner)?, None)
-            }
-        }
-        ColumnData::Bool(v) => {
-            if masked {
-                let codes: Vec<i32> = (0..n)
-                    .map(|i| {
-                        if !column.is_valid(i) {
-                            -1
-                        } else if v[i] {
-                            1
-                        } else {
-                            0
-                        }
-                    })
-                    .collect();
-                let names = ["false".to_string(), "true".to_string()];
-                (
-                    owned(PyArray1::from_vec(py, codes).into_any())?,
-                    Some(category(py, &names)?),
-                )
-            } else {
-                (view1(v, owner)?, None)
-            }
-        }
-        ColumnData::Utf8(v) => {
-            if masked {
-                let mut names = Vec::new();
-                let mut index: HashMap<&str, i32> = HashMap::new();
-                let mut codes = vec![-1; n];
-                for i in 0..n {
-                    if !column.is_valid(i) {
-                        continue;
-                    }
-                    if v[i].is_empty() {
-                        return Err(invalid(format!(
-                            "column {name:?} has an empty string; a category name is non-empty"
-                        )));
-                    }
-                    let code = if let Some(&code) = index.get(v[i].as_str()) {
-                        code
+            },
+            None,
+        ),
+        ColumnData::Bool(v) if masked => {
+            let codes = (0..n)
+                .map(|i| {
+                    if column.is_valid(i) {
+                        i32::from(v[i])
                     } else {
+                        -1
+                    }
+                })
+                .collect();
+            (
+                frozen_array(array1(py, codes)).into_any(),
+                Some(category(py, &["false", "true"])?),
+            )
+        }
+        ColumnData::Bool(v) => (view1(v, owner)?, None),
+        ColumnData::Utf8(v) if masked => {
+            let (mut names, mut index, mut codes) = (Vec::new(), HashMap::new(), vec![-1i32; n]);
+            for (i, s) in v.iter().enumerate() {
+                if !column.is_valid(i) {
+                    continue;
+                }
+                if s.is_empty() {
+                    return Err(invalid(format!(
+                        "column {name:?} has an empty string; a category name is non-empty"
+                    )));
+                }
+                codes[i] = match index.get(s.as_str()) {
+                    Some(&code) => code,
+                    None => {
                         let code = i32::try_from(names.len()).map_err(|_| {
                             invalid(format!("column {name:?} has too many category names"))
                         })?;
-                        index.insert(v[i].as_str(), code);
-                        names.push(v[i].clone());
+                        index.insert(s.as_str(), code);
+                        names.push(s.as_str());
                         code
-                    };
-                    codes[i] = code;
-                }
-                if names.is_empty() {
-                    return Err(invalid(format!(
-                        "column {name:?} has only missing values, so it has no category name"
-                    )));
-                }
-                (
-                    owned(PyArray1::from_vec(py, codes).into_any())?,
-                    Some(category(py, &names)?),
-                )
-            } else {
-                (unicode(py, v)?, None)
+                    }
+                };
             }
+            if names.is_empty() {
+                return Err(invalid(format!(
+                    "column {name:?} has only missing values, so it has no category name"
+                )));
+            }
+            (
+                frozen_array(array1(py, codes)).into_any(),
+                Some(category(py, &names)?),
+            )
         }
+        ColumnData::Utf8(v) => (unicode(py, v)?, None),
     };
-    Ok(Exported {
-        values: values.unbind(),
-        unit: column.unit.clone(),
-        category: category.map(|entry| entry.unbind()),
-    })
+    Ok((values, cat))
 }
 
-fn export_columns<'py>(
-    py: Python<'py>,
-    table: &Table,
+fn set_columns<'py>(
+    d: &Bound<'py, PyDict>,
+    prefix: &str,
+    table: Option<&Table>,
     owner: &Bound<'py, PyAny>,
-) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>, Bound<'py, PyDict>)> {
-    let columns = PyDict::new(py);
-    let units = PyDict::new(py);
-    let categories = PyDict::new(py);
-    for (name, column) in table.names().iter().zip(table.columns()) {
-        let exported = export_column(py, name, column, owner)?;
-        columns.set_item(name, exported.values)?;
-        if let Some(unit) = exported.unit {
-            units.set_item(name, unit)?;
-        }
-        if let Some(entry) = exported.category {
-            categories.set_item(name, entry)?;
+) -> PyResult<()> {
+    let py = d.py();
+    let (columns, units, categories) = (PyDict::new(py), PyDict::new(py), PyDict::new(py));
+    if let Some(table) = table {
+        for (name, column) in table.names().iter().zip(table.columns()) {
+            let (values, cat) = export_column(py, name, column, owner)?;
+            columns.set_item(name, values)?;
+            if let Some(u) = &column.unit {
+                units.set_item(name, u)?;
+            }
+            if let Some(entry) = cat {
+                categories.set_item(name, entry)?;
+            }
         }
     }
-    Ok((columns, units, categories))
+    set_items!(
+        d,
+        format!("{prefix}columns") => columns,
+        format!("{prefix}units") => units,
+        format!("{prefix}categories") => categories,
+    );
+    Ok(())
 }
 
 fn common<'py>(
     py: Python<'py>,
     kind: &str,
-    columns: Bound<'py, PyDict>,
-    units: Bound<'py, PyDict>,
-    categories: Bound<'py, PyDict>,
+    table: Option<&Table>,
+    owner: &Bound<'py, PyAny>,
     crs: &Option<String>,
     length_unit: &Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     label("crs", crs)?;
     label("length_unit", length_unit)?;
-    let d = PyDict::new(py);
-    d.set_item("protocol", 1)?;
-    d.set_item("kind", kind)?;
-    d.set_item("columns", columns)?;
-    d.set_item("units", units)?;
-    d.set_item("categories", categories)?;
-    d.set_item("crs", crs.as_deref())?;
-    d.set_item("length_unit", length_unit.as_deref())?;
+    let d = py_dict!(py, "protocol" => 1, "kind" => kind)?;
+    set_columns(&d, "", table, owner)?;
+    set_items!(d, "crs" => crs.as_deref(), "length_unit" => length_unit.as_deref());
     Ok(d)
-}
-
-fn empty_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    Ok(PyDict::new(py))
 }
 
 #[pymethods]
@@ -295,11 +258,8 @@ impl PyTable {
     /// >>> d["kind"], d["rows"], d["columns"]["au"].tolist()
     /// ('table', 2, [1.0, nan])
     fn __minetypes__<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        let py = this.py();
-        let borrowed = this.borrow();
-        let table = &borrowed.inner;
-        let (columns, units, categories) = export_columns(py, table, this.as_any())?;
-        let d = common(py, "table", columns, units, categories, &None, &None)?;
+        let table = &this.get().inner;
+        let d = common(this.py(), "table", Some(table), this.as_any(), &None, &None)?;
         d.set_item("rows", table.rows())?;
         Ok(d)
     }
@@ -330,42 +290,17 @@ impl PyMesh {
     /// >>> d["kind"], d["triangles"].dtype.name
     /// ('mesh', 'uint32')
     fn __minetypes__<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        let py = this.py();
-        let borrowed = this.borrow();
-        let mesh = &borrowed.inner;
-        let n = mesh.n_vertices();
-        if n > u32::MAX as usize {
-            return Err(invalid(format!(
-                "coords has {n} rows; a mesh allows at most {} rows",
-                u32::MAX
-            )));
-        }
-        if mesh.vertices().iter().flatten().any(|x| !x.is_finite()) {
-            return Err(invalid("coords must be finite"));
-        }
+        let mesh = &this.get().inner;
+        check_coords(mesh.vertices(), Some((u32::MAX as usize, "a mesh allows")))?;
         let owner = this.as_any();
-        let (columns, units, categories) = (empty_dict(py)?, empty_dict(py)?, empty_dict(py)?);
-        let d = common(
-            py,
-            "mesh",
-            columns,
-            units,
-            categories,
-            &mesh.crs,
-            &mesh.length_unit,
-        )?;
-        d.set_item("coords", view_rows::<f64, 3>(mesh.vertices(), owner)?)?;
-        d.set_item("triangles", view_rows::<u32, 3>(mesh.triangles(), owner)?)?;
-        let (vertex_columns, vertex_units, vertex_categories) =
-            export_columns(py, mesh.vertex_attributes(), owner)?;
-        let (face_columns, face_units, face_categories) =
-            export_columns(py, mesh.face_attributes(), owner)?;
-        d.set_item("vertex_columns", vertex_columns)?;
-        d.set_item("face_columns", face_columns)?;
-        d.set_item("vertex_units", vertex_units)?;
-        d.set_item("face_units", face_units)?;
-        d.set_item("vertex_categories", vertex_categories)?;
-        d.set_item("face_categories", face_categories)?;
+        let d = common(this.py(), "mesh", None, owner, &mesh.crs, &mesh.length_unit)?;
+        set_items!(
+            d,
+            "coords" => view_rows::<f64, 3>(mesh.vertices(), owner)?,
+            "triangles" => view_rows::<u32, 3>(mesh.triangles(), owner)?,
+        );
+        set_columns(&d, "vertex_", Some(mesh.vertex_attributes()), owner)?;
+        set_columns(&d, "face_", Some(mesh.face_attributes()), owner)?;
         Ok(d)
     }
 }
@@ -398,24 +333,14 @@ impl PyPolylines {
     /// >>> ring.__minetypes__()["part_offsets"].tolist()
     /// [0, 3]
     fn __minetypes__<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        let py = this.py();
-        let borrowed = this.borrow();
-        let lines = &borrowed.inner;
-        let n = lines.n_vertices();
-        if n > i32::MAX as usize {
-            return Err(invalid(format!(
-                "coords has {n} rows; polylines allow at most {} rows",
-                i32::MAX
-            )));
-        }
-        if lines.vertices().iter().flatten().any(|x| !x.is_finite()) {
-            return Err(invalid("coords must be finite"));
-        }
-        let parts = lines.part_offsets();
-        let closed = lines.closed();
+        let lines = &this.get().inner;
+        check_coords(
+            lines.vertices(),
+            Some((i32::MAX as usize, "polylines allow")),
+        )?;
+        let (parts, closed) = (lines.part_offsets(), lines.closed());
         for p in 0..lines.n_parts() {
-            let count = (parts[p + 1] - parts[p]) as usize;
-            let ring = closed[p];
+            let (count, ring) = ((parts[p + 1] - parts[p]) as usize, closed[p]);
             let need = if ring { 3 } else { 2 };
             if count < need {
                 let noun = if count == 1 { "vertex" } else { "vertices" };
@@ -426,25 +351,22 @@ impl PyPolylines {
             }
         }
         let owner = this.as_any();
-        let (columns, units, categories) = export_columns(py, lines.attributes(), owner)?;
         let d = common(
-            py,
+            this.py(),
             "polylines",
-            columns,
-            units,
-            categories,
+            Some(lines.attributes()),
+            owner,
             &lines.crs,
             &lines.length_unit,
         )?;
-        d.set_item("coords", view_rows::<f64, 3>(lines.vertices(), owner)?)?;
-        d.set_item("part_offsets", view1(lines.part_offsets(), owner)?)?;
-        d.set_item("feature_offsets", view1(lines.feature_offsets(), owner)?)?;
-        d.set_item("closed", view1(lines.closed(), owner)?)?;
-        let (vertex_columns, vertex_units, vertex_categories) =
-            export_columns(py, lines.vertex_attributes(), owner)?;
-        d.set_item("vertex_columns", vertex_columns)?;
-        d.set_item("vertex_units", vertex_units)?;
-        d.set_item("vertex_categories", vertex_categories)?;
+        set_items!(
+            d,
+            "coords" => view_rows::<f64, 3>(lines.vertices(), owner)?,
+            "part_offsets" => view1(lines.part_offsets(), owner)?,
+            "feature_offsets" => view1(lines.feature_offsets(), owner)?,
+            "closed" => view1(lines.closed(), owner)?,
+        );
+        set_columns(&d, "vertex_", Some(lines.vertex_attributes()), owner)?;
         Ok(d)
     }
 }
@@ -470,20 +392,14 @@ impl PyPointSet {
     /// >>> p.__minetypes__()["columns"]["au"].tolist()
     /// [0.5, 1.5]
     fn __minetypes__<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
-        let py = this.py();
-        let borrowed = this.borrow();
-        let points = &borrowed.inner;
-        if points.coords().iter().flatten().any(|x| !x.is_finite()) {
-            return Err(invalid("coords must be finite"));
-        }
+        let points = &this.get().inner;
+        check_coords(points.coords(), None)?;
         let owner = this.as_any();
-        let (columns, units, categories) = export_columns(py, points.attributes(), owner)?;
         let d = common(
-            py,
+            this.py(),
             "point_set",
-            columns,
-            units,
-            categories,
+            Some(points.attributes()),
+            owner,
             &points.crs,
             &points.length_unit,
         )?;

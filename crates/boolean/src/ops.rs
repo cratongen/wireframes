@@ -2,14 +2,15 @@ use std::collections::HashMap;
 
 use wireframes_core::predicates::Sign;
 use wireframes_core::topology::{Radial, radial_pairs};
-use wireframes_core::{Error, Mesh, Result, Table, units};
+use wireframes_core::{Error, Mesh, MeshReport, Result, Table, units};
 use wireframes_ops::{RepairOptions, RepairReport, repair};
 
 use crate::arrangement::{self, Arrangement};
 use crate::classify::{self, Status};
-use crate::conform::{close_and_conform, conform};
+use crate::conform::retry_with_conform;
 use crate::hp;
 use crate::round::{self, Assembled, Draft, RoundingReport};
+use crate::util::{UnionFind, ekey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -35,12 +36,11 @@ pub struct BooleanResult {
     pub rounding: RoundingReport,
 }
 
-/// Repairs `mesh` when asked, then refuses it unless it is a valid solid or
-/// has no faces (the empty solid a boolean returns).
-pub(crate) fn prepare(
+pub(crate) fn prepare_checked(
     mesh: &Mesh,
     context: &str,
     fix: bool,
+    ok: impl FnOnce(&Mesh, &MeshReport) -> bool,
 ) -> Result<(Mesh, Option<RepairReport>)> {
     let (m, r) = if fix {
         let (m, r) = repair(mesh, &RepairOptions::default())?;
@@ -49,13 +49,25 @@ pub(crate) fn prepare(
         (mesh.clone(), None)
     };
     let report = m.validate(0.0)?;
-    if m.n_faces() > 0 && !report.summary.is_solid() {
+    if !ok(&m, &report) {
         return Err(Error::InvalidMesh {
             context: context.to_string(),
             report: Box::new(report),
         });
     }
     Ok((m, r))
+}
+
+/// Repairs `mesh` when asked, then refuses it unless it is a valid solid or
+/// has no faces (the empty solid a boolean returns).
+pub(crate) fn prepare(
+    mesh: &Mesh,
+    context: &str,
+    fix: bool,
+) -> Result<(Mesh, Option<RepairReport>)> {
+    prepare_checked(mesh, context, fix, |m, r| {
+        m.n_faces() == 0 || r.summary.is_solid()
+    })
 }
 
 /// Sub-triangle ids with a flip flag.
@@ -82,17 +94,7 @@ pub(crate) fn assemble(
 /// The exact result of `pieces`: a vertex copy per exact point and umbrella
 /// of each shell.
 pub(crate) fn draft(arr: &Arrangement, pieces: &[Shell]) -> Draft {
-    let mut d = Draft {
-        point: vec![],
-        home: vec![],
-        err: vec![],
-        rows: vec![],
-        triangles: vec![],
-        face_source: vec![],
-        normal: vec![],
-        shells: vec![],
-        closed: true,
-    };
+    let mut d = Draft::new(true);
     for piece in pieces {
         let mut map: HashMap<(u32, u32), u32> = HashMap::new();
         let mut faces = vec![];
@@ -100,37 +102,21 @@ pub(crate) fn draft(arr: &Arrangement, pieces: &[Shell]) -> Draft {
             let sub = &arr.subs[s as usize];
             let v = [0, 1, 2].map(|c| {
                 let p = sub.v[c];
-                *map.entry((p, umbrella[c])).or_insert_with(|| {
+                d.intern_vertex(&mut map, (p, umbrella[c]), p, || {
                     let pt = &arr.pts[p as usize];
-                    let home = pt.to_f64();
-                    d.err.push(if pt.explicit().is_some() {
-                        [0.0; 3]
-                    } else {
-                        home.map(round::half_ulp)
-                    });
-                    d.home.push(home);
-                    d.rows.push(arr.source_row(p));
-                    d.point.push(p);
-                    d.home.len() as u32 - 1
+                    (pt.to_f64(), pt.explicit().is_some(), arr.source_row(p))
                 })
             });
             faces.push(d.triangles.len() as u32);
             d.triangles.push(if flip { [v[0], v[2], v[1]] } else { v });
             let f = &arr.faces[sub.face as usize];
             d.face_source.push((f.mesh, f.index));
-            let n = arr.planes[sub.face as usize]
-                .normal_exp()
-                .clone()
-                .map(|x| x.estimate());
+            let n = arr.planes[sub.face as usize].normal_f64();
             d.normal.push(if flip { n.map(|x| -x) } else { n });
         }
         d.shells.push(faces);
     }
     d
-}
-
-fn ekey(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 /// The shells of a closed piece, each ordered as in `piece` and the shells
@@ -153,27 +139,16 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
                 .push(k as u32);
         }
     }
-    let mut parent: Vec<u32> = (0..piece.len() as u32).collect();
-    fn root(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            parent[i as usize] = parent[parent[i as usize] as usize];
-            i = parent[i as usize];
-        }
-        i
-    }
-    let join = |parent: &mut [u32], a: u32, b: u32| {
-        let (a, b) = (root(parent, a), root(parent, b));
-        parent[a.max(b) as usize] = a.min(b);
-    };
-    let mut corners: Vec<u32> = (0..3 * piece.len() as u32).collect();
+    let mut parent = UnionFind::new(piece.len());
+    let mut corners = UnionFind::new(3 * piece.len());
     let corner = |k: u32, p: u32| {
         let v = arr.subs[piece[k as usize].0 as usize].v;
         3 * k + v.iter().position(|&x| x == p).expect("corner on the edge") as u32
     };
-    let link = |parent: &mut [u32], corners: &mut [u32], f: u32, g: u32, p: u32, q: u32| {
-        join(parent, f, g);
-        join(corners, corner(f, p), corner(g, p));
-        join(corners, corner(f, q), corner(g, q));
+    let link = |parent: &mut UnionFind, corners: &mut UnionFind, f: u32, g: u32, p: u32, q: u32| {
+        parent.union(f, g);
+        corners.union(corner(f, p), corner(g, p));
+        corners.union(corner(f, q), corner(g, q));
     };
     let mut keys: Vec<(u32, u32)> = at.keys().copied().collect();
     keys.sort_unstable();
@@ -194,17 +169,15 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
                 (0..3).any(|e| t[e] == p && t[(e + 1) % 3] == q)
             })
             .collect();
-        let m: Vec<[wireframes_core::exact::Expansion; 3]> = ks
+        let m: Vec<_> = ks
             .iter()
             .zip(&forward)
             .map(|(&k, &fwd)| {
                 let (s, flip) = piece[k as usize];
-                let n = arr.planes[arr.subs[s as usize].face as usize].normal_exp();
-                if flip == fwd {
-                    n.clone().map(|x| x.neg())
-                } else {
-                    n.clone()
-                }
+                let n = arr.planes[arr.subs[s as usize].face as usize]
+                    .normal_exp()
+                    .clone();
+                if flip == fwd { n.map(|x| x.neg()) } else { n }
             })
             .collect();
         let turn = |a: usize, b: usize| hp::det3(&d, &m[a], &m[b]);
@@ -225,13 +198,13 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
     let mut index: HashMap<u32, usize> = HashMap::new();
     let mut out: Vec<Shell> = vec![];
     for (k, &(s, flip)) in piece.iter().enumerate() {
-        let r = root(&mut parent, k as u32);
+        let r = parent.find(k as u32);
         let next = out.len();
         let i = *index.entry(r).or_insert(next);
         if i == out.len() {
             out.push(vec![]);
         }
-        let umbrella = [0, 1, 2].map(|c| root(&mut corners, 3 * k as u32 + c));
+        let umbrella = [0, 1, 2].map(|c| corners.find(3 * k as u32 + c));
         out[i].push((s, flip, umbrella));
     }
     Ok(out)
@@ -240,9 +213,12 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
 /// Every edge used once in each direction and every vertex with a single fan.
 pub(crate) fn is_closed_manifold(triangles: &[[u32; 3]]) -> bool {
     let mut dir: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut link: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
     for t in triangles {
         for k in 0..3 {
-            *dir.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            *dir.entry((a, b)).or_default() += 1;
+            link.entry(a).or_default().push((b, c));
         }
     }
     if dir
@@ -251,31 +227,18 @@ pub(crate) fn is_closed_manifold(triangles: &[[u32; 3]]) -> bool {
     {
         return false;
     }
-    let mut link: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    for t in triangles {
-        for k in 0..3 {
-            link.entry(t[k])
-                .or_default()
-                .push((t[(k + 1) % 3], t[(k + 2) % 3]));
-        }
-    }
     link.values().all(|arcs| {
         let next: HashMap<u32, u32> = arcs.iter().copied().collect();
         if next.len() != arcs.len() {
             return false;
         }
-        let start = arcs[0].0;
-        let mut c = arcs[0].1;
-        let mut n = 1;
-        while c != start {
-            match next.get(&c) {
-                Some(&d) => c = d,
-                None => return false,
-            }
-            n += 1;
-            if n > arcs.len() {
+        let (start, mut c, mut n) = (arcs[0].0, arcs[0].1, 1);
+        while c != start && n <= arcs.len() {
+            let Some(&d) = next.get(&c) else {
                 return false;
-            }
+            };
+            c = d;
+            n += 1;
         }
         n == arcs.len()
     })
@@ -295,13 +258,9 @@ pub(crate) fn build_mesh(
         .iter()
         .map(|&(m, f)| if m == 0 { f } else { n0 + f })
         .collect();
-    let mesh = if asm.triangles.is_empty() {
-        Mesh::empty().with_attributes(vt.take(&[]), ft.take(&[]))?
-    } else {
-        Mesh::new(asm.vertices, asm.triangles)?
-            .with_attributes(vt.take_or_null(&asm.vertex_rows), ft.take(&rows))?
-    };
-    Ok(mesh.with_crs(labels.0).with_length_unit(labels.1))
+    let mesh = Mesh::new(asm.vertices, asm.triangles)?
+        .with_attributes(vt.take_or_null(&asm.vertex_rows), ft.take(&rows))?;
+    Ok(mesh.with_meta(&labels.0, &labels.1))
 }
 
 /// Whether a split of a closed mesh that is not a solid is still closed and
@@ -356,66 +315,29 @@ pub fn boolean(a: &Mesh, b: &Mesh, op: Op, opts: &BooleanOptions) -> Result<Bool
     let labels = units::check_same("b", (&a.crs, &a.length_unit), (&b.crs, &b.length_unit))?;
     let (a, ra) = prepare(a, "a", opts.repair)?;
     let (b, rb) = prepare(b, "b", opts.repair)?;
-    let run = |a: &Mesh,
-               b: &Mesh,
-               descend: bool|
-     -> Result<(Mesh, Vec<(u8, u32)>, RoundingReport, bool)> {
-        let arr = arrangement::build(a, b)?;
-        let kept = kept(&arr, op)?;
-        let (asm, rounding, certified) = assemble(&arr, &shells(&arr, &kept)?, descend)?;
-        let face_source = asm.face_source.clone();
-        let mesh = build_mesh(
-            asm,
-            (a.vertex_attributes(), b.vertex_attributes()),
-            (a.face_attributes(), b.face_attributes()),
-            labels.clone(),
-        )?;
-        Ok((mesh, face_source, rounding, certified))
-    };
-    let (mut mesh, mut face_source, mut rounding, mut certified) = run(&a, &b, false)?;
-    let conformed = if certified { None } else { conform(&a, &b)? };
-    let mut closed = None;
-    for (stage, descend) in [
-        (0, false),
-        (0, true),
-        (1, false),
-        (1, true),
-        (2, false),
-        (2, true),
-    ] {
-        if certified {
-            break;
-        }
-        if stage == 0 && descend {
-            let first = run(&a, &b, true)?;
-            if first.3 {
-                (mesh, face_source, rounding, certified) = first;
-                break;
+    let (mesh, face_source, rounding, certified) = retry_with_conform(
+        &a,
+        &b,
+        |a, b, descend| {
+            let arr = arrangement::build(a, b)?;
+            let kept = kept(&arr, op)?;
+            let (asm, rounding, certified) = assemble(&arr, &shells(&arr, &kept)?, descend)?;
+            let face_source = asm.face_source.clone();
+            let mesh = build_mesh(
+                asm,
+                (a.vertex_attributes(), b.vertex_attributes()),
+                (a.face_attributes(), b.face_attributes()),
+                labels.clone(),
+            )?;
+            Ok(((mesh, face_source, rounding, certified), certified))
+        },
+        |(_, face_source, rounding, _), c| {
+            c.stats.apply_to(rounding, true);
+            for (k, f) in face_source.iter_mut() {
+                *f = c.src[*k as usize][*f as usize];
             }
-        }
-        if stage > 0 && !descend {
-            closed = close_and_conform(&a, &b, stage == 2)?;
-        }
-        let Some(c) = (if stage == 0 { &conformed } else { &closed }) else {
-            continue;
-        };
-        let (m, fs, mut r, ok) = run(&c.meshes[0], &c.meshes[1], descend)?;
-        if ok {
-            r.inserted_points += c.inserted;
-            r.flipped_edges += c.flips;
-            r.cancelled_faces += c.cancelled;
-            r.steps += c.steps;
-            r.step_bound = r.step_bound.saturating_add(c.step_bound);
-            r.volume_bound = round::up(r.volume_bound + c.volume);
-            mesh = m;
-            face_source = fs
-                .into_iter()
-                .map(|(k, f)| (k, c.src[k as usize][f as usize]))
-                .collect();
-            rounding = r;
-            certified = true;
-        }
-    }
+        },
+    )?;
     let mesh = solid_result(mesh, certified, "the exact result")?;
     Ok(BooleanResult {
         mesh,

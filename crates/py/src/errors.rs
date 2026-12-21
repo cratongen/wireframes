@@ -24,35 +24,36 @@ pub(crate) fn invalid(message: impl ToString) -> PyErr {
     error("InvalidInput", message)
 }
 
+fn error_with(
+    kind: &str,
+    message: &str,
+    attach: impl FnOnce(Python, &Bound<PyAny>) -> PyResult<()>,
+) -> PyErr {
+    Python::attach(|py| {
+        let err = error(kind, message);
+        attach(py, err.value(py).as_any()).map_or_else(|e| e, |()| err)
+    })
+}
+
 /// Maps a wireframes error to its Python class; `InvalidMesh` carries `.report`,
 /// `KernelError` `.report` and `.mesh` (or `None`).
 pub(crate) fn to_py(e: Error) -> PyErr {
     let message = e.to_string();
     match e {
-        Error::InvalidMesh { report, .. } => Python::attach(|py| {
-            let err = error("InvalidMesh", &message);
-            let attached = Py::new(py, PyMeshReport { inner: *report })
-                .and_then(|r| err.value(py).setattr("report", r));
-            match attached {
-                Ok(()) => err,
-                Err(e) => e,
-            }
+        Error::InvalidMesh { report, .. } => error_with("InvalidMesh", &message, |py, value| {
+            value.setattr("report", Py::new(py, PyMeshReport::from(*report))?)
         }),
-        Error::Kernel { report, mesh, .. } => Python::attach(|py| {
-            let err = error("KernelError", &message);
-            let value = err.value(py);
-            let attached = (|| {
-                let report = report
-                    .map(|r| Py::new(py, PyMeshReport { inner: *r }))
-                    .transpose()?;
-                let mesh = mesh.map(|m| Py::new(py, PyMesh::from(*m))).transpose()?;
-                value.setattr("report", report)?;
-                value.setattr("mesh", mesh)
-            })();
-            match attached {
-                Ok(()) => err,
-                Err(e) => e,
-            }
+        Error::Kernel { report, mesh, .. } => error_with("KernelError", &message, |py, value| {
+            value.setattr(
+                "report",
+                report
+                    .map(|r| Py::new(py, PyMeshReport::from(*r)))
+                    .transpose()?,
+            )?;
+            value.setattr(
+                "mesh",
+                mesh.map(|m| Py::new(py, PyMesh::from(*m))).transpose()?,
+            )
         }),
         Error::Format { .. } | Error::Io(_) => error("FileError", message),
         Error::MissingColumn { .. } => error("MissingColumn", message),

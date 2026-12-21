@@ -1,8 +1,8 @@
 use rayon::prelude::*;
+use wireframes_core::intersect::closest_on_triangle;
 use wireframes_core::predicates::orient2d;
+use wireframes_core::vec3::{norm2, sub};
 use wireframes_core::{Aabb, Bvh, Mesh, Result, units};
-
-use crate::measure::{dot, sub};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThicknessMode {
@@ -76,46 +76,6 @@ pub fn vertical_distance(surface: &Mesh, points: &[[f64; 3]]) -> Vec<f64> {
         .collect()
 }
 
-/// Closest point of triangle `t` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
-fn closest_on_triangle(p: [f64; 3], [a, b, c]: [[f64; 3]; 3]) -> [f64; 3] {
-    let lerp = |u: [f64; 3], v: [f64; 3], t: f64| -> [f64; 3] {
-        std::array::from_fn(|k| u[k] + t * (v[k] - u[k]))
-    };
-    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
-    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = sub(p, b);
-    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return lerp(a, b, d1 / (d1 - d3));
-    }
-    let cp = sub(p, c);
-    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return lerp(a, c, d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return lerp(b, c, (d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let denom = va + vb + vc;
-    if denom == 0.0 {
-        return a;
-    }
-    let (v, w) = (vb / denom, vc / denom);
-    std::array::from_fn(|k| a[k] + ab[k] * v + ac[k] * w)
-}
-
 pub fn thickness(
     top: &Mesh,
     bottom: &Mesh,
@@ -145,10 +105,7 @@ pub fn thickness(
                 return f64::NAN;
             }
             let p = sub([xy[i][0], xy[i][1], zt[i]], o);
-            let d2 = |f: u32| {
-                let q = sub(closest_on_triangle(p, local.corners(f)), p);
-                dot(q, q)
-            };
+            let d2 = |f: u32| norm2(sub(closest_on_triangle(p, local.corners(f), false), p));
             let d = index.nearest(p, d2).map_or(f64::NAN, |(_, d2)| d2.sqrt());
             if vertical[i] < 0.0 { -d } else { d }
         })

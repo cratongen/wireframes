@@ -2,10 +2,13 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use wireframes_core::predicates::{Sign, collinear3, side_of_plane};
-use wireframes_core::{Error, HalfEdges, Mesh, Result, tolerance};
+use wireframes_core::tolerance::{self, check_finite};
+use wireframes_core::vec3::det3;
+use wireframes_core::{Error, HalfEdges, Mesh, Result};
 
+use crate::edit::EditMesh;
 use crate::geom::{
-    add, check_distinct_corners, check_finite, cross, dot, face_normal, normalize, scale, sub,
+    add, check_distinct_corners, cross, dot, ekey, face_normal, normalize, scale, sub,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -58,7 +61,6 @@ fn qeval(q: &Quadric, p: [f64; 3]) -> f64 {
 fn qsolve(q: &Quadric) -> Option<[f64; 3]> {
     let m = [[q[0], q[1], q[2]], [q[1], q[4], q[5]], [q[2], q[5], q[7]]];
     let r = [-q[3], -q[6], -q[8]];
-    let det3 = |m: [[f64; 3]; 3]| dot(m[0], cross(m[1], m[2]));
     let det = det3(m);
     let s = m.iter().flatten().fold(0.0f64, |s, x| s.max(x.abs()));
     if det.is_nan() || det.abs() <= 1e-10 * s * s * s {
@@ -76,13 +78,9 @@ fn qsolve(q: &Quadric) -> Option<[f64; 3]> {
 }
 
 struct State {
-    pos: Vec<[f64; 3]>,
+    mesh: EditMesh,
     origin: [f64; 3],
     q: Vec<Quadric>,
-    faces: Vec<[u32; 3]>,
-    face_alive: Vec<bool>,
-    vf: Vec<Vec<u32>>,
-    alive: Vec<bool>,
     stamp: Vec<u32>,
 }
 
@@ -94,37 +92,6 @@ struct Collapse {
 }
 
 impl State {
-    fn faces_of(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
-        self.vf[v as usize]
-            .iter()
-            .copied()
-            .filter(|&f| self.face_alive[f as usize])
-    }
-
-    fn neighbours(&self, v: u32) -> Vec<u32> {
-        let mut n: Vec<u32> = self
-            .faces_of(v)
-            .flat_map(|f| self.faces[f as usize])
-            .filter(|&w| w != v)
-            .collect();
-        n.sort_unstable();
-        n.dedup();
-        n
-    }
-
-    fn edge_faces(&self, a: u32, b: u32) -> Vec<u32> {
-        self.faces_of(a)
-            .filter(|&f| self.faces[f as usize].contains(&b))
-            .collect()
-    }
-
-    fn boundary_neighbours(&self, v: u32) -> Vec<u32> {
-        self.neighbours(v)
-            .into_iter()
-            .filter(|&w| self.edge_faces(v, w).len() == 1)
-            .collect()
-    }
-
     fn cost(&self, a: u32, b: u32, p: [f64; 3]) -> f64 {
         let mut q = self.q[a as usize];
         qadd(&mut q, &self.q[b as usize]);
@@ -132,7 +99,7 @@ impl State {
     }
 
     fn plan(&self, a: u32, b: u32, preserve: bool) -> Option<Collapse> {
-        let (pa, pb) = (self.pos[a as usize], self.pos[b as usize]);
+        let (pa, pb) = (self.mesh.pos[a as usize], self.mesh.pos[b as usize]);
         let at = |keep: u32, gone: u32, target: [f64; 3]| Collapse {
             keep,
             gone,
@@ -140,7 +107,10 @@ impl State {
             cost: self.cost(a, b, target),
         };
         if preserve {
-            let (ba, bb) = (self.boundary_neighbours(a), self.boundary_neighbours(b));
+            let (ba, bb) = (
+                self.mesh.boundary_neighbours(a),
+                self.mesh.boundary_neighbours(b),
+            );
             match (ba.is_empty(), bb.is_empty()) {
                 (false, true) => return Some(at(a, b, pa)),
                 (true, false) => return Some(at(b, a, pb)),
@@ -151,9 +121,9 @@ impl State {
                             && nb.iter().all(|&w| {
                                 w == other
                                     || collinear3(
-                                        self.pos[w as usize],
-                                        self.pos[v as usize],
-                                        self.pos[other as usize],
+                                        self.mesh.pos[w as usize],
+                                        self.mesh.pos[v as usize],
+                                        self.mesh.pos[other as usize],
                                     )
                             })
                     };
@@ -198,49 +168,20 @@ impl State {
 
     fn allowed(&self, c: &Collapse) -> bool {
         let (u, v) = (c.keep, c.gone);
-        let shared = self.edge_faces(u, v);
-        if shared.is_empty() || shared.len() > 2 {
+        let shared = self.mesh.edge_faces(u, v);
+        if shared.is_empty() || shared.len() > 2 || !self.mesh.link_ok(u, v, &shared) {
             return false;
-        }
-        let mut opposite: Vec<u32> = shared
-            .iter()
-            .map(|&f| {
-                *self.faces[f as usize]
-                    .iter()
-                    .find(|&&w| w != u && w != v)
-                    .unwrap()
-            })
-            .collect();
-        opposite.sort_unstable();
-        let (nu, nv) = (self.neighbours(u), self.neighbours(v));
-        let common: Vec<u32> = nu
-            .iter()
-            .copied()
-            .filter(|w| nv.binary_search(w).is_ok())
-            .collect();
-        if common != opposite {
-            return false;
-        }
-        let boundary = |x: u32| !self.boundary_neighbours(x).is_empty();
-        if shared.len() == 2 && boundary(u) && boundary(v) {
-            return false;
-        }
-        for &o in &opposite {
-            let valence = self.neighbours(o).len();
-            if valence <= 2 || (valence <= 3 && !boundary(o)) {
-                return false;
-            }
         }
         for x in [u, v] {
-            for f in self.faces_of(x) {
+            for f in self.mesh.faces_of(x) {
                 if shared.contains(&f) {
                     continue;
                 }
-                let t = self.faces[f as usize];
+                let t = self.mesh.faces[f as usize];
                 let k = t.iter().position(|&w| w == x).unwrap();
-                let a = self.pos[t[(k + 1) % 3] as usize];
-                let b = self.pos[t[(k + 2) % 3] as usize];
-                let moved = self.pos[x as usize];
+                let a = self.mesh.pos[t[(k + 1) % 3] as usize];
+                let b = self.mesh.pos[t[(k + 2) % 3] as usize];
+                let moved = self.mesh.pos[x as usize];
                 if collinear3(c.target, a, b) {
                     return false;
                 }
@@ -258,27 +199,10 @@ impl State {
 
     fn apply(&mut self, c: &Collapse) -> usize {
         let (u, v) = (c.keep, c.gone);
-        let shared = self.edge_faces(u, v);
-        for &f in &shared {
-            self.face_alive[f as usize] = false;
-        }
-        let moved: Vec<u32> = self.faces_of(v).collect();
-        for f in moved {
-            for w in self.faces[f as usize].iter_mut() {
-                if *w == v {
-                    *w = u;
-                }
-            }
-            self.vf[u as usize].push(f);
-        }
-        self.vf[v as usize].clear();
-        self.vf[u as usize].retain(|&f| self.face_alive[f as usize]);
-        self.vf[u as usize].sort_unstable();
-        self.vf[u as usize].dedup();
+        let shared = self.mesh.edge_faces(u, v);
+        self.mesh.collapse(u, v, c.target, &shared);
         let qv = self.q[v as usize];
         qadd(&mut self.q[u as usize], &qv);
-        self.pos[u as usize] = c.target;
-        self.alive[v as usize] = false;
         self.stamp[u as usize] += 1;
         shared.len()
     }
@@ -294,7 +218,7 @@ struct Entry {
 }
 
 pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
-    check_finite("mesh vertices", mesh.vertices())?;
+    check_finite(mesh.vertices(), "mesh vertices")?;
     let max_error = opts
         .max_error
         .map(|e| tolerance::check("max_error", e))
@@ -303,49 +227,33 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
         return Err(Error::invalid("decimate needs target_faces or max_error"));
     }
     check_distinct_corners(mesh.triangles())?;
-    HalfEdges::new(mesh)?;
+    let he = HalfEdges::new(mesh)?;
     let origin = mesh.bounds().map_or([0.0; 3], |b| b.min);
     let n = mesh.n_vertices();
     let mut st = State {
-        pos: mesh.vertices().to_vec(),
+        mesh: EditMesh::from_mesh(mesh),
         origin,
         q: vec![[0.0; 10]; n],
-        faces: mesh.triangles().to_vec(),
-        face_alive: vec![true; mesh.n_faces()],
-        vf: vec![vec![]; n],
-        alive: vec![true; n],
         stamp: vec![0; n],
     };
-    let mut edge_count: std::collections::HashMap<(u32, u32), u32> = Default::default();
     for (f, t) in mesh.triangles().iter().enumerate() {
-        let c = t.map(|i| sub(st.pos[i as usize], origin));
+        let c = t.map(|i| sub(st.mesh.pos[i as usize], origin));
         let nf = normalize(face_normal(c));
         let pq = plane_quadric(nf, c[0]);
         for k in 0..3 {
-            st.vf[t[k] as usize].push(f as u32);
-            qadd(&mut st.q[t[k] as usize], &pq);
-            *edge_count
-                .entry(crate::geom::ekey(t[k], t[(k + 1) % 3]))
-                .or_default() += 1;
-        }
-    }
-    for t in mesh.triangles() {
-        let c = t.map(|i| sub(st.pos[i as usize], origin));
-        let nf = normalize(face_normal(c));
-        for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
-            if edge_count[&crate::geom::ekey(a, b)] == 1 {
-                let along = sub(c[(k + 1) % 3], c[k]);
-                let side = normalize(cross(along, nf));
-                let pq = plane_quadric(side, c[k]);
-                qadd(&mut st.q[a as usize], &pq);
-                qadd(&mut st.q[b as usize], &pq);
+            qadd(&mut st.q[a as usize], &pq);
+            if he.twin[3 * f + k] == u32::MAX {
+                let side = normalize(cross(sub(c[(k + 1) % 3], c[k]), nf));
+                let bpq = plane_quadric(side, c[k]);
+                qadd(&mut st.q[a as usize], &bpq);
+                qadd(&mut st.q[b as usize], &bpq);
             }
         }
     }
     let mut heap = BinaryHeap::new();
     let push = |st: &State, heap: &mut BinaryHeap<Reverse<Entry>>, a: u32, b: u32| {
-        let (a, b) = crate::geom::ekey(a, b);
+        let (a, b) = ekey(a, b);
         if let Some(c) = st.plan(a, b, opts.preserve_boundary) {
             heap.push(Reverse(Entry {
                 cost: c.cost.to_bits(),
@@ -356,9 +264,7 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
             }));
         }
     };
-    let mut keys: Vec<(u32, u32)> = edge_count.keys().copied().collect();
-    keys.sort_unstable();
-    for (a, b) in keys {
+    for (a, b) in st.mesh.edges() {
         push(&st, &mut heap, a, b);
     }
     let mut faces_left = mesh.n_faces();
@@ -366,8 +272,8 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
     let limit = max_error.map(|e| e * e);
     while faces_left > target {
         let Some(Reverse(e)) = heap.pop() else { break };
-        if !st.alive[e.a as usize]
-            || !st.alive[e.b as usize]
+        if !st.mesh.alive[e.a as usize]
+            || !st.mesh.alive[e.b as usize]
             || st.stamp[e.a as usize] != e.sa
             || st.stamp[e.b as usize] != e.sb
         {
@@ -383,33 +289,17 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
             continue;
         }
         faces_left -= st.apply(&c);
-        for w in st.neighbours(c.keep) {
+        for w in st.mesh.neighbours(c.keep) {
             push(&st, &mut heap, c.keep, w);
         }
     }
-    let mut new_id = vec![u32::MAX; n];
-    let mut kept = vec![];
-    for i in 0..n {
-        if st.alive[i] {
-            new_id[i] = kept.len() as u32;
-            kept.push(i as u32);
-        }
-    }
-    let verts = kept.iter().map(|&i| st.pos[i as usize]).collect();
-    let live: Vec<u32> = (0..st.faces.len() as u32)
-        .filter(|&f| st.face_alive[f as usize])
-        .collect();
-    let tris = live
-        .iter()
-        .map(|&f| st.faces[f as usize].map(|v| new_id[v as usize]))
-        .collect();
-    let out = Mesh::new(verts, tris)?.with_attributes(
-        mesh.vertex_attributes().take(&kept),
-        mesh.face_attributes().take(&live),
-    )?;
-    Ok(out
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone()))
+    let (verts, tris, kept, live) = st.mesh.compact(false);
+    Ok(Mesh::new(verts, tris)?
+        .with_attributes(
+            mesh.vertex_attributes().take(&kept),
+            mesh.face_attributes().take(&live),
+        )?
+        .with_meta_from(mesh))
 }
 
 #[cfg(test)]

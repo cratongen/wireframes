@@ -1,14 +1,15 @@
 use wireframes_core::predicates::{Sign, kept_axes};
 use wireframes_core::{Error, Mesh, Result, units};
-use wireframes_ops::{RepairOptions, RepairReport, repair};
+use wireframes_ops::RepairReport;
 
 use crate::BooleanOptions;
 use crate::arrangement::{self, Arrangement};
 use crate::classify::{self, Sample, Target};
-use crate::conform::{close_and_conform, conform};
+use crate::conform::retry_with_conform;
 use crate::hp::Pt;
-use crate::ops::{Piece, assemble, build_mesh, prepare, shells, solid_result};
-use crate::round::{self, RoundingReport};
+use crate::ops::{Piece, assemble, build_mesh, prepare, prepare_checked, shells, solid_result};
+use crate::round::RoundingReport;
+use crate::util::ekey;
 
 pub struct ClipResult {
     pub below: Mesh,
@@ -19,29 +20,18 @@ pub struct ClipResult {
 }
 
 fn prepare_surface(surface: &Mesh, fix: bool) -> Result<(Mesh, Option<RepairReport>)> {
-    let (m, r) = if fix {
-        let (m, r) = repair(surface, &RepairOptions::default())?;
-        (m, Some(r))
-    } else {
-        (surface.clone(), None)
-    };
-    let report = m.validate(0.0)?;
-    let s = &report.summary;
-    let bad = s.degenerate_faces
-        + s.duplicate_faces
-        + s.duplicate_vertices
-        + s.non_manifold_edges
-        + s.non_manifold_vertices
-        + s.inconsistent_edges
-        + s.self_intersections
-        + s.coplanar_overlaps;
-    if bad > 0 || m.is_empty() {
-        return Err(Error::InvalidMesh {
-            context: "surface".to_string(),
-            report: Box::new(report),
-        });
-    }
-    Ok((m, r))
+    prepare_checked(surface, "surface", fix, |m, r| {
+        let s = &r.summary;
+        let bad = s.degenerate_faces
+            + s.duplicate_faces
+            + s.duplicate_vertices
+            + s.non_manifold_edges
+            + s.non_manifold_vertices
+            + s.inconsistent_edges
+            + s.self_intersections
+            + s.coplanar_overlaps;
+        bad == 0 && !m.is_empty()
+    })
 }
 
 /// Side of the surface holding a sample, from the nearest crossing on the
@@ -72,27 +62,11 @@ fn ray_side(surface: &Target, sm: Sample) -> Result<Option<bool>> {
     Ok(None)
 }
 
-fn ekey(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
-}
-
 /// The sub-triangles of the part below and the part above the surface.
 pub(crate) fn pieces(arr: &Arrangement) -> Result<[Piece; 2]> {
     let p = classify::patches(arr);
-    let solid_target = Target::new(
-        arr.faces
-            .iter()
-            .filter(|f| f.mesh == 0)
-            .map(|f| f.c)
-            .collect(),
-    );
-    let surface_target = Target::new(
-        arr.faces
-            .iter()
-            .filter(|f| f.mesh == 1)
-            .map(|f| f.c)
-            .collect(),
-    );
+    let solid_target = Target::from_mesh(arr, 0);
+    let surface_target = Target::from_mesh(arr, 1);
 
     let mut above_patch = vec![None; p.members.len()];
     let mut cap_patch = vec![false; p.members.len()];
@@ -156,68 +130,31 @@ pub fn clip_by_surface(solid: &Mesh, surface: &Mesh, opts: &BooleanOptions) -> R
     let (a, ra) = prepare(solid, "solid", opts.repair)?;
     let (b, rb) = prepare_surface(surface, opts.repair)?;
     type Piece2 = (Mesh, RoundingReport, bool);
-    let run = |a: &Mesh, b: &Mesh, descend: bool| -> Result<[Piece2; 2]> {
-        let arr = arrangement::build(a, b)?;
-        let mut out = vec![];
-        for piece in pieces(&arr)? {
-            let (asm, r, certified) = assemble(&arr, &shells(&arr, &piece)?, descend)?;
-            let mesh = build_mesh(
-                asm,
-                (a.vertex_attributes(), b.vertex_attributes()),
-                (a.face_attributes(), b.face_attributes()),
-                labels.clone(),
-            )?;
-            out.push((mesh, r, certified));
-        }
-        Ok(out.try_into().map_err(|_| ()).expect("two pieces"))
-    };
-    let mut parts = run(&a, &b, false)?;
-    let conformed = if parts[0].2 && parts[1].2 {
-        None
-    } else {
-        conform(&a, &b)?
-    };
-    let mut closed = None;
-    for (stage, descend) in [
-        (0, false),
-        (0, true),
-        (1, false),
-        (1, true),
-        (2, false),
-        (2, true),
-    ] {
-        if parts[0].2 && parts[1].2 {
-            break;
-        }
-        if stage == 0 && descend {
-            let first = run(&a, &b, true)?;
-            if first[0].2 && first[1].2 {
-                parts = first;
-                break;
-            }
-        }
-        if stage > 0 && !descend {
-            closed = close_and_conform(&a, &b, stage == 2)?;
-        }
-        let Some(c) = (if stage == 0 { &conformed } else { &closed }) else {
-            continue;
-        };
-        let mut again = run(&c.meshes[0], &c.meshes[1], descend)?;
-        if again[0].2 && again[1].2 {
-            for (k, part) in again.iter_mut().enumerate() {
-                let r = &mut part.1;
-                if k == 0 {
-                    r.inserted_points += c.inserted;
-                    r.flipped_edges += c.flips;
-                    r.cancelled_faces += c.cancelled;
-                    r.steps += c.steps;
-                }
-                r.step_bound = r.step_bound.saturating_add(c.step_bound);
-                r.volume_bound = round::up(r.volume_bound + c.volume);
-            }
-            parts = again;
-        }
-    }
+    let parts: [Piece2; 2] = retry_with_conform(
+        &a,
+        &b,
+        |a, b, descend| {
+            let arr = arrangement::build(a, b)?;
+            let make = |piece: Piece| -> Result<Piece2> {
+                let (asm, r, certified) = assemble(&arr, &shells(&arr, &piece)?, descend)?;
+                let mesh = build_mesh(
+                    asm,
+                    (a.vertex_attributes(), b.vertex_attributes()),
+                    (a.face_attributes(), b.face_attributes()),
+                    labels.clone(),
+                )?;
+                Ok((mesh, r, certified))
+            };
+            let [p0, p1] = pieces(&arr)?;
+            let parts = [make(p0)?, make(p1)?];
+            let ok = parts[0].2 && parts[1].2;
+            Ok((parts, ok))
+        },
+        |parts, c| {
+            c.stats.apply_to(&mut parts[0].1, true);
+            c.stats.apply_to(&mut parts[1].1, false);
+        },
+    )?;
     let [(lo, rlo, clo), (hi, rhi, chi)] = parts;
     let below = solid_result(lo, clo, "the exact clip")?;
     let above = solid_result(hi, chi, "the exact clip")?;

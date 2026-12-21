@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
-use wireframes_core::{Column, Error, Mesh, Polylines, Result};
+use wireframes_core::tolerance::check_finite;
+use wireframes_core::{Error, Mesh, Polylines, Result};
 
-use crate::geom::{add, check_finite, dist, dot, ekey, newell};
-use crate::polygon::triangulate_region;
+use crate::geom::{add, dist, dot, ekey, flip_tris, newell};
+use crate::polygon::map_regions;
 
 /// Directed edges used by exactly one triangle of `tris`.
 pub(crate) fn boundary_half_edges(tris: &[[u32; 3]]) -> Vec<[u32; 2]> {
@@ -26,21 +27,9 @@ pub(crate) fn boundary_half_edges(tris: &[[u32; 3]]) -> Vec<[u32; 2]> {
 }
 
 pub fn extrude(polygons: &Polylines, vector: [f64; 3]) -> Result<Mesh> {
-    check_finite("polygons", polygons.vertices())?;
-    check_finite("vector", &[vector])?;
-    let mut verts: Vec<[f64; 3]> = vec![];
-    let mut tris: Vec<[u32; 3]> = vec![];
-    let mut feature = vec![];
-    for f in 0..polygons.len() {
-        let rings: Vec<Vec<[f64; 3]>> = polygons
-            .feature_parts(f)
-            .filter(|&p| polygons.closed()[p])
-            .map(|p| polygons.part(p).to_vec())
-            .collect();
-        if rings.is_empty() {
-            continue;
-        }
-        let (cap_v, mut cap_t) = triangulate_region(&rings)?;
+    check_finite(polygons.vertices(), "polygons")?;
+    check_finite(&[vector], "vector")?;
+    map_regions(polygons, |f, cap_v, mut cap_t, verts, tris| {
         let n: [f64; 3] = cap_t
             .iter()
             .map(|t| newell(&t.map(|i| cap_v[i as usize])))
@@ -52,13 +41,10 @@ pub fn extrude(polygons: &Polylines, vector: [f64; 3]) -> Result<Mesh> {
             )));
         }
         if along > 0.0 {
-            for t in &mut cap_t {
-                t.swap(1, 2);
-            }
+            flip_tris(&mut cap_t);
         }
         let base = verts.len() as u32;
         let m = cap_v.len() as u32;
-        let start = tris.len();
         verts.extend(cap_v.iter().copied());
         verts.extend(cap_v.iter().map(|&p| add(p, vector)));
         tris.extend(cap_t.iter().map(|t| t.map(|i| i + base)));
@@ -79,12 +65,8 @@ pub fn extrude(polygons: &Polylines, vector: [f64; 3]) -> Result<Mesh> {
                 tris.push([a, at, bt]);
             }
         }
-        feature.extend(std::iter::repeat_n(f as i64, tris.len() - start));
-    }
-    let mesh = Mesh::new(verts, tris)?.with_face_column("feature", Column::i64(feature))?;
-    Ok(mesh
-        .with_crs(polygons.crs.clone())
-        .with_length_unit(polygons.length_unit.clone()))
+        Ok(())
+    })
 }
 
 #[cfg(test)]

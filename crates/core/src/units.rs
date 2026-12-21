@@ -60,6 +60,20 @@ fn same_unit(a: &str, b: &str) -> bool {
     }
 }
 
+fn merge_label(
+    what: &str,
+    a: &Option<String>,
+    b: &Option<String>,
+    same: impl Fn(&str, &str) -> bool,
+    err: impl Fn(String, String) -> Error,
+) -> Result<Option<String>> {
+    match (a, b) {
+        (Some(x), Some(y)) if !same(x, y) => Err(err(format!("{what}: {x}"), y.clone())),
+        (Some(x), _) | (None, Some(x)) => Ok(Some(x.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
 /// The merged `(crs, length_unit)` of two labelled geometries. An undeclared
 /// label matches anything; two declared labels must agree after normalization.
 pub fn check_same(
@@ -67,26 +81,16 @@ pub fn check_same(
     a: (&Option<String>, &Option<String>),
     b: (&Option<String>, &Option<String>),
 ) -> Result<(Option<String>, Option<String>)> {
-    let crs = match (a.0, b.0) {
-        (Some(x), Some(y)) if normalize_crs(x) != normalize_crs(y) => {
-            return Err(Error::CrsMismatch {
-                left: format!("{what}: {x}"),
-                right: y.clone(),
-            });
-        }
-        (Some(x), _) | (None, Some(x)) => Some(x.clone()),
-        (None, None) => None,
-    };
-    let unit = match (a.1, b.1) {
-        (Some(x), Some(y)) if !same_unit(x, y) => {
-            return Err(Error::UnitMismatch {
-                left: format!("{what}: {x}"),
-                right: y.clone(),
-            });
-        }
-        (Some(x), _) | (None, Some(x)) => Some(x.clone()),
-        (None, None) => None,
-    };
+    let crs = merge_label(
+        what,
+        a.0,
+        b.0,
+        |x, y| normalize_crs(x) == normalize_crs(y),
+        |left, right| Error::CrsMismatch { left, right },
+    )?;
+    let unit = merge_label(what, a.1, b.1, same_unit, |left, right| {
+        Error::UnitMismatch { left, right }
+    })?;
     Ok((crs, unit))
 }
 

@@ -4,12 +4,13 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use wireframes_core::predicates::{Sign, orient2d_axis};
 use wireframes_core::topology::Shells;
-use wireframes_core::{Column, EdgeMap, Error, Mesh, Polylines, Result, Table};
+use wireframes_core::{Column, EdgeMap, Error, Mesh, Polylines, Result, Table, vec3};
 
 use crate::hp::{self, Pt};
 use crate::ops::{BooleanOptions, Op, boolean, is_closed_result, solid_result};
 use crate::round::{self, Draft, RoundingReport};
-use crate::triangulate::{Geom, cdt, even_odd};
+use crate::triangulate::{PtGeom, cdt, even_odd};
+use crate::util::{UnionFind, ekey, sort_dedup};
 
 /// A section point: an input vertex on the plane, or the exact crossing of an
 /// edge whose endpoints lie strictly on opposite sides.
@@ -23,11 +24,22 @@ enum Key {
 /// so that a vertex on the plane counts as positive.
 struct Section {
     negative: Vec<bool>,
+    on: Vec<bool>,
     keys: Vec<Key>,
     index: HashMap<Key, u32>,
     /// Per face crossed, the directed segment (inside on its left seen from
     /// the normal side when the face is outward) and the face.
     segs: Vec<(u32, u32, u32)>,
+}
+
+impl Section {
+    fn intern(&mut self, k: Key) -> u32 {
+        let n = self.keys.len() as u32;
+        *self.index.entry(k).or_insert_with(|| {
+            self.keys.push(k);
+            n
+        })
+    }
 }
 
 fn check_plane(origin: [f64; 3], normal: [f64; 3]) -> Result<()> {
@@ -45,7 +57,8 @@ fn crossing_key(negative: &[bool], on: &[bool], u: u32, v: u32) -> Key {
     if on[p as usize] {
         Key::V(p)
     } else {
-        Key::E(u.min(v), u.max(v))
+        let (a, b) = ekey(u, v);
+        Key::E(a, b)
     }
 }
 
@@ -59,6 +72,7 @@ fn section(mesh: &Mesh, origin: [f64; 3], normal: [f64; 3]) -> Section {
     let on: Vec<bool> = sides.iter().map(|s| *s == Sign::Zero).collect();
     let mut sec = Section {
         negative,
+        on,
         keys: vec![],
         index: HashMap::new(),
         segs: vec![],
@@ -73,8 +87,8 @@ fn section(mesh: &Mesh, origin: [f64; 3], normal: [f64; 3]) -> Section {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
             match (neg[k], neg[(k + 1) % 3]) {
-                (false, true) => into = Some(crossing_key(&sec.negative, &on, a, b)),
-                (true, false) => out = Some(crossing_key(&sec.negative, &on, a, b)),
+                (false, true) => into = Some(crossing_key(&sec.negative, &sec.on, a, b)),
+                (true, false) => out = Some(crossing_key(&sec.negative, &sec.on, a, b)),
                 _ => {}
             }
         }
@@ -82,14 +96,7 @@ fn section(mesh: &Mesh, origin: [f64; 3], normal: [f64; 3]) -> Section {
         if i == o {
             continue;
         }
-        let mut id = |k: Key| {
-            let n = sec.keys.len() as u32;
-            *sec.index.entry(k).or_insert_with(|| {
-                sec.keys.push(k);
-                n
-            })
-        };
-        let (a, b) = (id(i), id(o));
+        let (a, b) = (sec.intern(i), sec.intern(o));
         sec.segs.push((a, b, f as u32));
     }
     sec
@@ -104,32 +111,6 @@ fn key_point(mesh: &Mesh, k: Key, origin: [f64; 3], normal: [f64; 3]) -> Pt {
             origin,
             normal,
         ),
-    }
-}
-
-struct CapGeom<'a> {
-    pts: &'a [Pt],
-    drop: usize,
-}
-
-impl Geom for CapGeom<'_> {
-    fn orient(&self, a: u32, b: u32, c: u32) -> Sign {
-        hp::orient2d(
-            &self.pts[a as usize],
-            &self.pts[b as usize],
-            &self.pts[c as usize],
-            self.drop,
-        )
-    }
-
-    fn cmp(&self, a: u32, b: u32) -> Ordering {
-        hp::cmp_proj(&self.pts[a as usize], &self.pts[b as usize], self.drop)
-    }
-
-    fn approx(&self, a: u32) -> [f64; 2] {
-        let (i, j) = wireframes_core::predicates::kept_axes(self.drop);
-        let p = self.pts[a as usize].approx();
-        [p[i], p[j]]
     }
 }
 
@@ -169,8 +150,7 @@ fn shells_of(
     coords: &dyn Fn(u32) -> [f64; 3],
 ) -> Result<(Vec<u32>, Vec<u32>)> {
     let mut ids: Vec<u32> = list.iter().flat_map(|(t, _)| *t).collect();
-    ids.sort_unstable();
-    ids.dedup();
+    sort_dedup(&mut ids);
     let at = |g: u32| ids.binary_search(&g).expect("listed") as u32;
     let m = Mesh::new(
         ids.iter().map(|&g| coords(g)).collect(),
@@ -179,14 +159,7 @@ fn shells_of(
     let edges = EdgeMap::new(&m, None);
     let shells = Shells::new(&m, &edges);
     let tris = m.triangles();
-    let mut parent: Vec<u32> = (0..3 * tris.len() as u32).collect();
-    fn root(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            parent[i as usize] = parent[parent[i as usize] as usize];
-            i = parent[i as usize];
-        }
-        i
-    }
+    let mut parent = UnionFind::new(3 * tris.len());
     let corner = |f: u32, i: u32| {
         3 * f
             + tris[f as usize]
@@ -197,17 +170,11 @@ fn shells_of(
     for id in 0..edges.edges.len() as u32 {
         for [f, g] in shells.links(&edges, id) {
             for i in edges.edges[id as usize] {
-                let (a, b) = (
-                    root(&mut parent, corner(f, i)),
-                    root(&mut parent, corner(g, i)),
-                );
-                parent[a.max(b) as usize] = a.min(b);
+                parent.union(corner(f, i), corner(g, i));
             }
         }
     }
-    let umbrella = (0..3 * tris.len() as u32)
-        .map(|c| root(&mut parent, c))
-        .collect();
+    let umbrella = (0..3 * tris.len() as u32).map(|c| parent.find(c)).collect();
     Ok((shells.of, umbrella))
 }
 
@@ -226,15 +193,11 @@ fn boxed(
     let &[k] = &axes[..] else {
         return Ok(None);
     };
-    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for p in mesh.vertices() {
-        for j in 0..3 {
-            lo[j] = lo[j].min(p[j]);
-            hi[j] = hi[j].max(p[j]);
-        }
-    }
-    let margin = (0..3).map(|j| hi[j] - lo[j]).fold(1.0, f64::max);
-    let (mut lo, mut hi) = (lo.map(|x| x - margin), hi.map(|x| x + margin));
+    let Some(b) = mesh.bounds() else {
+        return Ok(None);
+    };
+    let margin = (0..3).map(|j| b.max[j] - b.min[j]).fold(1.0, f64::max);
+    let (mut lo, mut hi) = (b.min.map(|x| x - margin), b.max.map(|x| x + margin));
     if !(lo[k] < origin[k] && origin[k] < hi[k]) || !mesh.validate(0.0)?.summary.is_solid() {
         return Ok(None);
     }
@@ -243,9 +206,7 @@ fn boxed(
     } else {
         lo[k] = origin[k];
     }
-    let half = wireframes_core::fixtures::box_mesh(lo, hi)
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone());
+    let half = wireframes_core::fixtures::box_mesh(lo, hi).with_meta_from(mesh);
     let op = if side == 0 {
         Op::Intersection
     } else {
@@ -279,36 +240,21 @@ pub fn split_by_plane_report(
     let mut sec = section(mesh, origin, normal);
     let drop = dominant(normal);
     let closed = mesh.is_closed();
-    let on: Vec<bool> = mesh
-        .vertices()
-        .par_iter()
-        .map(|&p| hp::plane_side(p, origin, normal) == Sign::Zero)
-        .collect();
     let roof: Vec<bool> = mesh
         .triangles()
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(f, t)| {
+            let c = mesh.corners(f as u32);
             closed
-                && t.iter().all(|&v| on[v as usize])
-                && Sign::of(orient2d_axis(
-                    mesh.vertices()[t[0] as usize],
-                    mesh.vertices()[t[1] as usize],
-                    mesh.vertices()[t[2] as usize],
-                    drop,
-                )) == Sign::of(normal[drop])
+                && t.iter().all(|&v| sec.on[v as usize])
+                && Sign::of(orient2d_axis(c[0], c[1], c[2], drop)) == Sign::of(normal[drop])
         })
         .collect();
     let mut cap_segs: Vec<[u32; 2]> = sec.segs.iter().map(|s| [s.0, s.1]).collect();
     for (t, _) in mesh.triangles().iter().zip(&roof).filter(|(_, r)| **r) {
         for k in 0..3 {
-            let mut id = |v: u32| {
-                let n = sec.keys.len() as u32;
-                *sec.index.entry(Key::V(v)).or_insert_with(|| {
-                    sec.keys.push(Key::V(v));
-                    n
-                })
-            };
-            cap_segs.push([id(t[k]), id(t[(k + 1) % 3])]);
+            cap_segs.push([sec.intern(Key::V(t[k])), sec.intern(Key::V(t[(k + 1) % 3]))]);
         }
     }
     let mut touch_segs: Vec<[u32; 2]> = vec![];
@@ -316,35 +262,28 @@ pub fn split_by_plane_report(
         let nv = mesh.n_vertices();
         let (mut below, mut above, mut flat) = (vec![false; nv], vec![false; nv], vec![false; nv]);
         for t in mesh.triangles() {
-            let all_on = t.iter().all(|&v| on[v as usize]);
+            let all_on = t.iter().all(|&v| sec.on[v as usize]);
             for &v in t {
                 flat[v as usize] |= all_on;
                 for &w in t {
                     below[v as usize] |= sec.negative[w as usize];
-                    above[v as usize] |= !sec.negative[w as usize] && !on[w as usize];
+                    above[v as usize] |= !sec.negative[w as usize] && !sec.on[w as usize];
                 }
             }
         }
         let touch: Vec<bool> = (0..nv)
-            .map(|v| on[v] && !flat[v] && !(below[v] && above[v]))
+            .map(|v| sec.on[v] && !flat[v] && !(below[v] && above[v]))
             .collect();
-        let mut id = |v: u32| {
-            let n = sec.keys.len() as u32;
-            *sec.index.entry(Key::V(v)).or_insert_with(|| {
-                sec.keys.push(Key::V(v));
-                n
-            })
-        };
         for v in 0..mesh.n_vertices() as u32 {
             if touch[v as usize] {
-                id(v);
+                sec.intern(Key::V(v));
             }
         }
         for t in mesh.triangles() {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
                 if a < b && touch[a as usize] && touch[b as usize] {
-                    touch_segs.push([id(a), id(b)]);
+                    touch_segs.push([sec.intern(Key::V(a)), sec.intern(Key::V(b))]);
                 }
             }
         }
@@ -373,11 +312,11 @@ pub fn split_by_plane_report(
     cap_segs.retain(|s| s[0] != s[1]);
     let mut count: HashMap<(u32, u32), usize> = HashMap::new();
     for s in &cap_segs {
-        *count.entry((s[0].min(s[1]), s[0].max(s[1]))).or_default() += 1;
+        *count.entry(ekey(s[0], s[1])).or_default() += 1;
     }
-    cap_segs.retain(|s| count[&(s[0].min(s[1]), s[0].max(s[1]))] % 2 == 1);
-    cap_segs.sort_unstable_by_key(|s| (s[0].min(s[1]), s[0].max(s[1])));
-    cap_segs.dedup_by_key(|s| (s[0].min(s[1]), s[0].max(s[1])));
+    cap_segs.retain(|s| count[&ekey(s[0], s[1])] % 2 == 1);
+    cap_segs.sort_unstable_by_key(|s| ekey(s[0], s[1]));
+    cap_segs.dedup_by_key(|s| ekey(s[0], s[1]));
     let nv = mesh.n_vertices() as u32;
     let own = |i: u32| snap[i as usize].unwrap_or(nv + i);
     let gid = |k: Key| own(same[sec.index[&k] as usize]);
@@ -408,7 +347,7 @@ pub fn split_by_plane_report(
         for k in 0..3 {
             poly[usize::from(!neg[k])].push(t[k]);
             if neg[k] != neg[(k + 1) % 3] {
-                let x = match crossing_key(&sec.negative, &on, input[k], input[(k + 1) % 3]) {
+                let x = match crossing_key(&sec.negative, &sec.on, input[k], input[(k + 1) % 3]) {
                     Key::V(v) => vmap[v as usize],
                     e => gid(e),
                 };
@@ -438,7 +377,7 @@ pub fn split_by_plane_report(
         let upts: Vec<Pt> = reps.iter().map(|&i| pts[i as usize].clone()).collect();
         let edge = |s: &[u32; 2]| {
             let s = s.map(|i| local[&same[i as usize]]);
-            (s[0].min(s[1]), s[0].max(s[1]))
+            ekey(s[0], s[1])
         };
         let parity: HashSet<(u32, u32)> = cap_segs.iter().map(edge).collect();
         let mut touching: Vec<(u32, u32)> = touch_segs
@@ -446,18 +385,25 @@ pub fn split_by_plane_report(
             .map(edge)
             .filter(|e| e.0 != e.1 && !parity.contains(e))
             .collect();
-        touching.sort_unstable();
-        touching.dedup();
+        sort_dedup(&mut touching);
         let usegs: Vec<[u32; 2]> = cap_segs
             .iter()
             .map(|s| s.map(|i| local[&i]))
             .chain(touching.iter().map(|e| [e.0, e.1]))
             .collect();
-        let mut c =
-            cdt(&CapGeom { pts: &upts, drop }, upts.len() as u32, &usegs).map_err(|e| match e {
-                Error::Kernel { .. } => e,
-                e => Error::invalid(format!("cannot cap the section: {e}")),
-            })?;
+        let mut c = cdt(
+            &PtGeom {
+                pts: &upts,
+                ids: None,
+                drop,
+            },
+            upts.len() as u32,
+            &usegs,
+        )
+        .map_err(|e| match e {
+            Error::Kernel { .. } => e,
+            e => Error::invalid(format!("cannot cap the section: {e}")),
+        })?;
         for e in &touching {
             c.constrained.remove(e);
         }
@@ -485,12 +431,7 @@ pub fn split_by_plane_report(
     let face_normal: Vec<[f64; 3]> = mesh
         .triangles()
         .par_iter()
-        .map(|t| {
-            hp::Plane::new(t.map(|i| mesh.vertices()[i as usize]))
-                .normal_exp()
-                .clone()
-                .map(|x| x.estimate())
-        })
+        .map(|t| hp::Plane::new(t.map(|i| mesh.vertices()[i as usize])).normal_f64())
         .collect();
     let build = |list: &[([u32; 3], Option<u32>)],
                  side: usize,
@@ -502,14 +443,10 @@ pub fn split_by_plane_report(
             shells_of(list, &coords)?
         };
         let groups: Vec<Vec<u32>> = if apart {
-            let mut labels = shell.clone();
-            labels.sort_unstable();
-            labels.dedup();
-            let index: HashMap<u32, usize> =
-                labels.iter().enumerate().map(|(k, &s)| (s, k)).collect();
-            let mut groups = vec![vec![]; labels.len()];
-            for (f, s) in shell.iter().enumerate() {
-                groups[index[s]].push(f as u32);
+            let n = shell.iter().copied().max().map_or(0, |m| m as usize + 1);
+            let mut groups = vec![vec![]; n];
+            for (f, &s) in shell.iter().enumerate() {
+                groups[s as usize].push(f as u32);
             }
             groups
         } else {
@@ -520,17 +457,8 @@ pub fn split_by_plane_report(
         } else {
             normal.map(|x| -x)
         };
-        let mut d = Draft {
-            point: vec![],
-            home: vec![],
-            err: vec![],
-            rows: vec![],
-            triangles: vec![],
-            face_source: vec![],
-            normal: vec![],
-            shells: groups,
-            closed,
-        };
+        let mut d = Draft::new(closed);
+        d.shells = groups;
         let mut map: HashMap<(u32, u32), u32> = HashMap::new();
         for (f, &(t, src)) in list.iter().enumerate() {
             let tri = [0, 1, 2].map(|k| {
@@ -542,17 +470,8 @@ pub fn split_by_plane_report(
                 } else {
                     0
                 };
-                *map.entry((id, part)).or_insert_with(|| {
-                    let home = coords(id);
-                    d.point.push(id);
-                    d.home.push(home);
-                    d.err.push(if id < nv {
-                        [0.0; 3]
-                    } else {
-                        home.map(round::half_ulp)
-                    });
-                    d.rows.push((id < nv).then_some(id));
-                    d.home.len() as u32 - 1
+                d.intern_vertex(&mut map, (id, part), id, || {
+                    (coords(id), id < nv, (id < nv).then_some(id))
                 })
             });
             d.triangles.push(tri);
@@ -566,23 +485,11 @@ pub fn split_by_plane_report(
             .iter()
             .map(|&(m, f)| (m == 0).then_some(f))
             .collect();
-        let m = if r.mesh.triangles.is_empty() {
-            Mesh::empty().with_attributes(
-                mesh.vertex_attributes().take(&[]),
-                mesh.face_attributes().take(&[]),
-            )?
-        } else {
-            Mesh::new(r.mesh.vertices, r.mesh.triangles)?.with_attributes(
-                mesh.vertex_attributes().take_or_null(&r.mesh.vertex_rows),
-                mesh.face_attributes().take_or_null(&frows),
-            )?
-        };
-        Ok((
-            m.with_crs(mesh.crs.clone())
-                .with_length_unit(mesh.length_unit.clone()),
-            r.report,
-            r.certified,
-        ))
+        let m = Mesh::new(r.mesh.vertices, r.mesh.triangles)?.with_attributes(
+            mesh.vertex_attributes().take_or_null(&r.mesh.vertex_rows),
+            mesh.face_attributes().take_or_null(&frows),
+        )?;
+        Ok((m.with_meta_from(mesh), r.report, r.certified))
     };
     let solid =
         |m: &Mesh| -> Result<bool> { Ok(m.is_empty() || m.validate(0.0)?.summary.is_solid()) };
@@ -640,7 +547,7 @@ pub fn slice_by_plane(
         offsets
     };
     let unit = hp::unit_scale(normal);
-    let len = unit.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let len = vec3::norm(unit);
     let ft = mesh.face_attributes();
     let same_attr =
         |f: u32, g: u32| f == g || ft.num_columns() == 0 || ft.take(&[f]) == ft.take(&[g]);
@@ -649,6 +556,12 @@ pub fn slice_by_plane(
     let mut feat_offset = vec![];
     let mut feat_face = vec![];
     for &t in offsets {
+        let mut emit = |line: Vec<[f64; 3]>, is_closed: bool, face: u32| {
+            parts.push(line);
+            closed.push(is_closed);
+            feat_offset.push(t);
+            feat_face.push(face);
+        };
         let o = [0, 1, 2].map(|k| origin[k] + t * unit[k] / len);
         let sec = section(mesh, o, unit);
         let pts: Vec<[f64; 3]> = sec
@@ -676,12 +589,7 @@ pub fn slice_by_plane(
             used[s] = true;
             let first = sec.segs[s].0;
             let mut cur = sec.segs[s].1;
-            let mut ring = false;
-            loop {
-                if cur == first {
-                    ring = true;
-                    break;
-                }
+            while cur != first {
                 let Some(n) = next
                     .get(&cur)
                     .and_then(|l| l.iter().copied().find(|&i| !used[i]))
@@ -692,7 +600,7 @@ pub fn slice_by_plane(
                 chain.push(n);
                 cur = sec.segs[n].1;
             }
-            chains.push((chain, ring));
+            chains.push((chain, cur == first));
         }
         for (mut chain, ring) in chains {
             let face = |i: usize| sec.segs[chain[i]].2;
@@ -704,30 +612,21 @@ pub fn slice_by_plane(
                 let ring_pts: Vec<[f64; 3]> =
                     chain.iter().map(|&i| pts[sec.segs[i].0 as usize]).collect();
                 if ring_pts.len() >= 3 {
-                    parts.push(ring_pts);
-                    closed.push(true);
-                    feat_offset.push(t);
-                    feat_face.push(sec.segs[chain[0]].2);
+                    emit(ring_pts, true, sec.segs[chain[0]].2);
                 }
                 continue;
             }
             if ring && !wrap_break {
-                let b = breaks[0];
-                chain.rotate_left(b);
+                chain.rotate_left(breaks[0]);
             }
             let mut start = 0;
             for i in 1..=chain.len() {
-                let cut =
-                    i == chain.len() || !same_attr(sec.segs[chain[i - 1]].2, sec.segs[chain[i]].2);
-                if cut {
+                if i == chain.len() || !same_attr(sec.segs[chain[i - 1]].2, sec.segs[chain[i]].2) {
                     let run = &chain[start..i];
                     let mut line: Vec<[f64; 3]> =
                         run.iter().map(|&s| pts[sec.segs[s].0 as usize]).collect();
                     line.push(pts[sec.segs[run[run.len() - 1]].1 as usize]);
-                    parts.push(line);
-                    closed.push(false);
-                    feat_offset.push(t);
-                    feat_face.push(sec.segs[run[0]].2);
+                    emit(line, false, sec.segs[run[0]].2);
                     start = i;
                 }
             }
@@ -742,8 +641,7 @@ pub fn slice_by_plane(
     )?;
     Ok(pl
         .with_attributes(attrs)?
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone()))
+        .with_meta(&mesh.crs, &mesh.length_unit))
 }
 
 #[cfg(test)]

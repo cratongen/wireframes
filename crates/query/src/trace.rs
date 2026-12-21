@@ -1,6 +1,6 @@
+use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Error, Result};
 
-use crate::distance::check_finite;
 use crate::ray::{HitKind, Line, Param};
 use crate::{Location, SolidIndex};
 
@@ -35,7 +35,7 @@ fn check(trace: &Trace) -> Result<()> {
             "trace needs at least 2 vertices: it has {n}"
         )));
     }
-    check_finite("xyz", &trace.xyz)?;
+    check_finite(&trace.xyz, "xyz")?;
     if let Some(i) = trace.depth.iter().position(|d| !d.is_finite()) {
         return Err(Error::invalid(format!(
             "depth must be finite: depth {i} is {}",

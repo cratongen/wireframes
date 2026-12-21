@@ -1,8 +1,34 @@
-use crate::Mesh;
-use crate::exact::{ImplicitPoint, orient2d_i, orient3d_i};
+use rayon::prelude::*;
+
+use crate::exact::{self, Expansion, ImplicitPoint, V3, orient2d_i, orient3d_i};
 use crate::intersect::point_in_triangle;
 use crate::predicates::{Sign, orient2d, projection_axis, side_of_plane};
-use crate::{Error, Result};
+use crate::tolerance::key3;
+use crate::{Aabb, Error, Mesh, Result};
+
+/// Disjoint-set union over `0..n`, merging larger roots into smaller ones.
+#[derive(Clone, Debug)]
+pub struct UnionFind(Vec<u32>);
+
+impl UnionFind {
+    pub fn new(n: usize) -> Self {
+        UnionFind((0..n as u32).collect())
+    }
+
+    pub fn find(&mut self, mut i: u32) -> u32 {
+        while self.0[i as usize] != i {
+            let p = self.0[i as usize];
+            self.0[i as usize] = self.0[p as usize];
+            i = self.0[i as usize];
+        }
+        i
+    }
+
+    pub fn union(&mut self, a: u32, b: u32) {
+        let (a, b) = (self.find(a), self.find(b));
+        self.0[a.max(b) as usize] = a.min(b);
+    }
+}
 
 /// Undirected edges of a mesh with face and vertex incidence in CSR form.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,10 +62,14 @@ impl EdgeMap {
         let tris = mesh.triangles();
         let used = |f: usize| skip.is_none_or(|s| !s[f]);
         let mut keyed: Vec<([u32; 2], u32, u8)> = vec![];
+        let mut vpairs: Vec<(u32, u32)> = vec![];
         for (f, t) in tris.iter().enumerate().filter(|(f, _)| used(*f)) {
             for e in 0..3 {
                 let (a, b) = (t[e], t[(e + 1) % 3]);
                 keyed.push(([a.min(b), a.max(b)], f as u32, e as u8));
+                if !t[..e].contains(&a) {
+                    vpairs.push((a, f as u32));
+                }
             }
         }
         keyed.sort_unstable();
@@ -57,16 +87,6 @@ impl EdgeMap {
             }
         }
         let (edge_face_offsets, edge_faces) = csr(edges.len(), &mut pairs);
-        let mut vpairs: Vec<(u32, u32)> = vec![];
-        for (f, t) in tris.iter().enumerate().filter(|(f, _)| used(*f)) {
-            let mut seen: Vec<u32> = vec![];
-            for &v in t {
-                if !seen.contains(&v) {
-                    seen.push(v);
-                    vpairs.push((v, f as u32));
-                }
-            }
-        }
         let (vertex_face_offsets, vertex_faces) = csr(mesh.n_vertices(), &mut vpairs);
         EdgeMap {
             edges,
@@ -100,6 +120,72 @@ impl EdgeMap {
             .filter(|&e| self.faces_of_edge(e).len() > 2)
             .collect()
     }
+
+    /// Local edge index (`0..3`) of undirected edge `e` in face `f`.
+    pub fn local_edge(&self, f: u32, e: u32) -> u8 {
+        self.face_edges[f as usize]
+            .iter()
+            .position(|&id| id == e)
+            .expect("face holds edge") as u8
+    }
+
+    /// Whether face `f` traverses undirected edge `e` from its smaller to its
+    /// larger vertex index.
+    pub fn is_forward(&self, mesh: &Mesh, f: u32, e: u32) -> bool {
+        let t = mesh.triangles()[f as usize];
+        let k = self.local_edge(f, e) as usize;
+        t[k] < t[(k + 1) % 3]
+    }
+
+    /// Boundary loops in face direction and whether each is fillable (closed,
+    /// at least 3 vertices, and no vertex with two outgoing boundary half-edges).
+    pub fn boundary_loops(&self, mesh: &Mesh) -> Vec<(Vec<u32>, bool)> {
+        let mut boundary: Vec<u32> = (0..self.edges.len() as u32)
+            .filter_map(|e| match *self.faces_of_edge(e) {
+                [f] => Some(3 * f + self.local_edge(f, e) as u32),
+                _ => None,
+            })
+            .collect();
+        boundary.sort_unstable();
+        trace_boundary_loops(mesh, &boundary)
+    }
+}
+
+/// Traces sorted boundary half-edges `h = 3 * f + e` into vertex loops,
+/// returning `(vertices, fillable)` for each loop.
+fn trace_boundary_loops(mesh: &Mesh, boundary: &[u32]) -> Vec<(Vec<u32>, bool)> {
+    let tris = mesh.triangles();
+    let origin = |h: u32| tris[(h / 3) as usize][(h % 3) as usize];
+    let target = |h: u32| tris[(h / 3) as usize][((h % 3 + 1) % 3) as usize];
+    let mut leaving: Vec<(u32, u32)> = boundary.iter().map(|&h| (origin(h), h)).collect();
+    leaving.sort_unstable();
+    let from_v = |v: u32| {
+        let s = leaving.partition_point(|&(o, _)| o < v);
+        let e = s + leaving[s..].iter().take_while(|&&(o, _)| o == v).count();
+        &leaving[s..e]
+    };
+    let mut used = vec![false; 3 * tris.len()];
+    let mut loops = vec![];
+    for &start in boundary {
+        if used[start as usize] {
+            continue;
+        }
+        let first = origin(start);
+        let mut ring = vec![];
+        let mut h = start;
+        let closed = loop {
+            used[h as usize] = true;
+            ring.push(origin(h));
+            let v = target(h);
+            match from_v(v).iter().find(|&&(_, g)| !used[g as usize]) {
+                Some(&(_, g)) => h = g,
+                None => break v == first,
+            }
+        };
+        let fillable = closed && ring.len() >= 3 && ring.iter().all(|&v| from_v(v).len() == 1);
+        loops.push((ring, fillable));
+    }
+    loops
 }
 
 /// Twin half-edges: half-edge `h = 3 * f + e` runs from corner `e` to `(e + 1) % 3`
@@ -156,10 +242,6 @@ impl HalfEdges {
         mesh.triangles()[(h / 3) as usize][(h % 3) as usize]
     }
 
-    fn target(&self, mesh: &Mesh, h: u32) -> u32 {
-        self.origin(mesh, Self::next(h))
-    }
-
     /// Vertex loops of boundary half-edges. Each loop starts at the smallest
     /// unused boundary half-edge and continues with the smallest unused one
     /// leaving the current vertex; a chain with no way on is returned open.
@@ -167,36 +249,10 @@ impl HalfEdges {
         let boundary: Vec<u32> = (0..self.twin.len() as u32)
             .filter(|&h| self.twin[h as usize] == u32::MAX)
             .collect();
-        let mut leaving: Vec<(u32, u32)> = boundary
-            .iter()
-            .map(|&h| (self.origin(mesh, h), h))
-            .collect();
-        leaving.sort_unstable();
-        let mut used = vec![false; self.twin.len()];
-        let mut loops = vec![];
-        for &start in &boundary {
-            if used[start as usize] {
-                continue;
-            }
-            let mut ring = vec![];
-            let mut h = start;
-            loop {
-                used[h as usize] = true;
-                ring.push(self.origin(mesh, h));
-                let v = self.target(mesh, h);
-                let from = leaving.partition_point(|&(o, _)| o < v);
-                match leaving[from..]
-                    .iter()
-                    .take_while(|&&(o, _)| o == v)
-                    .find(|&&(_, g)| !used[g as usize])
-                {
-                    Some(&(_, g)) => h = g,
-                    None => break,
-                }
-            }
-            loops.push(ring);
-        }
-        loops
+        trace_boundary_loops(mesh, &boundary)
+            .into_iter()
+            .map(|(ring, _)| ring)
+            .collect()
     }
 
     /// Edge-connected component label per face, numbered by first face.
@@ -267,11 +323,9 @@ pub fn radial_pairs(
     }
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| {
-        half[a].cmp(&half[b]).then_with(|| match turn(a, b) {
-            Sign::Positive => std::cmp::Ordering::Less,
-            Sign::Negative => std::cmp::Ordering::Greater,
-            Sign::Zero => a.cmp(&b),
-        })
+        half[a]
+            .cmp(&half[b])
+            .then_with(|| turn(a, b).flip().to_ordering().then(a.cmp(&b)))
     });
     if order
         .windows(2)
@@ -295,15 +349,14 @@ pub fn radial_pairs(
 /// corner exactly at `p`, another at `q` and a third off their line bounds no
 /// wedge, so the edge is [`Radial::Unbalanced`].
 pub fn radial_pairs_at(mesh: &Mesh, faces: &[u32], p: [f64; 3], q: [f64; 3]) -> Radial {
-    let key = |x: [f64; 3]| x.map(|c| crate::tolerance::canonical(c).to_bits());
-    let (kp, kq) = (key(p), key(q));
+    let (kp, kq) = (key3(p), key3(q));
     let o = |r: [f64; 3], k: usize| Sign::of(crate::predicates::orient2d_axis(p, q, r, k));
     let mut forward = vec![];
     let mut third = vec![];
     let mut axis = vec![];
     for &f in faces {
         let c = mesh.corners(f);
-        let at = |k: [u64; 3]| (0..3).find(|&i| key(c[i]) == k);
+        let at = |k: [u64; 3]| (0..3).find(|&i| key3(c[i]) == k);
         let (Some(i), Some(j)) = (at(kp), at(kq)) else {
             return Radial::Unbalanced;
         };
@@ -341,57 +394,35 @@ pub struct Shells {
 impl Shells {
     pub fn new(mesh: &Mesh, edges: &EdgeMap) -> Shells {
         let n = mesh.n_faces();
-        let mut parent: Vec<u32> = (0..n as u32).collect();
-        fn root(parent: &mut [u32], mut i: u32) -> u32 {
-            while parent[i as usize] != i {
-                parent[i as usize] = parent[parent[i as usize] as usize];
-                i = parent[i as usize];
-            }
-            i
-        }
-        let join = |parent: &mut [u32], a: u32, b: u32| {
-            let (a, b) = (root(parent, a), root(parent, b));
-            parent[a.max(b) as usize] = a.min(b);
-        };
+        let mut uf = UnionFind::new(n);
         let mut paired = std::collections::HashMap::new();
-        let mut non_manifold = vec![];
+        let (mut non_manifold, mut contacts) = (vec![], vec![]);
         for id in 0..edges.edges.len() as u32 {
             let fs = edges.faces_of_edge(id);
-            if fs.len() <= 2 {
-                for &g in &fs[1..] {
-                    join(&mut parent, fs[0], g);
-                }
-                continue;
-            }
-            let [a, b] = edges.edges[id as usize].map(|i| mesh.vertices()[i as usize]);
-            match radial_pairs_at(mesh, fs, a, b) {
-                Radial::Paired(pairs) => {
+            if fs.len() > 2 {
+                let [a, b] = edges.edges[id as usize].map(|i| mesh.vertices()[i as usize]);
+                if let Radial::Paired(pairs) = radial_pairs_at(mesh, fs, a, b) {
                     let pairs: Vec<[u32; 2]> = pairs.iter().map(|p| p.map(|k| fs[k])).collect();
-                    for p in &pairs {
-                        join(&mut parent, p[0], p[1]);
+                    for &[x, y] in &pairs {
+                        uf.union(x, y);
                     }
                     paired.insert(id, pairs);
+                    contacts.push(id);
+                    continue;
                 }
-                _ => {
-                    for &g in &fs[1..] {
-                        join(&mut parent, fs[0], g);
-                    }
-                    non_manifold.push(id);
-                }
+                non_manifold.push(id);
+            }
+            for &g in fs.iter().skip(1) {
+                uf.union(fs[0], g);
             }
         }
-        let mut contacts: Vec<u32> = paired.keys().copied().collect();
-        contacts.sort_unstable();
-        non_manifold.sort_unstable();
         let mut of = vec![u32::MAX; n];
         let mut label: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         for f in 0..n {
-            if edges.face_edges[f][0] == u32::MAX {
-                continue;
+            if edges.face_edges[f][0] != u32::MAX {
+                let next = label.len() as u32;
+                of[f] = *label.entry(uf.find(f as u32)).or_insert(next);
             }
-            let r = root(&mut parent, f as u32);
-            let next = label.len() as u32;
-            of[f] = *label.entry(r).or_insert(next);
         }
         Shells {
             of,
@@ -400,6 +431,27 @@ impl Shells {
             contacts,
             paired,
         }
+    }
+
+    /// Whether each shell is closed and consistently wound (no boundary edges,
+    /// no unpaired non-manifold edges, and no two-face edges with matching
+    /// direction).
+    pub fn closed_oriented(&self, mesh: &Mesh, edges: &EdgeMap) -> Vec<bool> {
+        let mut closed = vec![true; self.count];
+        for id in 0..edges.edges.len() as u32 {
+            let fs = edges.faces_of_edge(id);
+            let bad = match *fs {
+                [_] => true,
+                [a, b] => edges.is_forward(mesh, a, id) == edges.is_forward(mesh, b, id),
+                _ => self.non_manifold.binary_search(&id).is_ok(),
+            };
+            if bad {
+                for &f in fs {
+                    closed[self.of[f as usize] as usize] = false;
+                }
+            }
+        }
+        closed
     }
 
     /// Face pairs joined across edge `id`: both faces of a two-face edge, the
@@ -413,14 +465,18 @@ impl Shells {
     }
 }
 
+fn perturb_tie(a: [f64; 2], b: [f64; 2]) -> Sign {
+    match Sign::of(a[1] - b[1]) {
+        Sign::Zero => Sign::of(b[0] - a[0]),
+        s => s,
+    }
+}
+
 /// Sign of `orient2d(a, b, p)` with `p` moved to `p + (e, e^2)` for an
 /// infinitesimal `e > 0`, so it is never zero when `a != b`.
-fn perturbed_orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Sign {
+pub fn perturbed_orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Sign {
     match Sign::of(orient2d(a, b, p)) {
-        Sign::Zero => match Sign::of(a[1] - b[1]) {
-            Sign::Zero => Sign::of(b[0] - a[0]),
-            s => s,
-        },
+        Sign::Zero => perturb_tie(a, b),
         s => s,
     }
 }
@@ -456,14 +512,37 @@ pub fn ray_crosses(c: [[f64; 3]; 3], p: [f64; 3]) -> bool {
     side_of_plane(p, c[0], c[1], c[2]) == s.flip()
 }
 
+/// [`ray_crosses`] for the exact homogeneous point `x / w` with `w > 0`, using
+/// the same plan perturbation. The point must not lie on the closed face.
+pub fn ray_crosses_h(c: [[f64; 3]; 3], x: &V3, w: &Expansion) -> bool {
+    let plan = c.map(|v| [v[0], v[1]]);
+    let s = Sign::of(orient2d(plan[0], plan[1], plan[2]));
+    if s == Sign::Zero {
+        return false;
+    }
+    let side = |a: [f64; 2], b: [f64; 2]| {
+        let o = Expansion::diff_f64(b[0], a[0])
+            .product(&x[1].diff(&w.scale(a[1])))
+            .diff(&Expansion::diff_f64(b[1], a[1]).product(&x[0].diff(&w.scale(a[0]))));
+        match o.sign() {
+            Sign::Zero => perturb_tie(a, b),
+            t => t,
+        }
+    };
+    if (0..3).any(|i| side(plan[i], plan[(i + 1) % 3]) != s) {
+        return false;
+    }
+    let below = [0, 1, 2].map(|k| w.scale(c[0][k]).diff(&x[k]));
+    exact::dot(&exact::normal(c[0], c[1], c[2]), &below).sign() == s
+}
+
 /// [`locate_point`] for an exact implicit point, with the same ray and
 /// perturbation.
 pub fn locate_implicit(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: &ImplicitPoint) -> i8 {
     let x = ImplicitPoint::Explicit;
     let corners = |t: &[u32; 3]| t.map(|i| vertices[i as usize]);
-    let side = |c: [[f64; 3]; 3]| orient3d_i(p, c[1], c[2], c[0]);
     let on = |c: [[f64; 3]; 3]| {
-        side(c) == Sign::Zero
+        orient3d_i(p, c[1], c[2], c[0]) == Sign::Zero
             && projection_axis(c).is_some_and(|k| {
                 let s = orient2d_i(&x(c[0]), &x(c[1]), &x(c[2]), k);
                 (0..3).all(|i| orient2d_i(&x(c[i]), &x(c[(i + 1) % 3]), p, k) != s.flip())
@@ -472,18 +551,14 @@ pub fn locate_implicit(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: &ImplicitPo
     if faces.iter().any(|t| on(corners(t))) {
         return 0;
     }
-    let crosses = |c: [[f64; 3]; 3]| {
-        let s = orient2d_i(&x(c[0]), &x(c[1]), &x(c[2]), 2);
-        let plan = |a: [f64; 3], b: [f64; 3]| match orient2d_i(&x(a), &x(b), p, 2) {
-            Sign::Zero => match Sign::of(a[1] - b[1]) {
-                Sign::Zero => Sign::of(b[0] - a[0]),
-                t => t,
-            },
-            t => t,
-        };
-        s != Sign::Zero && (0..3).all(|i| plan(c[i], c[(i + 1) % 3]) == s) && side(c) == s.flip()
-    };
-    if faces.iter().filter(|t| crosses(corners(t))).count() % 2 == 1 {
+    let (hp, hw) = p.pos_homogeneous();
+    if faces
+        .iter()
+        .filter(|t| ray_crosses_h(corners(t), &hp, &hw))
+        .count()
+        % 2
+        == 1
+    {
         -1
     } else {
         1
@@ -527,6 +602,32 @@ pub fn shell_location(vertices: &[[f64; 3]], inner: &[[u32; 3]], outer: &[[u32; 
         .filter_map(|(a, b)| inside_segment(v(a), v(b)))
         .map(|p| locate_implicit(vertices, outer, &p))
         .find(|&l| l != 0)
+}
+
+/// For each closed shell in `shells`, how many other shells in `shells`
+/// strictly contain it.
+pub fn shell_depths(vertices: &[[f64; 3]], shells: &[Vec<[u32; 3]>]) -> Vec<usize> {
+    let boxes: Vec<Aabb> = shells
+        .iter()
+        .map(|faces| {
+            faces.iter().flatten().fold(Aabb::empty(), |b, &i| {
+                let p = vertices[i as usize];
+                b.union(&Aabb { min: p, max: p })
+            })
+        })
+        .collect();
+    (0..shells.len())
+        .into_par_iter()
+        .map(|s| {
+            (0..shells.len())
+                .filter(|&t| {
+                    t != s
+                        && boxes[t].contains_box(&boxes[s])
+                        && shell_location(vertices, &shells[s], &shells[t]) == Some(-1)
+                })
+                .count()
+        })
+        .collect()
 }
 
 #[cfg(test)]

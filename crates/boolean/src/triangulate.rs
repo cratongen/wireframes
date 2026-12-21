@@ -10,8 +10,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use wireframes_core::predicates::{Sign, incircle, orient2d};
+use wireframes_core::predicates::{Sign, incircle, kept_axes, orient2d};
 use wireframes_core::{Error, Result};
+
+use crate::hp::{self, Pt};
+use crate::util::ekey;
+#[cfg(test)]
+use crate::util::ekey as key;
 
 pub(crate) trait Geom {
     /// Counter-clockwise orientation of points `a, b, c`.
@@ -22,13 +27,38 @@ pub(crate) trait Geom {
     fn approx(&self, a: u32) -> [f64; 2];
 }
 
+pub(crate) struct PtGeom<'a> {
+    pub pts: &'a [Pt],
+    pub ids: Option<&'a [u32]>,
+    pub drop: usize,
+}
+
+impl PtGeom<'_> {
+    fn pt(&self, i: u32) -> &Pt {
+        let idx = self.ids.map_or(i, |ids| ids[i as usize]);
+        &self.pts[idx as usize]
+    }
+}
+
+impl Geom for PtGeom<'_> {
+    fn orient(&self, a: u32, b: u32, c: u32) -> Sign {
+        hp::orient2d(self.pt(a), self.pt(b), self.pt(c), self.drop)
+    }
+
+    fn cmp(&self, a: u32, b: u32) -> Ordering {
+        hp::cmp_proj(self.pt(a), self.pt(b), self.drop)
+    }
+
+    fn approx(&self, a: u32) -> [f64; 2] {
+        let (i, j) = kept_axes(self.drop);
+        let p = self.pt(a).approx();
+        [p[i], p[j]]
+    }
+}
+
 pub(crate) struct Cdt {
     pub tris: Vec<[u32; 3]>,
     pub constrained: HashSet<(u32, u32)>,
-}
-
-fn key(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 struct Tm {
@@ -166,17 +196,13 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
     }
     let line = &order[..k];
     let p = order[k];
-    let mut hull: Vec<u32>;
-    if g.orient(line[0], line[k - 1], p) == Sign::Positive {
-        for w in line.windows(2) {
-            tm.add([w[0], w[1], p]);
-        }
-        hull = line.to_vec();
+    let mut hull: Vec<u32> = if g.orient(line[0], line[k - 1], p) == Sign::Positive {
+        line.to_vec()
     } else {
-        for w in line.windows(2) {
-            tm.add([w[1], w[0], p]);
-        }
-        hull = line.iter().rev().copied().collect();
+        line.iter().rev().copied().collect()
+    };
+    for w in hull.windows(2) {
+        tm.add([w[0], w[1], p]);
     }
     hull.push(p);
     for &p in &order[k + 1..] {
@@ -194,15 +220,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
             c += 1;
         }
         let e = (s + c) % m;
-        let mut next = Vec::with_capacity(m - c + 2);
-        let mut i = e;
-        loop {
-            next.push(hull[i]);
-            if i == s {
-                break;
-            }
-            i = (i + 1) % m;
-        }
+        let mut next: Vec<u32> = (0..=m - c).map(|k| hull[(e + k) % m]).collect();
         next.push(p);
         hull = next;
     }
@@ -213,31 +231,27 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
             continue;
         }
         if tm.with_edge(a, b).is_some() || tm.with_edge(b, a).is_some() {
-            constrained.insert(key(a, b));
+            constrained.insert(ekey(a, b));
             continue;
         }
         let toward = |x: u32| g.cmp(a, x) == g.cmp(a, b);
-        let mut start = None;
-        for id in tm.star(a) {
+        let start = tm.star(a).into_iter().find_map(|id| {
             let [_, x, y] = tm.rot(id, a);
             let (ox, oy) = (g.orient(a, x, b), g.orient(a, y, b));
             if ox == Sign::Zero && toward(x) {
-                start = Some(Err(x));
-                break;
+                Some(Err(x))
+            } else if oy == Sign::Zero && toward(y) {
+                Some(Err(y))
+            } else if ox == Sign::Positive && oy == Sign::Negative {
+                Some(Ok((id, x, y)))
+            } else {
+                None
             }
-            if oy == Sign::Zero && toward(y) {
-                start = Some(Err(y));
-                break;
-            }
-            if ox == Sign::Positive && oy == Sign::Negative {
-                start = Some(Ok((id, x, y)));
-                break;
-            }
-        }
+        });
         let (t0, mut r, mut l) = match start {
             None => return Err(Error::kernel("constraint leaves the hull")),
             Some(Err(mid)) => {
-                constrained.insert(key(a, mid));
+                constrained.insert(ekey(a, mid));
                 stack.push([mid, b]);
                 continue;
             }
@@ -246,7 +260,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
         let mut removed = vec![t0];
         let (mut left, mut right) = (vec![l], vec![r]);
         let end = loop {
-            if constrained.contains(&key(r, l)) {
+            if constrained.contains(&ekey(r, l)) {
                 return Err(Error::invalid("constraints cross"));
             }
             let t = tm
@@ -279,7 +293,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
         for t in ear_clip(g, &lp)?.into_iter().chain(ear_clip(g, &rp)?) {
             tm.add(t);
         }
-        constrained.insert(key(a, end));
+        constrained.insert(ekey(a, end));
         if end != b {
             stack.push([end, b]);
         }
@@ -287,7 +301,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
     let mut stack: Vec<(u32, u32)> = tm.e.keys().filter(|(a, b)| a < b).copied().collect();
     stack.sort_unstable();
     while let Some((a, b)) = stack.pop() {
-        if constrained.contains(&key(a, b)) {
+        if constrained.contains(&ekey(a, b)) {
             continue;
         }
         let (Some(t1), Some(t2)) = (tm.with_edge(a, b), tm.with_edge(b, a)) else {
@@ -311,7 +325,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
         tm.kill(t2);
         tm.add([a, d, c]);
         tm.add([d, b, c]);
-        stack.extend([key(a, d), key(d, b), key(b, c), key(c, a)]);
+        stack.extend([ekey(a, d), ekey(d, b), ekey(b, c), ekey(c, a)]);
     }
     let tris =
         tm.t.iter()
@@ -336,7 +350,7 @@ pub(crate) fn even_odd(c: &Cdt) -> Vec<[u32; 3]> {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
             if !e.contains_key(&(b, a)) && depth[i] == u8::MAX {
-                depth[i] = c.constrained.contains(&key(a, b)) as u8;
+                depth[i] = c.constrained.contains(&ekey(a, b)) as u8;
                 queue.push_back(i);
             }
         }
@@ -348,7 +362,7 @@ pub(crate) fn even_odd(c: &Cdt) -> Vec<[u32; 3]> {
             if let Some(&j) = e.get(&(b, a))
                 && depth[j] == u8::MAX
             {
-                depth[j] = depth[i] ^ c.constrained.contains(&key(a, b)) as u8;
+                depth[j] = depth[i] ^ c.constrained.contains(&ekey(a, b)) as u8;
                 queue.push_back(j);
             }
         }

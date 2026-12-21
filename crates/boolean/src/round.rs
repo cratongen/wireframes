@@ -6,10 +6,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use wireframes_core::exact::{Expansion, shell_volume_sign};
-use wireframes_core::predicates::{Sign, collinear3, kept_axes, orient2d_axis, orient3d};
+use wireframes_core::exact::{self, Expansion, V3, shell_volume_sign};
+use wireframes_core::predicates::{Sign, collinear3, orient2d_axis, orient3d, projection_axis};
 use wireframes_core::topology::Shells;
-use wireframes_core::{EdgeMap, Error, Mesh, Result};
+use wireframes_core::{
+    Aabb, EdgeMap, Error, Mesh, MeshProblem, MeshProblemKind, MeshReport, Result, vec3,
+};
+
+use crate::util::{compact_verts, coord_key, edge_components, ekey, has_dup, rot_min, sort_dedup};
 
 /// What rounding the exact result to `f64` did, and the bounds it proves.
 ///
@@ -70,6 +74,41 @@ pub(crate) struct Draft {
     pub closed: bool,
 }
 
+impl Draft {
+    pub(crate) fn new(closed: bool) -> Self {
+        Self {
+            point: vec![],
+            home: vec![],
+            err: vec![],
+            rows: vec![],
+            triangles: vec![],
+            face_source: vec![],
+            normal: vec![],
+            shells: vec![],
+            closed,
+        }
+    }
+
+    pub(crate) fn intern_vertex(
+        &mut self,
+        map: &mut HashMap<(u32, u32), u32>,
+        key: (u32, u32),
+        point: u32,
+        init: impl FnOnce() -> ([f64; 3], bool, Option<u32>),
+    ) -> u32 {
+        *map.entry(key).or_insert_with(|| {
+            let (home, exact, row) = init();
+            self.point.push(point);
+            self.home.push(home);
+            self.err
+                .push(if exact { [0.0; 3] } else { home.map(half_ulp) });
+            self.rows.push(row);
+            self.home.len() as u32 - 1
+        })
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Assembled {
     pub vertices: Vec<[f64; 3]>,
     pub triangles: Vec<[u32; 3]>,
@@ -93,28 +132,15 @@ pub(crate) fn up(x: f64) -> f64 {
     (x * (1.0 + 64.0 * f64::EPSILON)).next_up()
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-pub(crate) fn norm(a: [f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
-}
-
 /// Upper bound on the volume of `t + B(r)` for a triangle `t`, by Steiner's
 /// formula `2 A r + (pi / 2) P r^2 + (4 / 3) pi r^3`.
 pub(crate) fn tube(t: [[f64; 3]; 3], r: f64) -> f64 {
     if r == 0.0 {
         return 0.0;
     }
-    let (u, v) = (sub(t[1], t[0]), sub(t[2], t[0]));
-    let c = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ];
-    let area = up(norm(c) / 2.0);
-    let perim = up(norm(u) + norm(v) + norm(sub(t[2], t[1])));
+    let (u, v) = (vec3::sub(t[1], t[0]), vec3::sub(t[2], t[0]));
+    let area = up(vec3::norm(vec3::cross(u, v)) / 2.0);
+    let perim = up(vec3::norm(u) + vec3::norm(v) + vec3::dist(t[2], t[1]));
     let pi = std::f64::consts::PI;
     up(2.0 * area * r + pi / 2.0 * perim * r * r + 4.0 / 3.0 * pi * r * r * r)
 }
@@ -122,32 +148,21 @@ pub(crate) fn tube(t: [[f64; 3]; 3], r: f64) -> f64 {
 /// `a . (b x c)` exactly: six times the signed volume of the tetrahedron on
 /// the origin and the face `a b c`.
 fn det(t: [[f64; 3]; 3]) -> Expansion {
-    let [a, b, c] = t;
-    (0..3).fold(Expansion::zero(), |acc, k| {
-        let (i, j) = kept_axes(k);
-        acc.sum(
-            &Expansion::from_f64(b[i])
-                .scale(c[j])
-                .diff(&Expansion::from_f64(b[j]).scale(c[i]))
-                .scale(a[k]),
-        )
-    })
+    exact::dot(
+        &exact::ex(t[0]),
+        &exact::cross(&exact::ex(t[1]), &exact::ex(t[2])),
+    )
 }
 
 /// `|vol(after) - vol(before)|`, rounded up, from the faces that differ.
 pub(crate) fn volume_change(before: &[[[f64; 3]; 3]], after: &[[[f64; 3]; 3]]) -> f64 {
-    let key = |t: &[[f64; 3]; 3]| {
-        let b = t.map(|p| p.map(|x| (x + 0.0).to_bits()));
-        let k = (0..3).min_by_key(|&k| b[k]).expect("three corners");
-        [b[k], b[(k + 1) % 3], b[(k + 2) % 3]]
-    };
     let mut count: HashMap<[[u64; 3]; 3], (i64, [[f64; 3]; 3])> = HashMap::new();
     for (t, s) in before
         .iter()
         .map(|t| (t, -1))
         .chain(after.iter().map(|t| (t, 1)))
     {
-        count.entry(key(t)).or_insert((0, *t)).0 += s;
+        count.entry(rot_min(t.map(coord_key))).or_insert((0, *t)).0 += s;
     }
     let mut diff: Vec<_> = count.into_values().filter(|(n, _)| *n != 0).collect();
     diff.sort_by(|a, b| {
@@ -162,14 +177,224 @@ pub(crate) fn volume_change(before: &[[[f64; 3]; 3]], after: &[[[f64; 3]; 3]]) -
 
 /// Sign of `n . ((b - a) x (c - a))`, exact on the given `f64` values.
 pub(crate) fn facing(c: [[f64; 3]; 3], n: [f64; 3]) -> Sign {
-    let u = [0, 1, 2].map(|k| Expansion::diff_f64(c[1][k], c[0][k]));
-    let v = [0, 1, 2].map(|k| Expansion::diff_f64(c[2][k], c[0][k]));
+    exact::dot_f(&exact::normal(c[0], c[1], c[2]), n).sign()
+}
+
+fn resolve_rep(to: &[u32], mut i: u32) -> u32 {
+    while to[i as usize] != i {
+        i = to[i as usize];
+    }
+    i
+}
+
+fn grow_span(sk: [f64; 3], sg: [f64; 3], vk: [f64; 3], vg: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|a| up(sk[a].max(sg[a] + (vg[a] - vk[a]).abs())))
+}
+
+fn third_corner(t: [u32; 3], a: u32, b: u32) -> u32 {
+    t.into_iter()
+        .find(|&x| x != a && x != b)
+        .expect("third corner")
+}
+
+fn opp_vertex(t: [u32; 3], a: u32) -> u32 {
+    let k = (0..3).find(|&k| t[k] == a).expect("runs the edge");
+    t[(k + 2) % 3]
+}
+
+fn max_move_dist(dst: &mut [f64; 3], at: [f64; 3], home: [f64; 3], err: [f64; 3]) {
+    for k in 0..3 {
+        dst[k] = dst[k].max(up((at[k] - home[k]).abs() + err[k]));
+    }
+}
+
+fn problem_faces<'a>(p: &'a MeshProblem, ids: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+    [p.face, p.other]
+        .into_iter()
+        .flatten()
+        .map(|f| ids[f as usize])
+}
+
+fn compact_assembled(
+    v: &[[f64; 3]],
+    rows: &[Option<u32>],
+    tris: &[[u32; 3]],
+    src: &[(u8, u32)],
+    nrm: &[[f64; 3]],
+    faces: &[usize],
+) -> (Assembled, Vec<u32>, Vec<Option<u32>>) {
+    let (kept, triangles, new_id) = compact_verts(v.len(), faces.iter().map(|&f| tris[f]));
+    let out = Assembled {
+        vertices: kept.iter().map(|&i| v[i as usize]).collect(),
+        triangles,
+        vertex_rows: kept.iter().map(|&i| rows[i as usize]).collect(),
+        face_source: faces.iter().map(|&f| src[f]).collect(),
+        normal: if nrm.is_empty() {
+            vec![]
+        } else {
+            faces.iter().map(|&f| nrm[f]).collect()
+        },
+    };
+    (out, kept, new_id)
+}
+
+/// Axis with largest coordinate spread across `pts`, breaking ties toward the
+/// larger axis.
+fn spread_axis(pts: impl Iterator<Item = [f64; 3]> + Clone) -> usize {
     (0..3)
-        .fold(Expansion::zero(), |acc, k| {
-            let (i, j) = kept_axes(k);
-            acc.sum(&u[i].product(&v[j]).diff(&u[j].product(&v[i])).scale(n[k]))
+        .max_by(|&a, &b| {
+            let spread = |k: usize| {
+                pts.clone().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
+                    - pts.clone().map(|p| p[k]).fold(f64::INFINITY, f64::min)
+            };
+            spread(a).total_cmp(&spread(b))
         })
-        .sign()
+        .expect("three axes")
+}
+
+/// Corner indices `[0, 1, 2]` of `c` ordered along its widest-spread axis.
+fn order_along_spread(c: [[f64; 3]; 3]) -> [usize; 3] {
+    let axis = spread_axis(c.into_iter());
+    let mut by = [0, 1, 2];
+    by.sort_by(|&a, &b| c[a][axis].total_cmp(&c[b][axis]));
+    by
+}
+
+/// Volume of `faces` when it does not exceed the sum of `tube(c, 2 * r)` over
+/// its faces, `r` the largest vertex radius on each face.
+pub(crate) fn shell_within_tube(
+    v: &[[f64; 3]],
+    faces: &[[u32; 3]],
+    radius: impl Fn(u32) -> f64,
+) -> Option<f64> {
+    let corners: Vec<[[f64; 3]; 3]> = faces.iter().map(|t| t.map(|i| v[i as usize])).collect();
+    let vol = volume_change(&corners, &[]);
+    let allowed: f64 = faces
+        .iter()
+        .zip(&corners)
+        .map(|(t, c)| {
+            let r = t.iter().map(|&i| radius(i)).fold(0.0, f64::max);
+            tube(*c, 2.0 * r)
+        })
+        .sum();
+    (vol <= allowed).then_some(vol)
+}
+
+/// C1 merges `(gone, keep)` among `ids`: vertices with equal coordinates merge
+/// into the first of their group (input vertices before rounded ones, then
+/// smallest id), unless the group holds two copies of one exact point.
+fn equal_coord_merges(
+    mut ids: Vec<u32>,
+    v: &[[f64; 3]],
+    rows: &[Option<u32>],
+    point: &[u32],
+) -> Vec<(u32, u32)> {
+    ids.sort_unstable_by_key(|&i| (coord_key(v[i as usize]), rows[i as usize].is_none(), i));
+    let mut out = vec![];
+    let mut start = 0;
+    for w in 1..=ids.len() {
+        if w < ids.len() && coord_key(v[ids[w] as usize]) == coord_key(v[ids[start] as usize]) {
+            continue;
+        }
+        let mut ps: Vec<u32> = ids[start..w].iter().map(|&i| point[i as usize]).collect();
+        ps.sort_unstable();
+        if ps.windows(2).all(|p| p[0] != p[1]) {
+            for &i in &ids[start + 1..w] {
+                out.push((i, ids[start]));
+            }
+        }
+        start = w;
+    }
+    out
+}
+
+fn unlink_face(edge: &mut HashMap<(u32, u32), usize>, f: usize, t: [u32; 3]) {
+    for k in 0..3 {
+        let e = (t[k], t[(k + 1) % 3]);
+        if edge.get(&e) == Some(&f) {
+            edge.remove(&e);
+        }
+    }
+}
+
+fn link_face(edge: &mut HashMap<(u32, u32), usize>, inc: &mut [Vec<usize>], f: usize, t: [u32; 3]) {
+    for k in 0..3 {
+        edge.insert((t[k], t[(k + 1) % 3]), f);
+        inc[t[k] as usize].push(f);
+    }
+}
+
+#[derive(Clone)]
+struct ShellBuf {
+    tris: Vec<[u32; 3]>,
+    alive: Vec<bool>,
+    src: Vec<(u8, u32)>,
+    nrm: Vec<[f64; 3]>,
+    to: Vec<u32>,
+}
+
+impl ShellBuf {
+    /// Collapse of vertex `gone` onto `keep` along their edge, as the faces it
+    /// changes: `None` for the two faces on the edge, the moved face otherwise.
+    /// Refused when both are copies of one exact point, when it breaks the link
+    /// condition (the shell would stop being manifold), or when a moved face would
+    /// turn away from its exact plane's normal or become flat (exact on the
+    /// rounded points).
+    fn edge_collapse(
+        &self,
+        edge: &HashMap<(u32, u32), usize>,
+        inc: &[Vec<usize>],
+        gone: u32,
+        keep: u32,
+        point: &[u32],
+        turned: &dyn Fn([u32; 3], [f64; 3]) -> bool,
+    ) -> Option<Vec<(usize, Option<[u32; 3]>)>> {
+        if point[gone as usize] == point[keep as usize] {
+            return None;
+        }
+        let (&f1, &f2) = (edge.get(&(keep, gone))?, edge.get(&(gone, keep))?);
+        let (o1, o2) = (
+            third_corner(self.tris[f1], keep, gone),
+            third_corner(self.tris[f2], keep, gone),
+        );
+        if f1 == f2 || o1 == o2 {
+            return None;
+        }
+        let around = |x: u32| {
+            let mut fs: Vec<usize> = inc[x as usize]
+                .iter()
+                .copied()
+                .filter(|&h| self.alive[h] && self.tris[h].contains(&x))
+                .collect();
+            sort_dedup(&mut fs);
+            fs
+        };
+        let ring = |x: u32| -> HashSet<u32> {
+            around(x)
+                .iter()
+                .flat_map(|&h| self.tris[h])
+                .filter(|&y| y != x)
+                .collect()
+        };
+        if ring(keep)
+            .intersection(&ring(gone))
+            .any(|&y| y != o1 && y != o2)
+        {
+            return None;
+        }
+        let mut out = vec![(f1, None), (f2, None)];
+        for h in around(gone) {
+            if h == f1 || h == f2 {
+                continue;
+            }
+            let w = self.tris[h].map(|x| if x == gone { keep } else { x });
+            if turned(w, self.nrm[h]) {
+                return None;
+            }
+            out.push((h, Some(w)));
+        }
+        Some(out)
+    }
 }
 
 /// Counts of what a cleanup did.
@@ -215,68 +440,61 @@ pub(crate) fn collapse_rounded(
     let mut counts = Counts::default();
     let n = shell.vertices.len();
     let mut span: Vec<[f64; 3]> = err.to_vec();
-    let key = |i: usize| shell.vertices[i].map(|x| (x + 0.0).to_bits());
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (key(i), shell.vertex_rows[i].is_none(), i));
     let mut rep: Vec<u32> = (0..n as u32).collect();
-    let mut start = 0;
-    for w in 1..=n {
-        if w < n && key(order[w]) == key(order[start]) {
-            continue;
-        }
-        let mut ps: Vec<u32> = order[start..w].iter().map(|&i| point[i]).collect();
-        ps.sort_unstable();
-        if ps.windows(2).all(|p| p[0] != p[1]) {
-            for &i in &order[start + 1..w] {
-                rep[i] = order[start] as u32;
-                counts.merged += 1;
-                for k in 0..3 {
-                    span[order[start]][k] = span[order[start]][k].max(span[i][k]);
-                }
-            }
-        }
-        start = w;
+    for (gone, keep) in equal_coord_merges(
+        (0..n as u32).collect(),
+        &shell.vertices,
+        &shell.vertex_rows,
+        point,
+    ) {
+        rep[gone as usize] = keep;
+        counts.merged += 1;
+        span[keep as usize] = [0, 1, 2].map(|k| span[keep as usize][k].max(span[gone as usize][k]));
     }
-    let mut to = rep.clone();
     let has_normals = !shell.normal.is_empty();
-    let mut tris: Vec<[u32; 3]> = vec![];
-    let mut src: Vec<(u8, u32)> = vec![];
-    let mut nrm: Vec<[f64; 3]> = vec![];
+    let mut buf = ShellBuf {
+        tris: vec![],
+        alive: vec![],
+        src: vec![],
+        nrm: vec![],
+        to: rep.clone(),
+    };
     for (f, (t, &s)) in shell.triangles.iter().zip(&shell.face_source).enumerate() {
         let t = t.map(|i| rep[i as usize]);
-        if t[0] != t[1] && t[1] != t[2] && t[0] != t[2] {
-            tris.push(t);
-            src.push(s);
+        if !has_dup(t) {
+            buf.tris.push(t);
+            buf.src.push(s);
             if has_normals {
-                nrm.push(shell.normal[f]);
+                buf.nrm.push(shell.normal[f]);
             }
         }
     }
-    let mut alive = vec![true; tris.len()];
-    counts.cancelled += cancel_pairs(&tris, &mut alive);
+    buf.alive = vec![true; buf.tris.len()];
+    counts.cancelled += cancel_pairs(&buf.tris, &mut buf.alive);
     let v = &shell.vertices;
-    let flat = |t: [u32; 3]| collinear3(v[t[0] as usize], v[t[1] as usize], v[t[2] as usize]);
     let corners = |t: [u32; 3]| t.map(|i| v[i as usize]);
+    let flat = |t: [u32; 3]| {
+        let c = corners(t);
+        collinear3(c[0], c[1], c[2])
+    };
     let turned = |t: [u32; 3], n: [f64; 3]| facing(corners(t), n) != Sign::Positive;
     let mut edge: HashMap<(u32, u32), usize> = HashMap::new();
     let mut inc: Vec<Vec<usize>> = vec![vec![]; n];
-    for (f, t) in tris.iter().enumerate().filter(|(f, _)| alive[*f]) {
-        for k in 0..3 {
-            edge.insert((t[k], t[(k + 1) % 3]), f);
-            inc[t[k] as usize].push(f);
-        }
+    for (f, t) in buf.tris.iter().enumerate().filter(|(f, _)| buf.alive[*f]) {
+        link_face(&mut edge, &mut inc, f, *t);
     }
     let inside = |g: [u32; 3], m: u32| {
-        let c = g.map(|i| v[i as usize]);
-        let at = v[m as usize];
-        let Some(k) = (0..3).find(|&k| orient2d_axis(c[0], c[1], c[2], k) != 0.0) else {
-            return false;
-        };
-        let s = Sign::of(orient2d_axis(c[0], c[1], c[2], k));
-        orient3d(c[0], c[1], c[2], at) == 0.0
-            && (0..3).all(|e| Sign::of(orient2d_axis(c[e], c[(e + 1) % 3], at, k)) == s)
+        let (c, at) = (corners(g), v[m as usize]);
+        projection_axis(c).is_some_and(|k| {
+            let s = Sign::of(orient2d_axis(c[0], c[1], c[2], k));
+            orient3d(c[0], c[1], c[2], at) == 0.0
+                && (0..3).all(|e| Sign::of(orient2d_axis(c[e], c[(e + 1) % 3], at, k)) == s)
+        })
     };
-    let mut work: Vec<usize> = (0..tris.len()).filter(|&f| alive[f]).rev().collect();
+    let mut work: Vec<usize> = (0..buf.tris.len())
+        .filter(|&f| buf.alive[f])
+        .rev()
+        .collect();
     // A split flips edge `pq` to `md`. An edge a flip made is never flipped
     // again, so every flip removes an edge of the shell as it came in or one
     // an edge collapse made, and the loop ends; without this, flips on
@@ -284,44 +502,30 @@ pub(crate) fn collapse_rounded(
     let mut made: HashSet<(u32, u32)> = HashSet::new();
     let mut forced: HashSet<usize> = HashSet::new();
     let mut last = usize::MAX;
-    let mut saved = None;
+    let mut saved: Option<ShellBuf> = None;
     loop {
         while let Some(f) = work.pop() {
-            if !alive[f] {
+            if !buf.alive[f] {
                 continue;
             }
-            let t = tris[f];
-            let axis = (0..3)
-                .max_by(|&a, &b| {
-                    let spread = |k: usize| {
-                        let c = t.map(|i| v[i as usize][k]);
-                        c.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                            - c.iter().copied().fold(f64::INFINITY, f64::min)
-                    };
-                    spread(a).total_cmp(&spread(b))
-                })
-                .expect("three axes");
-            let mut by: [usize; 3] = [0, 1, 2];
-            by.sort_by(|&a, &b| v[t[a] as usize][axis].total_cmp(&v[t[b] as usize][axis]));
-            let i = by[1];
+            let t = buf.tris[f];
+            let i = order_along_spread(corners(t))[1];
             let (m, p, q) = (t[i], t[(i + 1) % 3], t[(i + 2) % 3]);
             let Some(&g) = edge.get(&(q, p)) else {
                 continue;
             };
-            if g == f || !alive[g] {
+            if g == f || !buf.alive[g] {
                 continue;
             }
-            let u = tris[g];
-            let d = u[(0..3)
-                .find(|&k| u[k] != p && u[k] != q)
-                .expect("third corner")];
-            let broken = flat(t) || (has_normals && turned(t, nrm[f]));
+            let u = buf.tris[g];
+            let d = third_corner(u, p, q);
+            let broken = flat(t) || (has_normals && turned(t, buf.nrm[f]));
             let refit = !broken
                 && forced.contains(&f)
-                && src[f] == src[g]
+                && buf.src[f] == buf.src[g]
                 && d != m
-                && !turned([q, m, d], nrm[g])
-                && !turned([m, p, d], nrm[g]);
+                && !turned([q, m, d], buf.nrm[g])
+                && !turned([m, p, d], buf.nrm[g]);
             if !broken && !refit && !inside(u, m) {
                 continue;
             }
@@ -330,10 +534,8 @@ pub(crate) fn collapse_rounded(
                 || edge.contains_key(&(d, m))
             {
                 if broken && has_normals {
-                    let len2 = |(a, b): (u32, u32)| {
-                        let (a, b) = (v[a as usize], v[b as usize]);
-                        (0..3).map(|k| (a[k] - b[k]) * (a[k] - b[k])).sum::<f64>()
-                    };
+                    let len2 =
+                        |(a, b): (u32, u32)| vec3::norm2(vec3::sub(v[a as usize], v[b as usize]));
                     let short = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]
                         .into_iter()
                         .min_by(|x, y| len2(*x).total_cmp(&len2(*y)))
@@ -343,41 +545,34 @@ pub(crate) fn collapse_rounded(
                         tries.reverse();
                     }
                     for (gone, keep) in tries {
-                        let (g, k) = (v[gone as usize], v[keep as usize]);
-                        let grown: [f64; 3] = [0, 1, 2].map(|a| {
-                            up(span[keep as usize][a]
-                                .max(span[gone as usize][a] + (g[a] - k[a]).abs()))
-                        });
-                        if cap && (0..3).any(|a| grown[a] > move_cap(k)) {
+                        let k = v[keep as usize];
+                        let grown = grow_span(
+                            span[keep as usize],
+                            span[gone as usize],
+                            k,
+                            v[gone as usize],
+                        );
+                        if cap && grown.iter().any(|&x| x > move_cap(k)) {
                             continue;
                         }
-                        let Some(nt) = edge_collapse(
-                            &tris, &alive, &edge, &inc, &nrm, gone, keep, point, &turned,
-                        ) else {
+                        let Some(nt) = buf.edge_collapse(&edge, &inc, gone, keep, point, &turned)
+                        else {
                             continue;
                         };
                         for &(h, _) in &nt {
-                            for k in 0..3 {
-                                let e = (tris[h][k], tris[h][(k + 1) % 3]);
-                                if edge.get(&e) == Some(&h) {
-                                    edge.remove(&e);
-                                }
-                            }
+                            unlink_face(&mut edge, h, buf.tris[h]);
                         }
                         for (h, w) in nt {
                             match w {
-                                None => alive[h] = false,
+                                None => buf.alive[h] = false,
                                 Some(w) => {
-                                    tris[h] = w;
-                                    for k in 0..3 {
-                                        edge.insert((w[k], w[(k + 1) % 3]), h);
-                                    }
-                                    inc[keep as usize].push(h);
+                                    buf.tris[h] = w;
+                                    link_face(&mut edge, &mut inc, h, w);
                                     work.push(h);
                                 }
                             }
                         }
-                        to[gone as usize] = keep;
+                        buf.to[gone as usize] = keep;
                         span[keep as usize] = grown;
                         counts.collapsed += 1;
                         break;
@@ -388,39 +583,31 @@ pub(crate) fn collapse_rounded(
             made.insert(ekey(m, d));
             counts.flips += 1;
             for (h, w) in [(f, t), (g, u)] {
-                alive[h] = false;
-                for k in 0..3 {
-                    if edge.get(&(w[k], w[(k + 1) % 3])) == Some(&h) {
-                        edge.remove(&(w[k], w[(k + 1) % 3]));
-                    }
-                }
+                buf.alive[h] = false;
+                unlink_face(&mut edge, h, w);
             }
-            for nt in [[q, m, d], [m, p, d]] {
-                if d == m {
-                    continue;
+            if d != m {
+                for nt in [[q, m, d], [m, p, d]] {
+                    let h = buf.tris.len();
+                    buf.tris.push(nt);
+                    buf.src.push(buf.src[g]);
+                    if has_normals {
+                        buf.nrm.push(buf.nrm[g]);
+                    }
+                    buf.alive.push(true);
+                    link_face(&mut edge, &mut inc, h, nt);
+                    work.push(h);
                 }
-                let h = tris.len();
-                tris.push(nt);
-                src.push(src[g]);
-                if has_normals {
-                    nrm.push(nrm[g]);
-                }
-                alive.push(true);
-                for k in 0..3 {
-                    edge.insert((nt[k], nt[(k + 1) % 3]), h);
-                    inc[nt[k] as usize].push(h);
-                }
-                work.push(h);
             }
         }
         if !has_normals {
             break;
         }
         counts.rounds += 1;
-        let (count, bad) = rounding_problems(v, &tris, &alive);
+        let (count, bad) = rounding_problems(v, &buf.tris, &buf.alive);
         if count >= last {
-            if let Some((t, a, s, nr, tt)) = saved.take() {
-                (tris, alive, src, nrm, to) = (t, a, s, nr, tt);
+            if let Some(s) = saved.take() {
+                buf = s;
             }
             break;
         }
@@ -428,17 +615,11 @@ pub(crate) fn collapse_rounded(
             break;
         }
         last = count;
-        saved = Some((
-            tris.clone(),
-            alive.clone(),
-            src.clone(),
-            nrm.clone(),
-            to.clone(),
-        ));
+        saved = Some(buf.clone());
         forced = bad
             .iter()
             .flat_map(|&f| {
-                let t = tris[f];
+                let t = buf.tris[f];
                 let edge = &edge;
                 std::iter::once(f)
                     .chain((0..3).filter_map(move |k| edge.get(&(t[(k + 1) % 3], t[k])).copied()))
@@ -447,37 +628,12 @@ pub(crate) fn collapse_rounded(
         work.extend(forced.iter().copied());
         work.sort_unstable_by(|a, b| b.cmp(a));
     }
-    let mut out = Assembled {
-        vertices: vec![],
-        triangles: vec![],
-        vertex_rows: vec![],
-        face_source: vec![],
-        normal: vec![],
-    };
-    let mut new_id: Vec<Option<u32>> = vec![None; n];
-    let mut kept_point = vec![];
-    for (f, t) in tris.iter().enumerate().filter(|(f, _)| alive[*f]) {
-        if has_normals {
-            out.normal.push(nrm[f]);
-        }
-        out.triangles.push(t.map(|i| {
-            *new_id[i as usize].get_or_insert_with(|| {
-                out.vertices.push(shell.vertices[i as usize]);
-                out.vertex_rows.push(shell.vertex_rows[i as usize]);
-                kept_point.push(point[i as usize]);
-                out.vertices.len() as u32 - 1
-            })
-        }));
-        out.face_source.push(src[f]);
-    }
-    let fwd = (0..n)
-        .map(|i| {
-            let mut j = i;
-            while to[j] as usize != j {
-                j = to[j] as usize;
-            }
-            new_id[j]
-        })
+    let live: Vec<usize> = (0..buf.tris.len()).filter(|&f| buf.alive[f]).collect();
+    let (out, kept, new_id) =
+        compact_assembled(v, &shell.vertex_rows, &buf.tris, &buf.src, &buf.nrm, &live);
+    let kept_point = kept.iter().map(|&i| point[i as usize]).collect();
+    let fwd = (0..n as u32)
+        .map(|i| new_id[resolve_rep(&buf.to, i) as usize])
         .collect();
     (out, kept_point, fwd, counts)
 }
@@ -494,8 +650,8 @@ fn cancel_pairs(tris: &[[u32; 3]], alive: &mut [bool]) -> usize {
     let mut sets: Vec<_> = by_set.into_values().filter(|fs| fs.len() > 1).collect();
     sets.sort_unstable();
     let parity = |t: [u32; 3]| {
-        let k = (0..3).min_by_key(|&k| t[k]).expect("three corners");
-        t[(k + 1) % 3] < t[(k + 2) % 3]
+        let r = rot_min(t);
+        r[1] < r[2]
     };
     let mut killed = 0;
     for fs in sets {
@@ -510,78 +666,11 @@ fn cancel_pairs(tris: &[[u32; 3]], alive: &mut [bool]) -> usize {
     killed
 }
 
-/// Collapse of vertex `gone` onto `keep` along their edge, as the faces it
-/// changes: `None` for the two faces on the edge, the moved face otherwise.
-/// Refused when both are copies of one exact point, when it breaks the link
-/// condition (the shell would stop being manifold), or when a moved face would
-/// turn away from its exact plane's normal or become flat (exact on the
-/// rounded points).
-#[allow(clippy::too_many_arguments)]
-fn edge_collapse(
-    tris: &[[u32; 3]],
-    alive: &[bool],
-    edge: &HashMap<(u32, u32), usize>,
-    inc: &[Vec<usize>],
-    nrm: &[[f64; 3]],
-    gone: u32,
-    keep: u32,
-    point: &[u32],
-    turned: &dyn Fn([u32; 3], [f64; 3]) -> bool,
-) -> Option<Vec<(usize, Option<[u32; 3]>)>> {
-    if point[gone as usize] == point[keep as usize] {
-        return None;
-    }
-    let (&f1, &f2) = (edge.get(&(keep, gone))?, edge.get(&(gone, keep))?);
-    let third = |f: usize| {
-        tris[f]
-            .into_iter()
-            .find(|&x| x != keep && x != gone)
-            .expect("third corner")
-    };
-    let (o1, o2) = (third(f1), third(f2));
-    if f1 == f2 || o1 == o2 {
-        return None;
-    }
-    let around = |x: u32| {
-        let mut fs: Vec<usize> = inc[x as usize]
-            .iter()
-            .copied()
-            .filter(|&h| alive[h] && tris[h].contains(&x))
-            .collect();
-        fs.sort_unstable();
-        fs.dedup();
-        fs
-    };
-    let ring = |x: u32| -> HashSet<u32> {
-        around(x)
-            .iter()
-            .flat_map(|&h| tris[h])
-            .filter(|&y| y != x)
-            .collect()
-    };
-    let (rk, rg) = (ring(keep), ring(gone));
-    if rk.intersection(&rg).any(|&y| y != o1 && y != o2) {
-        return None;
-    }
-    let mut out = vec![(f1, None), (f2, None)];
-    for h in around(gone) {
-        if h == f1 || h == f2 {
-            continue;
-        }
-        let w = tris[h].map(|x| if x == gone { keep } else { x });
-        if turned(w, nrm[h]) {
-            return None;
-        }
-        out.push((h, Some(w)));
-    }
-    Some(out)
-}
-
 /// Problems `validate` finds in the live faces of a shell, counting every kind
 /// but unused and duplicate vertices, and the faces of degenerate,
 /// self-intersecting and coplanar-overlap problems, in increasing order.
 fn rounding_problems(v: &[[f64; 3]], tris: &[[u32; 3]], alive: &[bool]) -> (usize, Vec<usize>) {
-    use wireframes_core::MeshProblemKind as K;
+    use MeshProblemKind as K;
     let ids: Vec<usize> = (0..tris.len()).filter(|&f| alive[f]).collect();
     let Ok(report) =
         Mesh::new(v.to_vec(), ids.iter().map(|&f| tris[f]).collect()).and_then(|m| m.validate(0.0))
@@ -599,26 +688,16 @@ fn rounding_problems(v: &[[f64; 3]], tris: &[[u32; 3]], alive: &[bool]) -> (usiz
             p.kind,
             K::DegenerateFace | K::SelfIntersection | K::CoplanarOverlap
         ) {
-            bad.extend(
-                [p.face, p.other]
-                    .into_iter()
-                    .flatten()
-                    .map(|f| ids[f as usize]),
-            );
+            bad.extend(problem_faces(p, &ids));
         }
     }
-    bad.sort_unstable();
-    bad.dedup();
+    sort_dedup(&mut bad);
     (count, bad)
-}
-
-fn ekey(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 /// The whole output after the per-shell cleanup, for the operations that see
 /// every shell at once.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Global {
     v: Vec<[f64; 3]>,
     point: Vec<u32>,
@@ -648,69 +727,44 @@ enum Change {
     Insert(u32, usize, Option<usize>),
 }
 
-type Ev = [Expansion; 3];
-
-fn ev(a: [f64; 3], b: [f64; 3]) -> Ev {
-    [0, 1, 2].map(|k| Expansion::diff_f64(a[k], b[k]))
-}
-
-fn cross_e(u: &Ev, v: &Ev) -> Ev {
-    [0, 1, 2].map(|k| {
-        let (i, j) = kept_axes(k);
-        u[i].product(&v[j]).diff(&u[j].product(&v[i]))
-    })
-}
-
-fn dot_f(a: &Ev, p: [f64; 3]) -> Expansion {
-    (0..3).fold(Expansion::zero(), |acc, k| acc.sum(&a[k].scale(p[k])))
-}
-
 /// Whether the projections of `pts` and of the box `[lo, hi]` on `axis`
 /// overlap, exactly; a zero axis separates nothing.
-fn overlap_on(axis: &Ev, pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
+fn overlap_on(axis: &V3, pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
     if axis.iter().all(|x| x.sign() == Sign::Zero) {
         return true;
     }
-    let (mut bmin, mut bmax) = (Expansion::zero(), Expansion::zero());
-    for k in 0..3 {
+    let (bmin, bmax) = (0..3).fold((Expansion::zero(), Expansion::zero()), |(mn, mx), k| {
         let (a, b) = (axis[k].scale(lo[k]), axis[k].scale(hi[k]));
         if axis[k].sign() == Sign::Positive {
-            (bmin, bmax) = (bmin.sum(&a), bmax.sum(&b));
+            (mn.sum(&a), mx.sum(&b))
         } else {
-            (bmin, bmax) = (bmin.sum(&b), bmax.sum(&a));
+            (mn.sum(&b), mx.sum(&a))
         }
-    }
-    let proj: Vec<Expansion> = pts.iter().map(|&p| dot_f(axis, p)).collect();
-    let below = proj.iter().all(|x| x.diff(&bmin).sign() == Sign::Negative);
-    let above = proj.iter().all(|x| x.diff(&bmax).sign() == Sign::Positive);
-    !below && !above
+    });
+    let proj: Vec<Expansion> = pts.iter().map(|&p| exact::dot_f(axis, p)).collect();
+    !proj.iter().all(|x| x.diff(&bmin).sign() == Sign::Negative)
+        && !proj.iter().all(|x| x.diff(&bmax).sign() == Sign::Positive)
 }
 
 /// Whether the convex hull of `pts` (a segment or a triangle) meets the
 /// closed box `[lo, hi]`, by the separating axis theorem with exact signs.
 pub(crate) fn box_meets(pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
-    for k in 0..3 {
-        if pts.iter().all(|p| p[k] < lo[k]) || pts.iter().all(|p| p[k] > hi[k]) {
-            return false;
-        }
+    if !Aabb::from_points(pts).intersects(&Aabb { min: lo, max: hi }) {
+        return false;
     }
-    let unit = |k: usize| {
-        let mut u = [0.0; 3];
-        u[k] = 1.0;
-        ev(u, [0.0; 3])
-    };
-    let edges: Vec<Ev> = (0..pts.len())
-        .map(|i| ev(pts[(i + 1) % pts.len()], pts[i]))
+    if pts.len() == 1 {
+        return true;
+    }
+    let unit = |k: usize| [0, 1, 2].map(|i| Expansion::from_f64(f64::from(i == k)));
+    let edges: Vec<V3> = (0..pts.len())
+        .map(|i| exact::sub_f(pts[(i + 1) % pts.len()], pts[i]))
         .collect();
-    if pts.len() == 3 {
-        let n = cross_e(&edges[0], &ev(pts[2], pts[0]));
-        if !overlap_on(&n, pts, lo, hi) {
-            return false;
-        }
+    if pts.len() == 3 && !overlap_on(&exact::normal(pts[0], pts[1], pts[2]), pts, lo, hi) {
+        return false;
     }
     edges
         .iter()
-        .all(|e| (0..3).all(|k| overlap_on(&cross_e(e, &unit(k)), pts, lo, hi)))
+        .all(|e| (0..3).all(|k| overlap_on(&exact::cross(e, &unit(k)), pts, lo, hi)))
 }
 
 /// The box about `h` within which a face with corners `c` can reach `h` once
@@ -719,7 +773,7 @@ pub(crate) fn box_meets(pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
 /// face's farthest-rounding corner (the length of their half-ulp vectors),
 /// which holds every point the separation lemma lets a rounded face reach.
 pub(crate) fn hot_box(h: [f64; 3], c: &[[f64; 3]], wide: bool) -> ([f64; 3], [f64; 3]) {
-    let radius = |p: [f64; 3]| up(norm(p.map(half_ulp)));
+    let radius = |p: [f64; 3]| up(vec3::norm(p.map(half_ulp)));
     let w: [f64; 3] = if wide {
         let reach = up(2.0 * (radius(h) + c.iter().map(|&p| radius(p)).fold(0.0, f64::max)));
         [reach; 3]
@@ -763,6 +817,27 @@ impl Global {
         }
     }
 
+    fn corners(&self, f: usize) -> [[f64; 3]; 3] {
+        self.tris[f].map(|i| self.v[i as usize])
+    }
+
+    fn is_solid(&self) -> Result<bool> {
+        let (m, ids) = self.mesh()?;
+        Ok(ids.is_empty() || m.validate(0.0)?.summary.is_solid())
+    }
+
+    fn redirect(&mut self, gone: u32, keep: u32, kill_dup: bool) {
+        self.to[gone as usize] = keep;
+        for f in self.faces_at(gone) {
+            let t = self.tris[f].map(|i| if i == gone { keep } else { i });
+            self.tris[f] = t;
+            self.note(f);
+            if kill_dup && has_dup(t) {
+                self.alive[f] = false;
+            }
+        }
+    }
+
     /// The live faces holding vertex `v`, ascending: what a scan of
     /// [`Global::live`] for `v` finds.
     fn faces_at(&self, v: u32) -> Vec<usize> {
@@ -774,8 +849,7 @@ impl Global {
             .map(|&f| f as usize)
             .filter(|&f| self.alive[f] && self.tris[f].contains(&v))
             .collect();
-        fs.sort_unstable();
-        fs.dedup();
+        sort_dedup(&mut fs);
         fs
     }
 
@@ -790,51 +864,27 @@ impl Global {
             .collect()
     }
 
+    fn mesh_subset(&self, ids: &[usize]) -> Result<Mesh> {
+        let (kept, tris, _) = compact_verts(self.v.len(), ids.iter().map(|&f| self.tris[f]));
+        Mesh::new(kept.iter().map(|&i| self.v[i as usize]).collect(), tris)
+    }
+
     /// The live faces as a mesh of the vertices they use, with the face
     /// index of each.
     fn mesh(&self) -> Result<(Mesh, Vec<usize>)> {
         let ids: Vec<usize> = self.live().collect();
-        let mut id: Vec<Option<u32>> = vec![None; self.v.len()];
-        let mut v = vec![];
-        let tris = ids
-            .iter()
-            .map(|&f| {
-                self.tris[f].map(|i| {
-                    *id[i as usize].get_or_insert_with(|| {
-                        v.push(self.v[i as usize]);
-                        v.len() as u32 - 1
-                    })
-                })
-            })
-            .collect();
-        Ok((Mesh::new(v, tris)?, ids))
+        Ok((self.mesh_subset(&ids)?, ids))
     }
 
     /// C1: vertices with equal coordinates become one, unless two of them are
     /// copies of one exact point; then faces that repeat a vertex go.
     fn merge_equal(&mut self) -> usize {
-        let used: HashSet<u32> = self.live().flat_map(|f| self.tris[f]).collect();
-        let mut ids: Vec<u32> = used.into_iter().collect();
-        let key = |i: u32| self.v[i as usize].map(|x| (x + 0.0).to_bits());
-        ids.sort_unstable_by_key(|&i| (key(i), self.rows[i as usize].is_none(), i));
-        let mut merged = 0;
-        let mut start = 0;
-        for w in 1..=ids.len() {
-            if w < ids.len() && key(ids[w]) == key(ids[start]) {
-                continue;
-            }
-            let mut ps: Vec<u32> = ids[start..w]
-                .iter()
-                .map(|&i| self.point[i as usize])
-                .collect();
-            ps.sort_unstable();
-            if ps.windows(2).all(|p| p[0] != p[1]) {
-                for &i in &ids[start + 1..w] {
-                    self.to[i as usize] = ids[start];
-                    merged += 1;
-                }
-            }
-            start = w;
+        let mut ids: Vec<u32> = self.live().flat_map(|f| self.tris[f]).collect();
+        sort_dedup(&mut ids);
+        let merges = equal_coord_merges(ids, &self.v, &self.rows, &self.point);
+        let merged = merges.len();
+        for (gone, keep) in merges {
+            self.to[gone as usize] = keep;
         }
         if merged > 0 {
             for f in 0..self.tris.len() {
@@ -846,7 +896,7 @@ impl Global {
                     self.tris[f] = t;
                     self.note(f);
                 }
-                if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+                if has_dup(t) {
                     self.alive[f] = false;
                 }
             }
@@ -863,125 +913,57 @@ impl Global {
     /// wedges, as `validate` pairs them) that `validate` reports as inward, of
     /// either sign: a sliver part left inside another shell that touches it.
     fn remove_flat_shells(&mut self, err: &[f64], crossing: bool) -> Result<usize> {
+        use MeshProblemKind as K;
         let (m, ids) = self.mesh()?;
         let report = m.validate(0.0)?;
-        let mut parent: Vec<u32> = (0..ids.len() as u32).collect();
-        fn root(parent: &mut [u32], mut i: u32) -> u32 {
-            while parent[i as usize] != i {
-                parent[i as usize] = parent[parent[i as usize] as usize];
-                i = parent[i as usize];
-            }
-            i
-        }
-        let mut at: HashMap<(u32, u32), u32> = HashMap::new();
-        for (k, &f) in ids.iter().enumerate() {
-            let t = self.tris[f];
-            for e in 0..3 {
-                let key = ekey(t[e], t[(e + 1) % 3]);
-                if let Some(&o) = at.get(&key) {
-                    let (a, b) = (root(&mut parent, o), root(&mut parent, k as u32));
-                    parent[a.max(b) as usize] = a.min(b);
-                } else {
-                    at.insert(key, k as u32);
+        let groups = edge_components(&self.tris, &ids);
+        let (mut inward, mut troubled) = (HashSet::new(), HashSet::new());
+        for p in &report.problems {
+            match p.kind {
+                K::InwardShell => {
+                    if let Some(f) = p.face {
+                        inward.insert(f as usize);
+                    }
                 }
+                K::SelfIntersection
+                | K::CoplanarOverlap
+                | K::DegenerateFace
+                | K::NonManifoldEdge
+                | K::NonManifoldVertex => {
+                    troubled.extend([p.face, p.other].into_iter().flatten().map(|f| f as usize));
+                }
+                _ => {}
             }
         }
-        let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
-        for k in 0..ids.len() {
-            groups
-                .entry(root(&mut parent, k as u32))
-                .or_default()
-                .push(k);
-        }
-        let inward: HashSet<usize> = report
-            .problems
-            .iter()
-            .filter(|p| p.kind == wireframes_core::MeshProblemKind::InwardShell)
-            .filter_map(|p| p.face.map(|f| f as usize))
-            .collect();
-        use wireframes_core::MeshProblemKind as K;
-        let troubled: HashSet<usize> = report
-            .problems
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p.kind,
-                    K::SelfIntersection
-                        | K::CoplanarOverlap
-                        | K::DegenerateFace
-                        | K::NonManifoldEdge
-                        | K::NonManifoldVertex
-                )
-            })
-            .flat_map(|p| [p.face, p.other])
-            .flatten()
-            .map(|f| f as usize)
-            .collect();
         let mut removed = 0;
-        let mut keys: Vec<u32> = groups.keys().copied().collect();
-        keys.sort_unstable();
-        for g in keys {
-            let ks = &groups[&g];
+        let drop_if_thin = |g: &mut Global, ks: &[usize], faces: &[[u32; 3]]| -> usize {
+            if shell_within_tube(&g.v, faces, |i| err[i as usize]).is_some() {
+                for &k in ks {
+                    g.alive[ids[k]] = false;
+                }
+                1
+            } else {
+                0
+            }
+        };
+        for ks in &groups {
             let faces: Vec<[u32; 3]> = ks.iter().map(|&k| self.tris[ids[k]]).collect();
             let sign = shell_volume_sign(&self.v, &faces);
             let flagged = ks.iter().any(|k| inward.contains(k));
             let crossed = crossing && ks.iter().any(|k| troubled.contains(k));
-            if !(sign == Sign::Zero || (sign == Sign::Negative && flagged) || crossed) {
-                continue;
-            }
-            let corners: Vec<[[f64; 3]; 3]> = faces
-                .iter()
-                .map(|t| t.map(|i| self.v[i as usize]))
-                .collect();
-            let vol = volume_change(&corners, &[]);
-            let allowed: f64 = ks
-                .iter()
-                .zip(&corners)
-                .map(|(&k, c)| {
-                    let r = self.tris[ids[k]]
-                        .iter()
-                        .map(|&i| err[i as usize])
-                        .fold(0.0, f64::max);
-                    tube(*c, 2.0 * r)
-                })
-                .sum();
-            if vol <= allowed {
-                for &k in ks {
-                    self.alive[ids[k]] = false;
-                }
-                removed += 1;
+            if sign == Sign::Zero || (sign == Sign::Negative && flagged) || crossed {
+                removed += drop_if_thin(self, ks, &faces);
             }
         }
         if crossing && removed == 0 && !inward.is_empty() {
             let shells = Shells::new(&m, &EdgeMap::new(&m, None));
             let mut flagged: Vec<u32> = inward.iter().map(|&k| shells.of[k]).collect();
-            flagged.sort_unstable();
-            flagged.dedup();
+            sort_dedup(&mut flagged);
             for s in flagged.into_iter().filter(|&s| s != u32::MAX) {
                 let ks: Vec<usize> = (0..ids.len()).filter(|&k| shells.of[k] == s).collect();
-                if ks.len() == ids.len() {
-                    continue;
-                }
-                let corners: Vec<[[f64; 3]; 3]> = ks
-                    .iter()
-                    .map(|&k| self.tris[ids[k]].map(|i| self.v[i as usize]))
-                    .collect();
-                let allowed: f64 = ks
-                    .iter()
-                    .zip(&corners)
-                    .map(|(&k, c)| {
-                        let r = self.tris[ids[k]]
-                            .iter()
-                            .map(|&i| err[i as usize])
-                            .fold(0.0, f64::max);
-                        tube(*c, 2.0 * r)
-                    })
-                    .sum();
-                if volume_change(&corners, &[]) <= allowed {
-                    for &k in &ks {
-                        self.alive[ids[k]] = false;
-                    }
-                    removed += 1;
+                if ks.len() < ids.len() {
+                    let faces: Vec<[u32; 3]> = ks.iter().map(|&k| self.tris[ids[k]]).collect();
+                    removed += drop_if_thin(self, &ks, &faces);
                 }
             }
         }
@@ -999,78 +981,72 @@ impl Global {
     /// Returns how many points it inserted.
     fn insert_hot_points(
         &mut self,
-        report: &wireframes_core::MeshReport,
+        report: &MeshReport,
         ids: &[usize],
         done: &mut HashSet<(u32, u32)>,
         wide: bool,
     ) -> (usize, usize) {
-        use wireframes_core::MeshProblemKind as K;
-        let mut inserted = 0;
-        let mut collapsed = 0;
+        use MeshProblemKind as K;
+        let (mut inserted, mut collapsed) = (0, 0);
         for p in &report.problems {
-            if p.kind == K::DegenerateFace
-                && let Some(f) = p.face
-            {
-                inserted += usize::from(self.unflatten(ids[f as usize], done));
-                continue;
-            }
-            if p.kind == K::NonManifoldEdge
-                && let (Some(f), Some(e)) = (p.face, p.edge)
-            {
-                let around = self.around(ids[f as usize], e as usize);
-                for (i, &x) in around.iter().enumerate() {
-                    for &y in &around[i + 1..] {
-                        if self.join_opposite(x, y) {
-                            collapsed += 1;
+            match p.kind {
+                K::DegenerateFace => {
+                    if let Some(f) = p.face {
+                        inserted += usize::from(self.unflatten(ids[f as usize], done));
+                    }
+                }
+                K::NonManifoldEdge => {
+                    if let (Some(f), Some(e)) = (p.face, p.edge) {
+                        let around = self.around(ids[f as usize], e as usize);
+                        for (i, &x) in around.iter().enumerate() {
+                            for &y in &around[i + 1..] {
+                                collapsed += usize::from(self.join_opposite(x, y));
+                            }
                         }
                     }
                 }
-                continue;
-            }
-            if !matches!(p.kind, K::SelfIntersection | K::CoplanarOverlap) {
-                continue;
-            }
-            let (Some(f), Some(o)) = (p.face, p.other) else {
-                continue;
-            };
-            let (f, o) = (ids[f as usize], ids[o as usize]);
-            if self.join_opposite(f, o) {
-                collapsed += 1;
-                continue;
-            }
-            'pair: for (a, b) in [(f, o), (o, f)] {
-                if !self.alive[a] || !self.alive[b] {
-                    break;
-                }
-                let tb = self.tris[b];
-                let cb = tb.map(|i| self.v[i as usize]);
-                for h in self.tris[a] {
-                    let at = self.v[h as usize];
-                    if tb.contains(&h) || cb.contains(&at) {
+                K::SelfIntersection | K::CoplanarOverlap => {
+                    let (Some(f), Some(o)) = (p.face, p.other) else {
+                        continue;
+                    };
+                    let (f, o) = (ids[f as usize], ids[o as usize]);
+                    if self.join_opposite(f, o) {
+                        collapsed += 1;
                         continue;
                     }
-                    let key = (self.point[h as usize], self.orig[b]);
-                    if done.contains(&key) {
-                        continue;
-                    }
-                    let (lo, hi) = hot_box(at, &cb, wide);
-                    if !box_meets(&cb, lo, hi) {
-                        continue;
-                    }
-                    if let Some(k) = (0..3).find(|&k| box_meets(&[cb[k]], lo, hi)) {
-                        if self.collapse(h, tb[k]) {
-                            collapsed += 1;
-                            break 'pair;
+                    'pair: for (a, b) in [(f, o), (o, f)] {
+                        if !self.alive[a] || !self.alive[b] {
+                            break;
                         }
-                        continue;
-                    }
-                    let on_edge = (0..3).find(|&e| box_meets(&[cb[e], cb[(e + 1) % 3]], lo, hi));
-                    if self.insert(h, b, on_edge) {
-                        done.insert(key);
-                        inserted += 1;
-                        break 'pair;
+                        let (tb, cb) = (self.tris[b], self.corners(b));
+                        for h in self.tris[a] {
+                            let at = self.v[h as usize];
+                            let key = (self.point[h as usize], self.orig[b]);
+                            if tb.contains(&h) || cb.contains(&at) || done.contains(&key) {
+                                continue;
+                            }
+                            let (lo, hi) = hot_box(at, &cb, wide);
+                            if !box_meets(&cb, lo, hi) {
+                                continue;
+                            }
+                            if let Some(k) = (0..3).find(|&k| box_meets(&[cb[k]], lo, hi)) {
+                                if self.collapse(h, tb[k]) {
+                                    collapsed += 1;
+                                    break 'pair;
+                                }
+                                continue;
+                            }
+                            let on_edge =
+                                (0..3).find(|&e| box_meets(&[cb[e], cb[(e + 1) % 3]], lo, hi));
+                            if self.insert(h, b, on_edge) {
+                                done.insert(key);
+                                inserted += 1;
+                                break 'pair;
+                            }
+                        }
                     }
                 }
+                _ => {}
             }
         }
         (inserted, collapsed)
@@ -1085,12 +1061,11 @@ impl Global {
             return false;
         }
         let (tf, to) = (self.tris[f], self.tris[o]);
-        let at = |i: u32| self.v[i as usize].map(|x| (x + 0.0).to_bits());
+        let at = |i: u32| coord_key(self.v[i as usize]);
         let Some(k) = (0..3).find(|&k| at(to[k]) == at(tf[0])) else {
             return false;
         };
-        let opposite = at(to[(k + 2) % 3]) == at(tf[1]) && at(to[(k + 1) % 3]) == at(tf[2]);
-        if !opposite {
+        if at(to[(k + 2) % 3]) != at(tf[1]) || at(to[(k + 1) % 3]) != at(tf[2]) {
             return false;
         }
         let pairs = [
@@ -1106,14 +1081,9 @@ impl Global {
         }
         let mut joined = false;
         for (keep, gone) in pairs {
-            if keep == gone {
-                continue;
-            }
-            joined = true;
-            self.to[gone as usize] = keep;
-            for g in self.faces_at(gone) {
-                self.tris[g] = self.tris[g].map(|i| if i == gone { keep } else { i });
-                self.note(g);
+            if keep != gone {
+                joined = true;
+                self.redirect(gone, keep, false);
             }
         }
         joined
@@ -1130,22 +1100,16 @@ impl Global {
     /// A run is put back when the edges then do not pair. Returns how many faces it
     /// removed.
     fn zip_flat_runs(&mut self, seeds: &HashSet<usize>) -> usize {
+        let exact = |g: &Global, f: usize| {
+            let c = g.corners(f);
+            collinear3(c[0], c[1], c[2])
+        };
         let flat = |g: &Global, f: usize| {
-            let c = g.tris[f].map(|i| g.v[i as usize]);
+            let c = g.corners(f);
             if collinear3(c[0], c[1], c[2]) {
                 return true;
             }
-            let axis = (0..3)
-                .max_by(|&a, &b| {
-                    let spread = |k: usize| {
-                        c.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
-                            - c.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)
-                    };
-                    spread(a).total_cmp(&spread(b))
-                })
-                .expect("three axes");
-            let mut by = [0usize, 1, 2];
-            by.sort_by(|&a, &b| c[a][axis].total_cmp(&c[b][axis]));
+            let by = order_along_spread(c);
             let (lo, hi) = hot_box(c[by[1]], &[], false);
             box_meets(&[c[by[0]], c[by[2]]], lo, hi)
         };
@@ -1153,78 +1117,27 @@ impl Global {
         if flats.is_empty() {
             return 0;
         }
-        let mut parent: HashMap<usize, usize> = flats.iter().map(|&f| (f, f)).collect();
-        fn root(parent: &mut HashMap<usize, usize>, mut f: usize) -> usize {
-            while parent[&f] != f {
-                let up = parent[&parent[&f]];
-                parent.insert(f, up);
-                f = up;
-            }
-            f
-        }
-        let mut by_edge: HashMap<(u32, u32), usize> = HashMap::new();
-        for &f in &flats {
-            let t = self.tris[f];
-            for k in 0..3 {
-                let e = ekey(t[k], t[(k + 1) % 3]);
-                if let Some(&g) = by_edge.get(&e) {
-                    let (a, b) = (root(&mut parent, f), root(&mut parent, g));
-                    parent.insert(a.max(b), a.min(b));
-                } else {
-                    by_edge.insert(e, f);
-                }
-            }
-        }
-        let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
-        for &f in &flats {
-            runs.entry(root(&mut parent, f)).or_default().push(f);
-        }
-        let mut keys: Vec<usize> = runs.keys().copied().collect();
-        keys.sort_unstable();
         let mut removed = 0;
-        for key in keys {
-            let run = &runs[&key];
-            if run.iter().any(|&f| !self.alive[f]) {
-                continue;
-            }
-            let exact = |g: &Global, f: usize| {
-                let c = g.tris[f].map(|i| g.v[i as usize]);
-                collinear3(c[0], c[1], c[2])
-            };
-            if !run.iter().any(|&f| seeds.contains(&f) || exact(self, f)) {
+        for ks in edge_components(&self.tris, &flats) {
+            let run: Vec<usize> = ks.into_iter().map(|k| flats[k]).collect();
+            if run.iter().any(|&f| !self.alive[f])
+                || !run.iter().any(|&f| seeds.contains(&f) || exact(self, f))
+            {
                 continue;
             }
             let mut on: Vec<u32> = run.iter().flat_map(|&f| self.tris[f]).collect();
-            on.sort_unstable();
-            on.dedup();
-            let axis = (0..3)
-                .max_by(|&a, &b| {
-                    let spread = |k: usize| {
-                        let c = on.iter().map(|&i| self.v[i as usize][k]);
-                        c.clone().fold(f64::NEG_INFINITY, f64::max)
-                            - c.fold(f64::INFINITY, f64::min)
-                    };
-                    spread(a).total_cmp(&spread(b))
-                })
-                .expect("three axes");
+            sort_dedup(&mut on);
+            let axis = spread_axis(on.iter().map(|&i| self.v[i as usize]));
             let at = |g: &Global, i: u32| g.v[i as usize][axis];
-            let ends = [
-                *on.iter()
-                    .min_by(|&&p, &&q| at(self, p).total_cmp(&at(self, q)))
-                    .expect("corners"),
-                *on.iter()
-                    .max_by(|&&p, &&q| at(self, p).total_cmp(&at(self, q)))
-                    .expect("corners"),
-            ]
-            .map(|i| self.v[i as usize]);
-            let straight = on.iter().all(|&i| {
+            on.sort_by(|&p, &q| at(self, p).total_cmp(&at(self, q)));
+            let ends = [on[0], *on.last().expect("corners")].map(|i| self.v[i as usize]);
+            if !on.iter().all(|&i| {
                 let (lo, hi) = hot_box(self.v[i as usize], &ends, true);
                 box_meets(&ends, lo, hi)
-            });
-            if !straight {
+            }) {
                 continue;
             }
-            for &f in run {
+            for &f in &run {
                 self.alive[f] = false;
             }
             let inside: HashSet<(u32, u32)> = run
@@ -1234,19 +1147,18 @@ impl Global {
                     (0..3).map(move |k| (t[k], t[(k + 1) % 3]))
                 })
                 .collect();
-            let around: Vec<usize> = self
+            let around: Vec<(usize, usize)> = self
                 .live()
-                .filter(|&h| {
+                .filter_map(|h| {
                     let t = self.tris[h];
-                    (0..3).any(|k| inside.contains(&(t[(k + 1) % 3], t[k])))
+                    (0..3)
+                        .find(|&k| inside.contains(&(t[(k + 1) % 3], t[k])))
+                        .map(|k| (h, k))
                 })
                 .collect();
             let (mut made, mut killed) = (vec![], vec![]);
-            for h in around {
+            for (h, k) in around {
                 let t = self.tris[h];
-                let Some(k) = (0..3).find(|&k| inside.contains(&(t[(k + 1) % 3], t[k]))) else {
-                    continue;
-                };
                 let (x, y, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
                 let (lo, hi) = (at(self, x).min(at(self, y)), at(self, x).max(at(self, y)));
                 let mut mid: Vec<u32> = on
@@ -1257,7 +1169,6 @@ impl Global {
                 if mid.is_empty() {
                     continue;
                 }
-                mid.sort_by(|&p, &q| at(self, p).total_cmp(&at(self, q)));
                 if at(self, x) > at(self, y) {
                     mid.reverse();
                 }
@@ -1265,8 +1176,7 @@ impl Global {
                 killed.push(h);
                 let mut prev = x;
                 for w in mid.into_iter().chain(std::iter::once(y)) {
-                    self.push([prev, w, c], h);
-                    made.push(self.tris.len() - 1);
+                    made.push(self.push([prev, w, c], h));
                     prev = w;
                 }
             }
@@ -1306,26 +1216,13 @@ impl Global {
         if !self.alive[f] {
             return false;
         }
-        let t = self.tris[f];
-        let c = t.map(|i| self.v[i as usize]);
+        let (t, c) = (self.tris[f], self.corners(f));
         if !collinear3(c[0], c[1], c[2]) {
             return false;
         }
-        let axis = (0..3)
-            .max_by(|&a, &b| {
-                let spread = |k: usize| {
-                    c.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max)
-                        - c.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min)
-                };
-                spread(a).total_cmp(&spread(b))
-            })
-            .expect("three axes");
-        let mut by = [0usize, 1, 2];
-        by.sort_by(|&a, &b| c[a][axis].total_cmp(&c[b][axis]));
-        let i = by[1];
+        let i = order_along_spread(c)[1];
         let (m, e) = (t[i], (i + 1) % 3);
-        let (a, b) = (t[e], t[(e + 1) % 3]);
-        let Some(&g) = self.running(b, a).first() else {
+        let Some(&g) = self.running(t[(e + 1) % 3], t[e]).first() else {
             return false;
         };
         let key = (self.point[m as usize], self.orig[g]);
@@ -1350,33 +1247,26 @@ impl Global {
         } else {
             (h, c)
         };
-        let (g, k) = (self.v[gone as usize], self.v[keep as usize]);
-        let span: [f64; 3] = [0, 1, 2].map(|a| {
-            up(self.span[keep as usize][a].max(self.span[gone as usize][a] + (g[a] - k[a]).abs()))
-        });
-        if (0..3).any(|a| span[a] > move_cap(k)) {
+        let k = self.v[keep as usize];
+        let span = grow_span(
+            self.span[keep as usize],
+            self.span[gone as usize],
+            k,
+            self.v[gone as usize],
+        );
+        if span.iter().any(|&x| x > move_cap(k)) {
             return false;
         }
         let pk = self.point[keep as usize];
-        let around = self.faces_at(gone);
-        let joins_a_copy = around.iter().any(|&f| {
+        if self.faces_at(gone).iter().any(|&f| {
             self.tris[f]
                 .iter()
                 .any(|&x| x != keep && x != gone && self.point[x as usize] == pk)
-        });
-        if joins_a_copy {
+        }) {
             return false;
         }
         self.span[keep as usize] = span;
-        self.to[gone as usize] = keep;
-        for f in around {
-            let t = self.tris[f].map(|i| if i == gone { keep } else { i });
-            self.tris[f] = t;
-            self.note(f);
-            if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
-                self.alive[f] = false;
-            }
-        }
+        self.redirect(gone, keep, true);
         true
     }
 
@@ -1384,23 +1274,13 @@ impl Global {
     /// boxes meet `[lo, hi]`, of the kinds a change of faces inside the box
     /// can make or remove.
     fn local_problems(&self, lo: [f64; 3], hi: [f64; 3]) -> usize {
-        use wireframes_core::MeshProblemKind as K;
-        let mut id: HashMap<u32, u32> = HashMap::new();
-        let mut v = vec![];
-        let mut tris = vec![];
-        for f in self.live() {
-            let c = self.tris[f].map(|i| self.v[i as usize]);
-            if !(0..3).all(|k| c.iter().any(|p| p[k] >= lo[k]) && c.iter().any(|p| p[k] <= hi[k])) {
-                continue;
-            }
-            tris.push(self.tris[f].map(|i| {
-                *id.entry(i).or_insert_with(|| {
-                    v.push(self.v[i as usize]);
-                    v.len() as u32 - 1
-                })
-            }));
-        }
-        let Ok(r) = Mesh::new(v, tris).and_then(|m| m.validate(0.0)) else {
+        use MeshProblemKind as K;
+        let bb = Aabb { min: lo, max: hi };
+        let ids: Vec<usize> = self
+            .live()
+            .filter(|&f| Aabb::from_points(&self.corners(f)).intersects(&bb))
+            .collect();
+        let Ok(r) = self.mesh_subset(&ids).and_then(|m| m.validate(0.0)) else {
             return usize::MAX;
         };
         r.problems
@@ -1423,31 +1303,20 @@ impl Global {
     /// The box of the corners of every face that differs between `self` and
     /// `next`, a copy of `self` after a local change.
     fn changed_box(&self, next: &Global) -> Option<([f64; 3], [f64; 3])> {
-        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        let mut any = false;
-        let mut take = |g: &Global, f: usize| {
-            any = true;
-            for i in g.tris[f] {
-                for k in 0..3 {
-                    lo[k] = lo[k].min(g.v[i as usize][k]);
-                    hi[k] = hi[k].max(g.v[i as usize][k]);
-                }
-            }
-        };
+        let mut b = Aabb::empty();
         for f in 0..next.tris.len() {
             let old = f < self.tris.len();
-            let same = old && self.alive[f] == next.alive[f] && self.tris[f] == next.tris[f];
-            if same {
+            if old && self.alive[f] == next.alive[f] && self.tris[f] == next.tris[f] {
                 continue;
             }
             if old && self.alive[f] {
-                take(self, f);
+                b = b.union(&Aabb::from_points(&self.corners(f)));
             }
             if next.alive[f] {
-                take(next, f);
+                b = b.union(&Aabb::from_points(&next.corners(f)));
             }
         }
-        any.then_some((lo, hi))
+        (!b.is_empty()).then_some((b.min, b.max))
     }
 
     /// Flips edge `e` of face `f` (from corner `e` to the next) with the one
@@ -1455,13 +1324,10 @@ impl Global {
     fn flip(&mut self, f: usize, e: usize) -> bool {
         let t = self.tris[f];
         let (p, q, m) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
-        let opp = self.running(q, p);
-        let [g] = opp[..] else {
+        let &[g] = self.running(q, p).as_slice() else {
             return false;
         };
-        let u = self.tris[g];
-        let k = (0..3).find(|&k| u[k] == q).expect("runs the edge");
-        let d = u[(k + 2) % 3];
+        let d = opp_vertex(self.tris[g], q);
         if d == m {
             return false;
         }
@@ -1476,16 +1342,14 @@ impl Global {
     /// non-manifold edges of `report` (every two faces around such an edge
     /// form a pair): joins, collapses and insertions of a corner of one face
     /// into the other within its wide hot box, and flips of their edges.
-    fn candidates(&self, report: &wireframes_core::MeshReport, ids: &[usize]) -> Vec<Change> {
-        use wireframes_core::MeshProblemKind as K;
+    fn candidates(&self, report: &MeshReport, ids: &[usize]) -> Vec<Change> {
+        use MeshProblemKind as K;
         let mut out = vec![];
         for p in &report.problems {
             let faces: Vec<usize> = match p.kind {
-                K::SelfIntersection | K::CoplanarOverlap | K::DegenerateFace => [p.face, p.other]
-                    .into_iter()
-                    .flatten()
-                    .map(|f| ids[f as usize])
-                    .collect(),
+                K::SelfIntersection | K::CoplanarOverlap | K::DegenerateFace => {
+                    problem_faces(p, ids).collect()
+                }
                 K::NonManifoldEdge => {
                     let (Some(f), Some(e)) = (p.face, p.edge) else {
                         continue;
@@ -1495,16 +1359,12 @@ impl Global {
                 _ => continue,
             };
             for &f in &faces {
-                for e in 0..3 {
-                    out.push(Change::Flip(f, e));
-                }
+                out.extend((0..3).map(|e| Change::Flip(f, e)));
             }
-            let pairs: Vec<(usize, usize)> = (0..faces.len())
-                .flat_map(|i| (i + 1..faces.len()).map(move |j| (i, j)))
-                .map(|(i, j)| (faces[i], faces[j]))
-                .collect();
-            for (f, o) in pairs {
-                self.pair_candidates(f, o, &mut out);
+            for (i, &f) in faces.iter().enumerate() {
+                for &o in &faces[i + 1..] {
+                    self.pair_candidates(f, o, &mut out);
+                }
             }
         }
         let mut seen = HashSet::new();
@@ -1527,8 +1387,7 @@ impl Global {
     fn pair_candidates(&self, f: usize, o: usize, out: &mut Vec<Change>) {
         out.push(Change::Join(f, o));
         for (a, b) in [(f, o), (o, f)] {
-            let tb = self.tris[b];
-            let cb = tb.map(|i| self.v[i as usize]);
+            let (tb, cb) = (self.tris[b], self.corners(b));
             for h in self.tris[a] {
                 if tb.contains(&h) {
                     continue;
@@ -1565,7 +1424,7 @@ impl Global {
     /// nothing, when none lowers it. Each applied change lowers the count of
     /// problems of the whole mesh by at least one, since faces outside the
     /// changed box and their pairs are the same before and after.
-    fn descend(&mut self, report: &wireframes_core::MeshReport, ids: &[usize]) -> Option<Change> {
+    fn descend(&mut self, report: &MeshReport, ids: &[usize]) -> Option<Change> {
         let mut best: Option<(usize, Change, Global)> = None;
         for c in self.candidates(report, ids) {
             let mut next = self.clone();
@@ -1586,16 +1445,17 @@ impl Global {
         Some(c)
     }
 
-    fn push(&mut self, t: [u32; 3], like: usize) {
+    fn push(&mut self, t: [u32; 3], like: usize) -> usize {
+        let f = self.tris.len();
         self.tris.push(t);
-        self.alive
-            .push(t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        self.alive.push(!has_dup(t));
         self.src.push(self.src[like]);
         if !self.nrm.is_empty() {
             self.nrm.push(self.nrm[like]);
         }
         self.orig.push(self.orig[like]);
-        self.note(self.tris.len() - 1);
+        self.note(f);
+        f
     }
 
     /// Inserts vertex `h` into face `g`: on its edge `e` (from corner `e` to
@@ -1609,46 +1469,48 @@ impl Global {
         if t.iter().any(|&x| copy(x)) {
             return false;
         }
-        let twin = |g2: &Global, n: [u32; 3]| {
-            g2.faces_at(n[0]).into_iter().any(|x| {
-                let u = g2.tris[x];
+        let (kill, new): (Vec<usize>, Vec<([u32; 3], usize)>) = match e {
+            None => (
+                vec![g],
+                (0..3).map(|k| ([t[k], t[(k + 1) % 3], h], g)).collect(),
+            ),
+            Some(e) => {
+                let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
+                let &[g2] = self.running(b, a).as_slice() else {
+                    return false;
+                };
+                let d = opp_vertex(self.tris[g2], b);
+                if copy(d) {
+                    return false;
+                }
+                (
+                    vec![g, g2],
+                    vec![
+                        ([a, h, c], g),
+                        ([h, b, c], g),
+                        ([b, h, d], g2),
+                        ([h, a, d], g2),
+                    ],
+                )
+            }
+        };
+        let has_twin = |n: [u32; 3]| {
+            self.faces_at(n[0]).into_iter().any(|x| {
+                let u = self.tris[x];
                 (0..3).any(|k| u == [n[k], n[(k + 1) % 3], n[(k + 2) % 3]])
             })
         };
-        match e {
-            None => {
-                if (0..3).any(|k| twin(self, [t[k], t[(k + 1) % 3], h])) {
-                    return false;
-                }
-                self.alive[g] = false;
-                for k in 0..3 {
-                    self.push([t[k], t[(k + 1) % 3], h], g);
-                }
-            }
-            Some(e) => {
-                let (a, b, c) = (t[e], t[(e + 1) % 3], t[(e + 2) % 3]);
-                let opp = self.running(b, a);
-                if opp.len() != 1 {
-                    return false;
-                }
-                let g2 = opp[0];
-                let u = self.tris[g2];
-                let k = (0..3).find(|&k| u[k] == b).expect("runs the edge");
-                let d = u[(k + 2) % 3];
-                if copy(d)
-                    || [[a, h, c], [h, b, c], [b, h, d], [h, a, d]]
-                        .into_iter()
-                        .any(|n| n[0] != n[2] && n[1] != n[2] && twin(self, n))
-                {
-                    return false;
-                }
-                self.alive[g] = false;
-                self.alive[g2] = false;
-                self.push([a, h, c], g);
-                self.push([h, b, c], g);
-                self.push([b, h, d], g2);
-                self.push([h, a, d], g2);
-            }
+        if new
+            .iter()
+            .any(|&(n, _)| (e.is_none() || (n[0] != n[2] && n[1] != n[2])) && has_twin(n))
+        {
+            return false;
+        }
+        for f in kill {
+            self.alive[f] = false;
+        }
+        for (n, like) in new {
+            self.push(n, like);
         }
         true
     }
@@ -1743,7 +1605,7 @@ pub(crate) fn materialize(d: Draft, descend: bool) -> Result<Rounded> {
 /// over all shells. Also returns whether the mesh is a solid.
 fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     let nv = d.home.len();
-    let rho: Vec<f64> = d.err.iter().map(|e| up(norm(*e))).collect();
+    let rho: Vec<f64> = d.err.iter().map(|e| up(vec3::norm(*e))).collect();
     let raw: Vec<[[f64; 3]; 3]> = d
         .triangles
         .iter()
@@ -1764,46 +1626,19 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         step_bound: step_bound(nv, d.triangles.len()),
         ..RoundingReport::default()
     };
-    let mut g = Global {
-        v: vec![],
-        point: vec![],
-        rows: vec![],
-        tris: vec![],
-        src: vec![],
-        nrm: vec![],
-        alive: vec![],
-        to: vec![],
-        orig: vec![],
-        at: vec![],
-        span: vec![],
-    };
+    let mut g = Global::default();
     let mut origin: Vec<Option<u32>> = vec![None; nv];
     let mut err_g: Vec<f64> = vec![];
     for faces in &d.shells {
-        let mut local: HashMap<u32, u32> = HashMap::new();
-        let mut verts: Vec<u32> = vec![];
-        let tris: Vec<[u32; 3]> = faces
-            .iter()
-            .map(|&f| {
-                d.triangles[f as usize].map(|i| {
-                    *local.entry(i).or_insert_with(|| {
-                        verts.push(i);
-                        verts.len() as u32 - 1
-                    })
-                })
-            })
-            .collect();
-        let shell = Assembled {
-            vertices: verts.iter().map(|&i| d.home[i as usize]).collect(),
-            triangles: tris,
-            vertex_rows: verts.iter().map(|&i| d.rows[i as usize]).collect(),
-            face_source: faces.iter().map(|&f| d.face_source[f as usize]).collect(),
-            normal: if d.normal.is_empty() {
-                vec![]
-            } else {
-                faces.iter().map(|&f| d.normal[f as usize]).collect()
-            },
-        };
+        let fidx: Vec<usize> = faces.iter().map(|&f| f as usize).collect();
+        let (shell, verts, _) = compact_assembled(
+            &d.home,
+            &d.rows,
+            &d.triangles,
+            &d.face_source,
+            &d.normal,
+            &fidx,
+        );
         let point: Vec<u32> = verts.iter().map(|&i| d.point[i as usize]).collect();
         let err: Vec<[f64; 3]> = verts.iter().map(|&i| d.err[i as usize]).collect();
         let (out, kept, fwd, c) = collapse_rounded(shell, &point, &err, cap);
@@ -1812,12 +1647,10 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         report.cancelled_faces += c.cancelled;
         report.steps += c.merged + c.collapsed + c.cancelled / 2 + c.flips + c.rounds;
         let base = g.v.len() as u32;
-        for (k, &i) in verts.iter().enumerate() {
-            origin[i as usize] = fwd[k].map(|o| o + base);
-        }
-        let mut best: Vec<f64> = vec![0.0; out.vertices.len()];
+        let mut best = vec![0.0f64; out.vertices.len()];
         for (k, &i) in verts.iter().enumerate() {
             if let Some(o) = fwd[k] {
+                origin[i as usize] = Some(o + base);
                 best[o as usize] = best[o as usize].max(rho[i as usize]);
             }
         }
@@ -1827,7 +1660,7 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         g.rows.extend(out.vertex_rows);
         g.tris
             .extend(out.triangles.iter().map(|t| t.map(|i| i + base)));
-        g.alive.extend(out.triangles.iter().map(|_| true));
+        g.alive.resize(g.tris.len(), true);
         g.src.extend(out.face_source);
         g.nrm.extend(out.normal);
     }
@@ -1837,17 +1670,18 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     g.index();
     for (i, o) in origin.iter().enumerate() {
         if let Some(o) = *o {
-            let at = g.v[o as usize];
-            for k in 0..3 {
-                let s = up((at[k] - d.home[i][k]).abs() + d.err[i][k]);
-                g.span[o as usize][k] = g.span[o as usize][k].max(s);
-            }
+            max_move_dist(
+                &mut g.span[o as usize],
+                g.v[o as usize],
+                d.home[i],
+                d.err[i],
+            );
         }
     }
     report.step_bound = report
         .step_bound
         .saturating_add(global_step_bound(g.v.len(), g.tris.len()));
-    if cap && d.closed && !is_solid(&g)? {
+    if cap && d.closed && !g.is_solid()? {
         let before = (g.clone(), report.clone());
         let mut done: HashSet<(u32, u32)> = HashSet::new();
         let (mut zips, zip_limit) = (0usize, zip_bound(g.v.len(), g.tris.len()));
@@ -1872,9 +1706,7 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
                 let seeds: HashSet<usize> = found
                     .problems
                     .iter()
-                    .flat_map(|p| [p.face, p.other])
-                    .flatten()
-                    .map(|f| ids[f as usize])
+                    .flat_map(|p| problem_faces(p, &ids))
                     .collect();
                 let zipped = g.zip_flat_runs(&seeds);
                 if zipped > 0 {
@@ -1884,13 +1716,14 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
                     continue;
                 }
             }
-            let (mut inserted, mut collapsed) = (0, 0);
-            if descents == 0 {
-                (inserted, collapsed) = g.insert_hot_points(&found, &ids, &mut done, false);
-                if inserted + collapsed == 0 {
-                    (inserted, collapsed) = g.insert_hot_points(&found, &ids, &mut done, true);
+            let (inserted, collapsed) = if descents == 0 {
+                match g.insert_hot_points(&found, &ids, &mut done, false) {
+                    (0, 0) => g.insert_hot_points(&found, &ids, &mut done, true),
+                    pair => pair,
                 }
-            }
+            } else {
+                (0, 0)
+            };
             report.inserted_points += inserted;
             report.collapsed_edges += collapsed;
             report.steps += inserted + collapsed;
@@ -1911,7 +1744,7 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
                 break;
             }
         }
-        if !is_solid(&g)? {
+        if !g.is_solid()? {
             (g, report) = before;
         }
     }
@@ -1921,48 +1754,23 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         report.steps,
         report.step_bound
     );
-    let resolve = |mut i: u32| {
-        while g.to[i as usize] != i {
-            i = g.to[i as usize];
-        }
-        i
-    };
-    let mut out = Assembled {
-        vertices: vec![],
-        triangles: vec![],
-        vertex_rows: vec![],
-        face_source: vec![],
-        normal: vec![],
-    };
-    let mut new_id: Vec<Option<u32>> = vec![None; g.v.len()];
-    for f in g.live().collect::<Vec<_>>() {
-        out.triangles.push(g.tris[f].map(|i| {
-            *new_id[i as usize].get_or_insert_with(|| {
-                out.vertices.push(g.v[i as usize]);
-                out.vertex_rows.push(g.rows[i as usize]);
-                out.vertices.len() as u32 - 1
-            })
-        }));
-        out.face_source.push(g.src[f]);
-        if !g.nrm.is_empty() {
-            out.normal.push(g.nrm[f]);
-        }
-    }
+    let live: Vec<usize> = g.live().collect();
+    let (out, _, new_id) = compact_assembled(&g.v, &g.rows, &g.tris, &g.src, &g.nrm, &live);
     report.rounded_vertices = out.vertex_rows.iter().filter(|r| r.is_none()).count();
-    let mut moved: HashSet<u32> = HashSet::new();
-    let mut moved_input: HashSet<u32> = HashSet::new();
+    let (mut moved, mut moved_input) = (HashSet::new(), HashSet::new());
     let ends: Vec<Option<u32>> = (0..nv)
-        .map(|i| origin[i].map(resolve).and_then(|o| new_id[o as usize]))
+        .map(|i| {
+            origin[i]
+                .map(|o| resolve_rep(&g.to, o))
+                .and_then(|o| new_id[o as usize])
+        })
         .collect();
-    for i in 0..nv {
-        let Some(o) = ends[i] else {
+    for (i, e) in ends.iter().enumerate() {
+        let Some(o) = *e else {
             continue;
         };
         let at = out.vertices[o as usize];
-        for k in 0..3 {
-            let dist = up((at[k] - d.home[i][k]).abs() + d.err[i][k]);
-            report.max_move[k] = report.max_move[k].max(dist);
-        }
+        max_move_dist(&mut report.max_move, at, d.home[i], d.err[i]);
         if at != d.home[i] {
             moved.insert(d.point[i]);
             if d.rows[i].is_some() {
@@ -1972,18 +1780,18 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     }
     report.moved_vertices = moved.len();
     report.moved_input_vertices = moved_input.len();
-    for p in &out.vertices {
-        for k in 0..3 {
-            report.move_bound[k] = report.move_bound[k].max(move_cap(*p));
-        }
-    }
+    report.move_bound = [out
+        .vertices
+        .iter()
+        .map(|&p| move_cap(p))
+        .fold(0.0, f64::max); 3];
     let after: Vec<[[f64; 3]; 3]> = out
         .triangles
         .iter()
         .map(|t| t.map(|i| out.vertices[i as usize]))
         .collect();
     report.volume_bound = up(rounding_bound + volume_change(&raw, &after));
-    let solid = is_solid(&g)?;
+    let solid = g.is_solid()?;
     Ok((
         Rounded {
             mesh: out,
@@ -1993,11 +1801,6 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         },
         solid,
     ))
-}
-
-fn is_solid(g: &Global) -> Result<bool> {
-    let (m, ids) = g.mesh()?;
-    Ok(ids.is_empty() || m.validate(0.0)?.summary.is_solid())
 }
 
 /// `mesh` when the rounding certified it and `validate` passes it as a solid,

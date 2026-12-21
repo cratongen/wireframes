@@ -1,8 +1,9 @@
 use std::ops::Range;
 
-use crate::mesh::check_finite;
+use crate::intersect::on_segment_2d;
+use crate::mesh::{check_rows, impl_spatial_meta};
 use crate::predicates::{Sign, orient2d};
-use crate::{Aabb, Column, Error, Result, Table, units};
+use crate::{Column, Error, Result, Table, tolerance, units, vec3};
 
 /// 3D strings grouped into features. A closed part does not repeat its first
 /// vertex; in plan, a feature's inside is even-odd over its closed parts.
@@ -21,6 +22,8 @@ pub struct Polylines {
     pub length_unit: Option<String>,
 }
 
+impl_spatial_meta!(Polylines, vertices, "vertices", "polylines have");
+
 fn check_offsets(what: &str, offsets: &[u32], total: usize) -> Result<()> {
     if offsets.first() != Some(&0) || *offsets.last().expect("non-empty") as usize != total {
         return Err(Error::invalid(format!(
@@ -37,21 +40,15 @@ fn check_offsets(what: &str, offsets: &[u32], total: usize) -> Result<()> {
 
 fn in_ring(xy: [f64; 2], ring: &[[f64; 3]]) -> bool {
     let mut inside = false;
+    let p = [xy[0], xy[1], 0.0];
     for i in 0..ring.len() {
         let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        let (a, b) = ([a[0], a[1]], [b[0], b[1]]);
-        let o = Sign::of(orient2d(a, b, xy));
-        if o == Sign::Zero
-            && xy[0] >= a[0].min(b[0])
-            && xy[0] <= a[0].max(b[0])
-            && xy[1] >= a[1].min(b[1])
-            && xy[1] <= a[1].max(b[1])
-        {
+        if on_segment_2d(p, a, b, 2) {
             return true;
         }
         if (a[1] > xy[1]) != (b[1] > xy[1]) {
-            let up = b[1] > a[1];
-            if (o == Sign::Positive) == up {
+            let o = Sign::of(orient2d([a[0], a[1]], [b[0], b[1]], xy));
+            if (o == Sign::Positive) == (b[1] > a[1]) {
                 inside = !inside;
             }
         }
@@ -90,7 +87,7 @@ impl Polylines {
         closed: Vec<bool>,
         attributes: Table,
     ) -> Result<Polylines> {
-        check_finite("vertices", &vertices)?;
+        tolerance::check_finite(&vertices, "vertices")?;
         check_offsets("part", &parts, vertices.len())?;
         let n_parts = parts.len() - 1;
         check_offsets("feature", &features, n_parts)?;
@@ -111,12 +108,7 @@ impl Polylines {
             }
         }
         let n_features = features.len() - 1;
-        if attributes.rows() != n_features {
-            return Err(Error::invalid(format!(
-                "attribute table has {} rows, there are {n_features} features",
-                attributes.rows()
-            )));
-        }
+        check_rows("attribute", &attributes, n_features, Some("features"))?;
         let nv = vertices.len();
         Ok(Polylines {
             vertices,
@@ -145,13 +137,9 @@ impl Polylines {
             )));
         }
         let mut features = vec![0u32];
-        let mut prev: Option<u32> = None;
         for (p, &f) in feature_of_part.iter().enumerate() {
-            let ok = match prev {
-                None => f == 0,
-                Some(q) => f == q || f == q + 1,
-            };
-            if !ok {
+            let prev = (p > 0).then(|| feature_of_part[p - 1]);
+            if !prev.map_or(f == 0, |q| f == q || f == q + 1) {
                 return Err(Error::invalid(
                     "feature_of_part must start at 0 and increase by at most 1",
                 ));
@@ -159,7 +147,6 @@ impl Polylines {
             if prev.is_some_and(|q| f != q) {
                 features.push(p as u32);
             }
-            prev = Some(f);
         }
         if n > 0 {
             features.push(n as u32);
@@ -175,13 +162,12 @@ impl Polylines {
     }
 
     pub fn with_vertex_attributes(mut self, table: Table) -> Result<Polylines> {
-        if table.rows() != self.vertices.len() {
-            return Err(Error::invalid(format!(
-                "vertex attribute table has {} rows, there are {} vertices",
-                table.rows(),
-                self.vertices.len()
-            )));
-        }
+        check_rows(
+            "vertex attribute",
+            &table,
+            self.vertices.len(),
+            Some("vertices"),
+        )?;
         self.vertex_attributes = table;
         Ok(self)
     }
@@ -255,13 +241,7 @@ impl Polylines {
     }
 
     pub fn with_attributes(mut self, table: Table) -> Result<Polylines> {
-        if table.rows() != self.len() {
-            return Err(Error::invalid(format!(
-                "attribute table has {} rows, there are {} features",
-                table.rows(),
-                self.len()
-            )));
-        }
+        check_rows("attribute", &table, self.len(), Some("features"))?;
         self.attributes = table;
         Ok(self)
     }
@@ -280,15 +260,11 @@ impl Polylines {
             }
             features.push(parts.len() as u32 - 1);
         }
-        let mut out = Polylines::new(vertices, parts, features, closed, attributes)?
-            .with_vertex_attributes(self.vertex_attributes.take(&rows))?;
-        out.crs.clone_from(&self.crs);
-        out.length_unit.clone_from(&self.length_unit);
-        Ok(out)
-    }
-
-    pub fn bounds(&self) -> Option<Aabb> {
-        (!self.vertices.is_empty()).then(|| Aabb::from_points(&self.vertices))
+        Ok(
+            Polylines::new(vertices, parts, features, closed, attributes)?
+                .with_vertex_attributes(self.vertex_attributes.take(&rows))?
+                .with_meta(&self.crs, &self.length_unit),
+        )
     }
 
     pub fn concat(items: &[&Polylines]) -> Result<Polylines> {
@@ -310,26 +286,23 @@ impl Polylines {
             attributes = Table::concat(&attributes, &it.attributes)?;
             vattr = Table::concat(&vattr, &it.vertex_attributes)?;
         }
-        let mut out = Polylines::new(vertices, parts, features, closed, attributes)?
-            .with_vertex_attributes(vattr)?;
-        out.crs = labels.0;
-        out.length_unit = labels.1;
-        Ok(out)
+        Ok(
+            Polylines::new(vertices, parts, features, closed, attributes)?
+                .with_vertex_attributes(vattr)?
+                .with_meta(&labels.0, &labels.1),
+        )
     }
 
     /// 3D length per feature, closed parts including their closing segment.
     pub fn length(&self) -> Vec<f64> {
-        let dist = |a: [f64; 3], b: [f64; 3]| {
-            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-        };
         (0..self.len())
             .map(|f| {
                 self.feature_parts(f)
                     .map(|p| {
                         let v = self.part(p);
-                        let open: f64 = v.windows(2).map(|w| dist(w[0], w[1])).sum();
+                        let open: f64 = v.windows(2).map(|w| vec3::dist(w[0], w[1])).sum();
                         open + if self.closed[p] {
-                            dist(v[v.len() - 1], v[0])
+                            vec3::dist(v[v.len() - 1], v[0])
                         } else {
                             0.0
                         }
@@ -390,40 +363,11 @@ impl Polylines {
         let inside = signed && fs.into_iter().any(|f| self.feature_contains(f, xy));
         Some(if inside { -d } else { d })
     }
-
-    pub fn with_crs(mut self, crs: Option<String>) -> Polylines {
-        self.crs = crs;
-        self
-    }
-
-    pub fn with_length_unit(mut self, unit: Option<String>) -> Polylines {
-        self.length_unit = unit;
-        self
-    }
-
-    pub fn with_vertices(mut self, vertices: Vec<[f64; 3]>) -> Result<Polylines> {
-        if vertices.len() != self.vertices.len() {
-            return Err(Error::invalid(format!(
-                "vertices has {} rows, polylines have {}",
-                vertices.len(),
-                self.vertices.len()
-            )));
-        }
-        check_finite("vertices", &vertices)?;
-        self.vertices = vertices;
-        Ok(self)
-    }
 }
 
 fn on_ring(xy: [f64; 2], ring: &[[f64; 3]]) -> bool {
-    (0..ring.len()).any(|i| {
-        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        orient2d([a[0], a[1]], [b[0], b[1]], xy) == 0.0
-            && xy[0] >= a[0].min(b[0])
-            && xy[0] <= a[0].max(b[0])
-            && xy[1] >= a[1].min(b[1])
-            && xy[1] <= a[1].max(b[1])
-    })
+    let p = [xy[0], xy[1], 0.0];
+    (0..ring.len()).any(|i| on_segment_2d(p, ring[i], ring[(i + 1) % ring.len()], 2))
 }
 
 #[cfg(test)]

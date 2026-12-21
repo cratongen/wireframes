@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use wireframes_core::units::length_factor;
 use wireframes_io::{Data, DxfEntity, Format, ReadOptions, WriteOptions};
 
-use crate::containers::{PyMesh, PyPointSet, PyPolylines, PyUnstructuredGrid};
+use crate::containers::{PyMesh, PyPointSet, PyPolylines, PyUnstructuredGrid, register_items};
 use crate::errors::{invalid, to_py};
 
 fn load(
@@ -19,11 +19,7 @@ fn load(
         .map_err(to_py)?;
     let unit = match (length_unit, data.length_unit.clone()) {
         (Some(given), Some(file)) => {
-            let (a, b) = (
-                length_factor(&given).map_err(to_py)?,
-                length_factor(&file).map_err(to_py)?,
-            );
-            if a != b {
+            if length_factor(&given).map_err(to_py)? != length_factor(&file).map_err(to_py)? {
                 return Err(invalid(format!(
                     "{}: length_unit {given:?} disagrees with the file unit {file:?}",
                     path.display()
@@ -62,7 +58,7 @@ fn _read(
         d.mesh.map(PyMesh::from),
         d.polylines.map(PyPolylines::from),
         d.points.map(PyPointSet::from),
-        d.grid.map(|g| PyUnstructuredGrid { inner: g }),
+        d.grid.map(PyUnstructuredGrid::from),
         d.length_unit,
         d.warnings,
     )
@@ -73,141 +69,76 @@ fn none_in(path: &std::path::Path, what: &str) -> PyErr {
     invalid(format!("{}: file holds no {what}", path.display()))
 }
 
-/// The mesh in the file at `path`.
-///
-/// Parameters
-/// ----------
-/// path : str or PathLike
-///     File to read; see ``wireframes.read`` for the formats.
-/// crs, length_unit : str, optional
-///     Labels of the result; None takes the unit the file declares.
-///
-/// Raises
-/// ------
-/// InvalidInput
-///     When the file holds no mesh, or `length_unit` disagrees with the unit
-///     the file declares.
-/// FileError
-///     When the file cannot be read or its content is malformed.
-///
-/// Examples
-/// --------
-/// >>> import pathlib, tempfile
-/// >>> folder = pathlib.Path(tempfile.mkdtemp())
-/// >>> wf.write(folder / "box_tr.csv", wf.datasets.box([0, 0, 0], [2, 2, 2]))
-/// >>> wf.read_mesh(folder / "box_pt.csv", crs="EPSG:31983").crs
-/// 'EPSG:31983'
-#[pyfunction]
-#[pyo3(signature = (path, *, crs=None, length_unit=None))]
-fn read_mesh(
-    py: Python,
-    path: PathBuf,
-    crs: Option<String>,
-    length_unit: Option<String>,
-) -> PyResult<PyMesh> {
-    let d = load(py, &path, crs, length_unit)?;
-    Ok(d.mesh.ok_or_else(|| none_in(&path, "mesh"))?.into())
+macro_rules! read_fn {
+    ($name:ident, $field:ident, $ret:ty, $summary:literal, $examples:literal) => {
+        #[doc = concat!($summary)]
+        ///
+        /// Parameters
+        /// ----------
+        /// path : str or PathLike
+        ///     File to read; see ``wireframes.read`` for the formats.
+        /// crs, length_unit : str, optional
+        ///     Labels of the result; None takes the unit the file declares.
+        ///
+        /// Raises
+        /// ------
+        /// InvalidInput
+        #[doc = concat!("    When the file holds no ", stringify!($field), ",")]
+        ///     or `length_unit` disagrees with the unit the file declares.
+        /// FileError
+        ///     When the file cannot be read or its content is malformed.
+        ///
+        /// Examples
+        /// --------
+        #[doc = concat!($examples)]
+        #[pyfunction]
+        #[pyo3(signature = (path, *, crs=None, length_unit=None))]
+        fn $name(
+            py: Python,
+            path: PathBuf,
+            crs: Option<String>,
+            length_unit: Option<String>,
+        ) -> PyResult<$ret> {
+            let d = load(py, &path, crs, length_unit)?;
+            Ok(d.$field
+                .ok_or_else(|| none_in(&path, stringify!($field)))?
+                .into())
+        }
+    };
 }
 
-/// The polylines in the file at `path`; see ``read_mesh``.
-///
-/// Parameters
-/// ----------
-/// path : str or PathLike
-///     File to read; see ``wireframes.read`` for the formats.
-/// crs, length_unit : str, optional
-///     Labels of the result; None takes the unit the file declares.
-///
-/// Raises
-/// ------
-/// InvalidInput
-///     When the file holds no polylines, or `length_unit` disagrees with the unit
-///     the file declares.
-/// FileError
-///     When the file cannot be read or its content is malformed.
-///
-/// Examples
-/// --------
-/// >>> import pathlib, tempfile
-/// >>> folder = pathlib.Path(tempfile.mkdtemp())
-/// >>> wf.write(folder / "holes.dxf", wf.datasets.drillholes(n=3), skip_unsupported_columns=True)
-/// >>> len(wf.read_polylines(folder / "holes.dxf"))
-/// 3
-#[pyfunction]
-#[pyo3(signature = (path, *, crs=None, length_unit=None))]
-fn read_polylines(
-    py: Python,
-    path: PathBuf,
-    crs: Option<String>,
-    length_unit: Option<String>,
-) -> PyResult<PyPolylines> {
-    let d = load(py, &path, crs, length_unit)?;
-    Ok(d.polylines
-        .ok_or_else(|| none_in(&path, "polylines"))?
-        .into())
-}
-
-/// The points in the file at `path`; see ``read_mesh``.
-///
-/// Parameters
-/// ----------
-/// path : str or PathLike
-///     File to read; see ``wireframes.read`` for the formats.
-/// crs, length_unit : str, optional
-///     Labels of the result; None takes the unit the file declares.
-///
-/// Raises
-/// ------
-/// InvalidInput
-///     When the file holds no points, or `length_unit` disagrees with the unit
-///     the file declares.
-/// FileError
-///     When the file cannot be read or its content is malformed.
-///
-/// Examples
-/// --------
-/// >>> import pathlib, tempfile
-/// >>> folder = pathlib.Path(tempfile.mkdtemp())
-/// >>> wf.write(folder / "collars.vtk", wf.PointSet([[0, 0, 0], [1, 1, 1]], {"au": [1.5, 2.0]}))
-/// >>> wf.read_points(folder / "collars.vtk")["au"].tolist()
-/// [1.5, 2.0]
-#[pyfunction]
-#[pyo3(signature = (path, *, crs=None, length_unit=None))]
-fn read_points(
-    py: Python,
-    path: PathBuf,
-    crs: Option<String>,
-    length_unit: Option<String>,
-) -> PyResult<PyPointSet> {
-    let d = load(py, &path, crs, length_unit)?;
-    Ok(d.points.ok_or_else(|| none_in(&path, "points"))?.into())
-}
+read_fn!(
+    read_mesh,
+    mesh,
+    PyMesh,
+    "The mesh in the file at `path`.",
+    ">>> import pathlib, tempfile\n>>> folder = pathlib.Path(tempfile.mkdtemp())\n>>> wf.write(folder / \"box_tr.csv\", wf.datasets.box([0, 0, 0], [2, 2, 2]))\n>>> wf.read_mesh(folder / \"box_pt.csv\", crs=\"EPSG:31983\").crs\n'EPSG:31983'"
+);
+read_fn!(
+    read_polylines,
+    polylines,
+    PyPolylines,
+    "The polylines in the file at `path`; see ``read_mesh``.",
+    ">>> import pathlib, tempfile\n>>> folder = pathlib.Path(tempfile.mkdtemp())\n>>> wf.write(folder / \"holes.dxf\", wf.datasets.drillholes(n=3), skip_unsupported_columns=True)\n>>> len(wf.read_polylines(folder / \"holes.dxf\"))\n3"
+);
+read_fn!(
+    read_points,
+    points,
+    PyPointSet,
+    "The points in the file at `path`; see ``read_mesh``.",
+    ">>> import pathlib, tempfile\n>>> folder = pathlib.Path(tempfile.mkdtemp())\n>>> wf.write(folder / \"collars.vtk\", wf.PointSet([[0, 0, 0], [1, 1, 1]], {\"au\": [1.5, 2.0]}))\n>>> wf.read_points(folder / \"collars.vtk\")[\"au\"].tolist()\n[1.5, 2.0]"
+);
 
 fn data_arg(data: &Bound<PyAny>) -> PyResult<Data> {
-    if let Ok(m) = data.cast::<PyMesh>() {
-        return Ok(Data {
-            mesh: Some(m.get().inner.clone()),
-            ..Data::default()
-        });
+    macro_rules! direct {
+        ($($field:ident => $ty:ty),+ $(,)?) => {
+            $(if let Ok(v) = data.cast::<$ty>() {
+                return Ok(Data { $field: Some(v.get().inner.clone()), ..Data::default() });
+            })+
+        };
     }
-    if let Ok(p) = data.cast::<PyPolylines>() {
-        return Ok(Data {
-            polylines: Some(p.get().inner.clone()),
-            ..Data::default()
-        });
-    }
-    if let Ok(p) = data.cast::<PyPointSet>() {
-        return Ok(Data {
-            points: Some(p.get().inner.clone()),
-            ..Data::default()
-        });
-    }
-    if let Ok(g) = data.cast::<PyUnstructuredGrid>() {
-        return Ok(Data {
-            grid: Some(g.get().inner.clone()),
-            ..Data::default()
-        });
-    }
+    direct!(mesh => PyMesh, polylines => PyPolylines, points => PyPointSet, grid => PyUnstructuredGrid);
+
     let bad = || invalid("data must be a Mesh, Polylines, PointSet, UnstructuredGrid or Dataset");
     if !data.hasattr("warnings")? {
         return Err(bad());
@@ -216,43 +147,18 @@ fn data_arg(data: &Bound<PyAny>) -> PyResult<Data> {
         let v = data.getattr(name)?;
         Ok((!v.is_none()).then_some(v))
     };
+    macro_rules! field {
+        ($name:literal, $ty:ty) => {
+            part($name)?
+                .map(|m| Ok::<_, PyErr>(m.cast::<$ty>().map_err(|_| bad())?.get().inner.clone()))
+                .transpose()?
+        };
+    }
     Ok(Data {
-        mesh: part("mesh")?
-            .map(|m| Ok::<_, PyErr>(m.cast::<PyMesh>().map_err(|_| bad())?.get().inner.clone()))
-            .transpose()?,
-        polylines: part("polylines")?
-            .map(|m| {
-                Ok::<_, PyErr>(
-                    m.cast::<PyPolylines>()
-                        .map_err(|_| bad())?
-                        .get()
-                        .inner
-                        .clone(),
-                )
-            })
-            .transpose()?,
-        points: part("points")?
-            .map(|m| {
-                Ok::<_, PyErr>(
-                    m.cast::<PyPointSet>()
-                        .map_err(|_| bad())?
-                        .get()
-                        .inner
-                        .clone(),
-                )
-            })
-            .transpose()?,
-        grid: part("grid")?
-            .map(|m| {
-                Ok::<_, PyErr>(
-                    m.cast::<PyUnstructuredGrid>()
-                        .map_err(|_| bad())?
-                        .get()
-                        .inner
-                        .clone(),
-                )
-            })
-            .transpose()?,
+        mesh: field!("mesh", PyMesh),
+        polylines: field!("polylines", PyPolylines),
+        points: field!("points", PyPointSet),
+        grid: field!("grid", PyUnstructuredGrid),
         length_unit: part("length_unit")?.map(|u| u.extract()).transpose()?,
         warnings: vec![],
     })
@@ -343,10 +249,5 @@ fn write(
 }
 
 pub(crate) fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(_read, m)?)?;
-    m.add_function(wrap_pyfunction!(read_mesh, m)?)?;
-    m.add_function(wrap_pyfunction!(read_polylines, m)?)?;
-    m.add_function(wrap_pyfunction!(read_points, m)?)?;
-    m.add_function(wrap_pyfunction!(write, m)?)?;
-    Ok(())
+    register_items!(m; []; [_read, read_mesh, read_polylines, read_points, write])
 }

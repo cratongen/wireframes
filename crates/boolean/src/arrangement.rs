@@ -6,12 +6,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use rayon::prelude::*;
-use wireframes_core::predicates::{Sign, kept_axes, projection_axis, side_of_plane};
-use wireframes_core::tolerance::canonical;
+use wireframes_core::exact;
+use wireframes_core::predicates::{Sign, projection_axis, side_of_plane};
+use wireframes_core::tolerance::{canonical, key3};
 use wireframes_core::{Bvh, Error, Mesh, Result};
 
 use crate::hp::{self, Plane, Pt};
-use crate::triangulate::{Geom, cdt};
+use crate::triangulate::{PtGeom, cdt};
+use crate::util::{ekey, sort_dedup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loc {
@@ -109,14 +111,7 @@ fn pair(t: &Face, g: &Face, pt: &Plane, pg: &Plane) -> Option<PairOut> {
     if sg[0] != Sign::Zero && sg.iter().all(|s| *s == sg[0]) {
         return None;
     }
-    let nt = pt.normal_exp();
-    let ng = pg.normal_exp();
-    let dir: Vec<wireframes_core::exact::Expansion> = (0..3)
-        .map(|k| {
-            let (i, j) = kept_axes(k);
-            nt[i].product(&ng[j]).diff(&nt[j].product(&ng[i]))
-        })
-        .collect();
+    let dir = exact::cross(pt.normal_exp(), pg.normal_exp());
     let k = (0..3)
         .filter(|&k| dir[k].sign() != Sign::Zero)
         .max_by(|&a, &b| dir[a].estimate().abs().total_cmp(&dir[b].estimate().abs()))
@@ -129,24 +124,16 @@ fn pair(t: &Face, g: &Face, pt: &Plane, pg: &Plane) -> Option<PairOut> {
     let b = sort(plane_section(&g.c, sg, pt));
     let (a0, a1) = (&a[0], &a[a.len() - 1]);
     let (b0, b1) = (&b[0], &b[b.len() - 1]);
-    let full = |x: &(Pt, Loc), from_t: bool, other: Option<&(Pt, Loc)>| -> (Pt, Loc, Loc) {
-        match (from_t, other) {
-            (true, Some(o)) => (x.0.clone(), x.1, o.1),
-            (false, Some(o)) => (x.0.clone(), o.1, x.1),
-            (true, None) => (x.0.clone(), x.1, loc_in(&x.0, &g.c, g.drop)),
-            (false, None) => (x.0.clone(), loc_in(&x.0, &t.c, t.drop), x.1),
+    let pick = |x: &(Pt, Loc), y: &(Pt, Loc), want_max: bool| -> (Pt, Loc, Loc) {
+        match hp::cmp_axis(&x.0, &y.0, k) {
+            Ordering::Equal => (x.0.clone(), x.1, y.1),
+            o if (o == Ordering::Greater) == want_max => {
+                (x.0.clone(), x.1, loc_in(&x.0, &g.c, g.drop))
+            }
+            _ => (y.0.clone(), loc_in(&y.0, &t.c, t.drop), y.1),
         }
     };
-    let lo = match hp::cmp_axis(&a0.0, &b0.0, k) {
-        Ordering::Equal => full(a0, true, Some(b0)),
-        Ordering::Greater => full(a0, true, None),
-        Ordering::Less => full(b0, false, None),
-    };
-    let hi = match hp::cmp_axis(&a1.0, &b1.0, k) {
-        Ordering::Equal => full(a1, true, Some(b1)),
-        Ordering::Less => full(a1, true, None),
-        Ordering::Greater => full(b1, false, None),
-    };
+    let (lo, hi) = (pick(a0, b0, true), pick(a1, b1, false));
     match hp::cmp_axis(&lo.0, &hi.0, k) {
         Ordering::Greater => None,
         Ordering::Equal => Some(PairOut {
@@ -205,13 +192,8 @@ fn coplanar_pair(t: &Face, g: &Face) -> Option<PairOut> {
     idx.sort_by(|&a, &b| hp::cmp_proj(&pts[a].0, &pts[b].0, drop));
     let or = |a: usize, b: usize, c: usize| hp::orient2d(&pts[a].0, &pts[b].0, &pts[c].0, drop);
     let mut hull: Vec<usize> = vec![];
-    for pass in 0..2 {
+    for seq in [idx.clone(), idx.iter().rev().copied().collect()] {
         let start = hull.len();
-        let seq: Vec<usize> = if pass == 0 {
-            idx.clone()
-        } else {
-            idx.iter().rev().copied().collect()
-        };
         for p in seq {
             while hull.len() >= start + 2
                 && or(hull[hull.len() - 2], hull[hull.len() - 1], p) != Sign::Positive
@@ -232,34 +214,6 @@ fn coplanar_pair(t: &Face, g: &Face) -> Option<PairOut> {
         segs,
         coplanar: true,
     })
-}
-
-struct FaceGeom<'a> {
-    pts: &'a [Pt],
-    ids: &'a [u32],
-    drop: usize,
-}
-
-impl Geom for FaceGeom<'_> {
-    fn orient(&self, a: u32, b: u32, c: u32) -> Sign {
-        let p = |i: u32| &self.pts[self.ids[i as usize] as usize];
-        hp::orient2d(p(a), p(b), p(c), self.drop)
-    }
-
-    fn cmp(&self, a: u32, b: u32) -> Ordering {
-        let p = |i: u32| &self.pts[self.ids[i as usize] as usize];
-        hp::cmp_proj(p(a), p(b), self.drop)
-    }
-
-    fn approx(&self, a: u32) -> [f64; 2] {
-        let (i, j) = kept_axes(self.drop);
-        let p = self.pts[self.ids[a as usize] as usize].approx();
-        [p[i], p[j]]
-    }
-}
-
-fn ekey(a: u32, b: u32) -> (u32, u32) {
-    if a < b { (a, b) } else { (b, a) }
 }
 
 fn cmp_pts(a: &Pt, b: &Pt) -> Ordering {
@@ -285,8 +239,7 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
     let mut canon: Vec<u32> = (0..pts.len() as u32).collect();
     let mut first: HashMap<[u64; 3], u32> = HashMap::new();
     for (i, p) in a.vertices().iter().chain(b.vertices()).enumerate() {
-        let k = p.map(|x| canonical(x).to_bits());
-        canon[i] = *first.entry(k).or_insert(i as u32);
+        canon[i] = *first.entry(key3(*p)).or_insert(i as u32);
     }
     let mut touched = vec![false; pts.len()];
     for i in n_vert[0]..pts.len() {
@@ -351,19 +304,10 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
             .chain(n_input as u32..pts.len() as u32)
             .collect();
         order.par_sort_by(|&x, &y| cmp_pts(&pts[x as usize], &pts[y as usize]).then(x.cmp(&y)));
-        let mut s = 0;
-        while s < order.len() {
-            let mut e = s + 1;
-            while e < order.len()
-                && cmp_pts(&pts[order[s] as usize], &pts[order[e] as usize]) == Ordering::Equal
-            {
-                e += 1;
+        for w in order.windows(2) {
+            if cmp_pts(&pts[w[0] as usize], &pts[w[1] as usize]) == Ordering::Equal {
+                canon[w[1] as usize] = canon[w[0] as usize];
             }
-            let rep = order[s..e].iter().copied().min().expect("non-empty group");
-            for &i in &order[s..e] {
-                canon[i as usize] = rep;
-            }
-            s = e;
         }
     }
     for v in ids.iter_mut() {
@@ -413,14 +357,13 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
                 extras[f].extend_from_slice(list);
             }
         }
-        extras[f].sort_unstable();
-        extras[f].dedup();
+        sort_dedup(&mut extras[f]);
         extras[f].retain(|p| !face.v.contains(p));
         for s in segs[f].iter_mut() {
-            *s = [s[0].min(s[1]), s[0].max(s[1])];
+            let (a, b) = ekey(s[0], s[1]);
+            *s = [a, b];
         }
-        segs[f].sort_unstable();
-        segs[f].dedup();
+        sort_dedup(&mut segs[f]);
     }
 
     let per_face: Vec<Result<Vec<Sub>>> = (0..nf)
@@ -444,9 +387,9 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
                 .map(|(i, &g)| (g, i as u32))
                 .collect();
             let lsegs: Vec<[u32; 2]> = segs[f].iter().map(|s| [pos[&s[0]], pos[&s[1]]]).collect();
-            let geom = FaceGeom {
+            let geom = PtGeom {
                 pts: &pts,
-                ids: &local,
+                ids: Some(&local),
                 drop: face.drop,
             };
             let c = cdt(&geom, local.len() as u32, &lsegs).map_err(|e| {

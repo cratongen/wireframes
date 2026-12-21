@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 
 use rayon::prelude::*;
 use wireframes_core::predicates::{Sign, orient2d};
-use wireframes_core::{Aabb, Bvh, Error, Mesh, Polylines, Result, units};
+use wireframes_core::{Aabb, Bvh, Error, Mesh, Polylines, Result, units, vec3};
 
 use crate::hp::{self, Plane, Pt};
 use crate::triangulate::{Geom, cdt, even_odd};
@@ -47,9 +47,8 @@ fn interiors_overlap(a: [P2; 3], b: [P2; 3]) -> bool {
     !separated(a, b) && !separated(b, a)
 }
 
-fn plan_box(t: &[P2]) -> Aabb {
-    let p: Vec<[f64; 3]> = t.iter().map(|q| [q[0], q[1], 0.0]).collect();
-    Aabb::from_points(&p)
+fn plan_box(t: &[P2; 3]) -> Aabb {
+    Aabb::from_points(&t.map(p3))
 }
 
 fn check_height_field(m: &Mesh, name: &str) -> Result<Vec<bool>> {
@@ -57,7 +56,7 @@ fn check_height_field(m: &Mesh, name: &str) -> Result<Vec<bool>> {
         .map(|f| plan(m.corners(f)))
         .collect();
     let flat: Vec<bool> = tris.iter().map(|t| plan_sign(*t) == Sign::Zero).collect();
-    let boxes: Vec<Aabb> = tris.iter().map(|t| plan_box(t)).collect();
+    let boxes: Vec<Aabb> = tris.iter().map(plan_box).collect();
     let mut pairs = vec![];
     Bvh::new(&boxes).self_pairs(|i, j| pairs.push((i, j)));
     let bad = pairs.par_iter().find_first(|&&(i, j)| {
@@ -96,26 +95,14 @@ impl Geom for Plan2<'_> {
 
 /// Plan triangles covering the even-odd region of the boundary rings.
 fn boundary_triangles(b: &Polylines) -> Result<Vec<[P2; 3]>> {
-    let features: Vec<usize> = if b.len() == 1 {
-        vec![0]
-    } else {
-        (0..b.len()).collect()
-    };
-    let mut pts: Vec<P2> = vec![];
-    let mut rings: Vec<Vec<P2>> = vec![];
-    for f in features {
-        for p in b.feature_parts(f) {
-            if b.closed()[p] {
-                rings.push(b.part(p).iter().map(|q| [q[0], q[1]]).collect());
-            }
-        }
-    }
+    let rings: Vec<Vec<P2>> = (0..b.len())
+        .flat_map(|f| b.rings(f))
+        .map(|p| b.part(p).iter().map(|q| [q[0], q[1]]).collect())
+        .collect();
     if rings.is_empty() {
         return Err(Error::invalid("boundary has no closed ring"));
     }
-    for r in &rings {
-        pts.extend_from_slice(r);
-    }
+    let mut pts: Vec<P2> = rings.iter().flatten().copied().collect();
     pts.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
     pts.dedup();
     let id = |p: P2| {
@@ -141,6 +128,7 @@ fn boundary_triangles(b: &Polylines) -> Result<Vec<[P2; 3]>> {
         .collect())
 }
 
+#[derive(Clone)]
 struct Vert {
     p: Pt,
     /// Supporting line of the edge from this vertex to the next.
@@ -203,6 +191,14 @@ fn clip(poly: Vec<Vert>, a: P2, b: P2) -> Vec<Vert> {
     merged
 }
 
+fn clip_by_tri(mut poly: Vec<Vert>, t: [P2; 3]) -> Vec<Vert> {
+    let t = ccw(t);
+    for e in 0..3 {
+        poly = clip(poly, t[e], t[(e + 1) % 3]);
+    }
+    poly
+}
+
 fn tri_poly(t: [P2; 3]) -> Vec<Vert> {
     let t = ccw(t);
     (0..3)
@@ -258,7 +254,7 @@ fn cell(
     if poly.len() < 3 {
         return [0.0; 5];
     }
-    let local = |c: [[f64; 3]; 3]| c.map(|p| [p[0] - o[0], p[1] - o[1], p[2] - o[2]]);
+    let local = |c: [[f64; 3]; 3]| c.map(|p| vec3::sub(p, o));
     let (bl, dl) = (local(bc), local(dc));
     let xy: Vec<P2> = poly
         .iter()
@@ -349,10 +345,10 @@ pub fn cut_fill(base: &Mesh, design: &Mesh, boundary: Option<&Polylines>) -> Res
     let dtris: Vec<[P2; 3]> = (0..design.n_faces() as u32)
         .map(|f| plan(design.corners(f)))
         .collect();
-    let dbvh = Bvh::new(&dtris.iter().map(|t| plan_box(t)).collect::<Vec<_>>());
+    let dbvh = Bvh::new(&dtris.iter().map(plan_box).collect::<Vec<_>>());
     let cbvh = clip_tris
         .as_ref()
-        .map(|c| Bvh::new(&c.iter().map(|t| plan_box(t)).collect::<Vec<_>>()));
+        .map(|c| Bvh::new(&c.iter().map(plan_box).collect::<Vec<_>>()));
     let per_face: Vec<[f64; 5]> = (0..base.n_faces())
         .into_par_iter()
         .map(|f| {
@@ -371,11 +367,7 @@ pub fn cut_fill(base: &Mesh, design: &Mesh, boundary: Option<&Polylines>) -> Res
                     continue;
                 }
                 let dc = design.corners(g);
-                let dt = ccw(dtris[g as usize]);
-                let mut poly = tri_poly(bt);
-                for e in 0..3 {
-                    poly = clip(poly, dt[e], dt[(e + 1) % 3]);
-                }
+                let poly = clip_by_tri(tri_poly(bt), dtris[g as usize]);
                 let dp = Plane::new(dc);
                 match (&clip_tris, &cbvh) {
                     (Some(ct), Some(cb)) => {
@@ -383,17 +375,7 @@ pub fn cut_fill(base: &Mesh, design: &Mesh, boundary: Option<&Polylines>) -> Res
                         cb.query(&plan_box(&bt), |k| cs.push(k));
                         cs.sort_unstable();
                         for k in cs {
-                            let t = ccw(ct[k as usize]);
-                            let mut q: Vec<Vert> = poly
-                                .iter()
-                                .map(|v| Vert {
-                                    p: v.p.clone(),
-                                    line: v.line,
-                                })
-                                .collect();
-                            for e in 0..3 {
-                                q = clip(q, t[e], t[(e + 1) % 3]);
-                            }
+                            let q = clip_by_tri(poly.clone(), ct[k as usize]);
                             parts.push(cell(&q, &bp, &dp, bc, dc, o));
                         }
                     }

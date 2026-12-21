@@ -1,29 +1,21 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use wireframes_core::{Column, MeshReport, MeshSummary, Table};
+use wireframes_core::{Column, MeshReport, MeshSummary};
 
-use crate::containers::{PyMesh, PyTable};
+use crate::containers::{PyMesh, PyTable, build_table, detach_into, impl_from, py_getters};
 use crate::errors::to_py;
 
-/// An int64 column with nulls where `values` has None.
-pub(crate) fn nullable_i64(values: Vec<Option<i64>>) -> Column {
+/// A column with nulls where `values` has None.
+pub(crate) fn nullable_col<T: Default>(
+    values: Vec<Option<T>>,
+    make: fn(Vec<T>) -> Column,
+) -> Column {
     let valid: Vec<bool> = values.iter().map(Option::is_some).collect();
-    let column = Column::i64(values.into_iter().map(|v| v.unwrap_or(0)).collect());
+    let col = make(values.into_iter().map(Option::unwrap_or_default).collect());
     if valid.iter().all(|&v| v) {
-        column
+        col
     } else {
-        column.with_valid(valid).expect("same length")
-    }
-}
-
-/// A utf8 column with nulls where `values` has None.
-pub(crate) fn nullable_utf8(values: Vec<Option<String>>) -> Column {
-    let valid: Vec<bool> = values.iter().map(Option::is_some).collect();
-    let column = Column::utf8(values.into_iter().map(Option::unwrap_or_default).collect());
-    if valid.iter().all(|&v| v) {
-        column
-    } else {
-        column.with_valid(valid).expect("same length")
+        col.with_valid(valid).expect("same length")
     }
 }
 
@@ -48,18 +40,25 @@ pub(crate) struct PyMeshReport {
     pub(crate) inner: MeshReport,
 }
 
-#[pymethods]
-impl PyMeshReport {
+impl_from!(MeshReport => PyMeshReport);
+
+py_getters!(PyMeshReport;
+    /// Closed, manifold, consistently and outward wound, without
+    /// self-intersections. Shells may touch each other along edges or at
+    /// vertices.
+    is_solid -> bool : |self| self.inner.summary.is_solid();
+);
+py_getters!(PyMeshReport; <'py>;
     /// Problem counts by kind, plus ``shells``, the contact counts
     /// ``touching_shell_edges`` and ``touching_shell_vertices`` (closed shells
     /// that touch each other or themselves along coincident edges or at
     /// coincident vertices without overlapping; information, not defects),
     /// ``is_closed`` and ``is_solid``.
-    #[getter]
-    fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        summary_dict(py, &self.inner.summary)
-    }
+    summary -> PyResult<Bound<'py, PyDict>> : |self, py| summary_dict(py, &self.inner.summary);
+);
 
+#[pymethods]
+impl PyMeshReport {
     /// One row per problem, sorted by kind then face: ``kind`` (str), ``face``,
     /// ``vertex``, ``edge`` (local corner ``e`` to ``e + 1``) and ``other``
     /// (earlier duplicate, other face of an edge or of a pair), int64 with
@@ -67,28 +66,23 @@ impl PyMeshReport {
     #[getter]
     fn problems(&self) -> PyResult<PyTable> {
         let p = &self.inner.problems;
-        let int = |f: &dyn Fn(&wireframes_core::MeshProblem) -> Option<i64>| {
-            nullable_i64(p.iter().map(f).collect())
+        let int = |f: fn(&wireframes_core::MeshProblem) -> Option<i64>| {
+            nullable_col(p.iter().map(f).collect(), Column::i64)
         };
-        let table = Table::new(p.len())
-            .with_column(
-                "kind",
-                Column::utf8(p.iter().map(|q| q.kind.name().to_string()).collect()),
-            )
-            .and_then(|t| t.with_column("face", int(&|q| q.face.map(i64::from))))
-            .and_then(|t| t.with_column("vertex", int(&|q| q.vertex.map(i64::from))))
-            .and_then(|t| t.with_column("edge", int(&|q| q.edge.map(i64::from))))
-            .and_then(|t| t.with_column("other", int(&|q| q.other.map(i64::from))))
-            .map_err(to_py)?;
-        Ok(table.into())
-    }
-
-    /// Closed, manifold, consistently and outward wound, without
-    /// self-intersections. Shells may touch each other along edges or at
-    /// vertices.
-    #[getter]
-    fn is_solid(&self) -> bool {
-        self.inner.summary.is_solid()
+        Ok(build_table(
+            p.len(),
+            [
+                (
+                    "kind",
+                    Column::utf8(p.iter().map(|q| q.kind.name().to_string()).collect()),
+                ),
+                ("face", int(|q| q.face.map(i64::from))),
+                ("vertex", int(|q| q.vertex.map(i64::from))),
+                ("edge", int(|q| q.edge.map(i64::from))),
+                ("other", int(|q| q.other.map(i64::from))),
+            ],
+        )?
+        .into())
     }
 
     fn __len__(&self) -> usize {
@@ -116,6 +110,12 @@ impl PyMeshReport {
         )
     }
 }
+
+py_getters!(PyMesh;
+    /// Whether every edge of the non-degenerate faces joins exactly two faces,
+    /// or more that pair into wedges of solid touching there.
+    is_closed -> bool : |self| self.inner.is_closed();
+);
 
 #[pymethods]
 impl PyMesh {
@@ -157,17 +157,7 @@ impl PyMesh {
     /// True
     #[pyo3(signature = (*, tolerance=0.0))]
     fn validate(&self, py: Python, tolerance: f64) -> PyResult<PyMeshReport> {
-        let report = py
-            .detach(|| self.inner.validate(tolerance))
-            .map_err(to_py)?;
-        Ok(PyMeshReport { inner: report })
-    }
-
-    /// Whether every edge of the non-degenerate faces joins exactly two faces,
-    /// or more that pair into wedges of solid touching there.
-    #[getter]
-    fn is_closed(&self) -> bool {
-        self.inner.is_closed()
+        detach_into!(py, self.inner.validate(tolerance))
     }
 
     /// Whether ``validate()`` finds a solid: closed, manifold, outward and

@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
-use wireframes_core::{Error, Mesh, Polylines, Result, tolerance};
+use wireframes_core::tolerance::{self, check_finite, key2};
+use wireframes_core::{Error, Mesh, Polylines, Result};
 
-use crate::geom::{Cdt, check_finite, ekey, even_odd};
+use crate::geom::{Cdt, ekey, even_odd};
 
 #[derive(Clone, Debug, Default)]
 pub struct DtmOptions<'a> {
@@ -37,12 +38,7 @@ struct Merger {
     kept: Vec<[f64; 3]>,
     /// Where each kept point came from, for error messages.
     source: Vec<Src>,
-    grid: HashMap<(u64, u64), Vec<u32>>,
-}
-
-fn cell_key(x: f64, y: f64) -> (u64, u64) {
-    let c = tolerance::canonical;
-    (c(x).to_bits(), c(y).to_bits())
+    grid: HashMap<[u64; 2], Vec<u32>>,
 }
 
 impl Merger {
@@ -64,9 +60,9 @@ impl Merger {
         } else {
             &[0.0]
         };
-        let mut cells: Vec<(u64, u64)> = steps
+        let mut cells: Vec<[u64; 2]> = steps
             .iter()
-            .flat_map(|&dx| steps.iter().map(move |&dy| cell_key(cx + dx, cy + dy)))
+            .flat_map(|&dx| steps.iter().map(move |&dy| key2([cx + dx, cy + dy])))
             .collect();
         cells.sort_unstable();
         cells.dedup();
@@ -99,20 +95,20 @@ impl Merger {
         let i = self.kept.len() as u32;
         self.kept.push(p);
         self.source.push(source);
-        self.grid.entry(cell_key(cx, cy)).or_default().push(i);
+        self.grid.entry(key2([cx, cy])).or_default().push(i);
         Ok(i)
     }
 }
 
 pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
-    check_finite("points", points)?;
+    check_finite(points, "points")?;
     let spacing = tolerance::check("min_spacing", opts.min_spacing)?;
     if let Some(m) = opts.max_edge {
         tolerance::check("max_edge", m)?;
     }
     for (what, pl) in [("breaklines", opts.breaklines), ("boundary", opts.boundary)] {
         if let Some(pl) = pl {
-            check_finite(what, pl.vertices())?;
+            check_finite(pl.vertices(), what)?;
         }
     }
     let mut merger = Merger {
@@ -127,12 +123,19 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
     }
     let n_points = merger.kept.len();
     let mut strings: Vec<(Vec<u32>, bool)> = vec![];
+    let mut add_part =
+        |what: &'static str, part: usize, pts: &[[f64; 3]], closed: bool| -> Result<()> {
+            let ids = pts
+                .iter()
+                .enumerate()
+                .map(|(k, &p)| merger.add(p, Src(what, Some(part), k)))
+                .collect::<Result<_>>()?;
+            strings.push((ids, closed));
+            Ok(())
+        };
     if let Some(b) = opts.breaklines {
         for part in 0..b.n_parts() {
-            let ids = (b.part(part).iter().enumerate())
-                .map(|(k, &p)| merger.add(p, Src("breaklines", Some(part), k)))
-                .collect::<Result<_>>()?;
-            strings.push((ids, b.closed()[part]));
+            add_part("breaklines", part, b.part(part), b.closed()[part])?;
         }
     }
     let mut rings2: Vec<Vec<[f64; 2]>> = vec![];
@@ -145,10 +148,7 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
             }
             let ring = b.part(part);
             rings2.push(ring.iter().map(|p| [p[0], p[1]]).collect());
-            let ids = (ring.iter().enumerate())
-                .map(|(k, &p)| merger.add(p, Src("boundary", Some(part), k)))
-                .collect::<Result<_>>()?;
-            strings.push((ids, true));
+            add_part("boundary", part, ring, true)?;
         }
     }
     let mut cdt = Cdt::new(merger.kept)?;

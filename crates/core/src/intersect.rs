@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use crate::exact::{ImplicitPoint, cmp_lex};
 use crate::predicates::{Sign, orient2d_axis, projection_axis, side_of_plane};
+use crate::vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriTri {
@@ -34,21 +35,40 @@ fn sgn(x: f64) -> Sign {
     Sign::of(x)
 }
 
+/// Classifies a point's signed positions against the three edges of a
+/// non-degenerate triangle with orientation `want`: `None` outside, else
+/// `Interior`, `Edge(e)`, or `Vertex(v)`.
+pub fn classify_tri_signs(signs: [Sign; 3], want: Sign) -> Option<SegTri> {
+    let opp = want.flip();
+    let mut zeros = [0u8; 3];
+    let mut n = 0usize;
+    for (i, &x) in signs.iter().enumerate() {
+        if x == opp {
+            return None;
+        }
+        if x == Sign::Zero {
+            zeros[n] = i as u8;
+            n += 1;
+        }
+    }
+    Some(match n {
+        0 => SegTri::Interior,
+        1 => SegTri::Edge(zeros[0]),
+        2 => SegTri::Vertex(if zeros[1] == zeros[0] + 1 {
+            zeros[1]
+        } else {
+            0
+        }),
+        _ => unreachable!("non-degenerate triangle cannot have three zero edge signs"),
+    })
+}
+
 /// Position of `p`, coplanar with `t`, in the closed triangle `t` projected
 /// by dropping `axis`: `None` outside, else the `SegTri` location.
 fn locate_2d(p: [f64; 3], t: [[f64; 3]; 3], axis: usize) -> Option<SegTri> {
     let s = sgn(orient2d_axis(t[0], t[1], t[2], axis));
     let o = [0, 1, 2].map(|i| sgn(orient2d_axis(t[i], t[(i + 1) % 3], p, axis)));
-    if o.iter().any(|&x| x == s.flip()) {
-        return None;
-    }
-    let zeros: Vec<u8> = (0..3u8).filter(|&i| o[i as usize] == Sign::Zero).collect();
-    Some(match zeros[..] {
-        [] => SegTri::Interior,
-        [e] => SegTri::Edge(e),
-        [e, f] => SegTri::Vertex(if f == e + 1 { f } else { 0 }),
-        _ => unreachable!("t is non-degenerate"),
-    })
+    classify_tri_signs(o, s)
 }
 
 /// Closed point-in-triangle; `p` must be coplanar with `t`, else false.
@@ -59,13 +79,13 @@ pub fn point_in_triangle(p: [f64; 3], t: [[f64; 3]; 3]) -> bool {
     projection_axis(t).is_some_and(|axis| locate_2d(p, t, axis).is_some())
 }
 
-fn on_segment_2d(p: [f64; 3], a: [f64; 3], b: [f64; 3], axis: usize) -> bool {
+/// Whether `p` lies on the closed segment `ab` in the projection dropping `axis`.
+pub fn on_segment_2d(p: [f64; 3], a: [f64; 3], b: [f64; 3], axis: usize) -> bool {
     let (i, j) = crate::predicates::kept_axes(axis);
     orient2d_axis(a, b, p, axis) == 0.0
-        && p[i] >= a[i].min(b[i])
-        && p[i] <= a[i].max(b[i])
-        && p[j] >= a[j].min(b[j])
-        && p[j] <= a[j].max(b[j])
+        && [i, j]
+            .into_iter()
+            .all(|k| p[k] >= a[k].min(b[k]) && p[k] <= a[k].max(b[k]))
 }
 
 /// Closed segments `ab` and `cd` meet in the projection dropping `axis`.
@@ -120,13 +140,14 @@ pub fn seg_tri(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> (SegTri, Option<Im
     }
     let o = side_of_plane(t[2], p, t[0], t[1]);
     let s = [0, 1, 2].map(|i| side_of_plane(q, p, t[i], t[(i + 1) % 3]));
-    if s.iter().any(|&x| x == o.flip()) {
-        return (SegTri::Miss, None);
-    }
-    let zeros: Vec<u8> = (0..3u8).filter(|&i| s[i as usize] == Sign::Zero).collect();
-    match zeros[..] {
-        [] => (
-            SegTri::Interior,
+    match classify_tri_signs(s, o) {
+        None => (SegTri::Miss, None),
+        Some(SegTri::Vertex(v)) => (
+            SegTri::Vertex(v),
+            Some(ImplicitPoint::Explicit(t[v as usize])),
+        ),
+        Some(kind @ (SegTri::Interior | SegTri::Edge(_))) => (
+            kind,
             Some(ImplicitPoint::Lpi {
                 p,
                 q,
@@ -135,24 +156,7 @@ pub fn seg_tri(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> (SegTri, Option<Im
                 t: t[2],
             }),
         ),
-        [e] => (
-            SegTri::Edge(e),
-            Some(ImplicitPoint::Lpi {
-                p,
-                q,
-                r: t[0],
-                s: t[1],
-                t: t[2],
-            }),
-        ),
-        [e, f] => {
-            let v = if f == e + 1 { f } else { 0 };
-            (
-                SegTri::Vertex(v),
-                Some(ImplicitPoint::Explicit(t[v as usize])),
-            )
-        }
-        _ => unreachable!("p is off the plane of t"),
+        Some(SegTri::Miss | SegTri::Coplanar) => unreachable!(),
     }
 }
 
@@ -254,6 +258,81 @@ fn coplanar(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> TriTri {
     } else {
         TriTri::CoplanarOverlap
     }
+}
+
+/// Closest point of segment `ab` to the origin.
+fn closest_on_segment_origin(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let ab = vec3::sub(b, a);
+    let l2 = vec3::dot(ab, ab);
+    if l2 == 0.0 {
+        return a;
+    }
+    vec3::add(a, vec3::scale(ab, (-vec3::dot(a, ab) / l2).clamp(0.0, 1.0)))
+}
+
+fn closest_on_edges_origin(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    [
+        closest_on_segment_origin(a, b),
+        closest_on_segment_origin(b, c),
+        closest_on_segment_origin(c, a),
+    ]
+    .into_iter()
+    .min_by(|x, y| vec3::norm2(*x).total_cmp(&vec3::norm2(*y)))
+    .expect("three edges")
+}
+
+/// Closest point of triangle `t` to the origin (Ericson, Real-Time Collision
+/// Detection, 5.1.5). Degenerate triangles use their three edges.
+pub fn closest_on_triangle_origin(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
+    let [a, b, c] = t;
+    if degenerate {
+        return closest_on_edges_origin(a, b, c);
+    }
+    let (ab, ac) = (vec3::sub(b, a), vec3::sub(c, a));
+    let neg = |v: [f64; 3]| v.map(|x| -x);
+    let (d1, d2) = (vec3::dot(ab, neg(a)), vec3::dot(ac, neg(a)));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let (d3, d4) = (vec3::dot(ab, neg(b)), vec3::dot(ac, neg(b)));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return vec3::add(a, vec3::scale(ab, d1 / (d1 - d3)));
+    }
+    let (d5, d6) = (vec3::dot(ab, neg(c)), vec3::dot(ac, neg(c)));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return vec3::add(a, vec3::scale(ac, d2 / (d2 - d6)));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return vec3::add(
+            b,
+            vec3::scale(vec3::sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))),
+        );
+    }
+    let sum = va + vb + vc;
+    if sum == 0.0 {
+        return closest_on_edges_origin(a, b, c);
+    }
+    let denom = 1.0 / sum;
+    let (v, w) = (vb * denom, vc * denom);
+    [0, 1, 2].map(|k| a[k] + ab[k] * v + ac[k] * w)
+}
+
+/// Closest point of triangle `t` to `p` (Ericson, Real-Time Collision
+/// Detection, 5.1.5). Degenerate triangles use their three edges.
+pub fn closest_on_triangle(p: [f64; 3], t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
+    vec3::add(
+        p,
+        closest_on_triangle_origin(t.map(|v| vec3::sub(v, p)), degenerate),
+    )
 }
 
 #[cfg(test)]

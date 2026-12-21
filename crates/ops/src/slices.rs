@@ -1,6 +1,7 @@
+use wireframes_core::vec3::sub;
 use wireframes_core::{Aabb, Error, Mesh, Result};
 
-use crate::measure::{check_closed_oriented, sub, sum_by};
+use crate::measure::{check_closed_oriented, sum_by};
 
 /// Sutherland-Hodgman keeping the part where `keep(p[axis])`; `at` is the cut.
 fn clip(poly: &[[f64; 3]], axis: usize, at: f64, keep: impl Fn(f64) -> bool) -> Vec<[f64; 3]> {

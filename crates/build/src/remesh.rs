@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
-use wireframes_core::{Error, HalfEdges, Mesh, Result, Table, tolerance};
-
+use wireframes_core::tolerance::{self, check_finite};
+use wireframes_core::{Error, HalfEdges, Mesh, Result, Table};
 use wireframes_query::SurfaceIndex;
 
+use crate::edit::EditMesh;
 use crate::geom::{
-    add, centroid, check_distinct_corners, check_finite, dist, dot, ekey, face_normal, norm, scale,
+    add, centroid, check_distinct_corners, dist, dot, ekey, face_normal, norm, normalize, scale,
     sub,
 };
 
@@ -18,29 +19,28 @@ fn sharp(u: [f64; 3], v: [f64; 3]) -> bool {
 }
 
 struct Work {
-    pos: Vec<[f64; 3]>,
-    faces: Vec<[u32; 3]>,
-    face_alive: Vec<bool>,
-    vf: Vec<Vec<u32>>,
-    alive: Vec<bool>,
+    mesh: EditMesh,
     feature: HashSet<(u32, u32)>,
     corner: Vec<bool>,
 }
 
 impl Work {
     fn mark_features(&mut self) {
-        for (a, b) in self.edges() {
-            let f = self.edge_faces(a, b);
-            if f.len() != 2 || sharp(self.normal(f[0]), self.normal(f[1])) {
+        for (a, b) in self.mesh.edges() {
+            let f = self.mesh.edge_faces(a, b);
+            if f.len() != 2 || sharp(self.mesh.face_normal(f[0]), self.mesh.face_normal(f[1])) {
                 self.feature.insert((a, b));
             }
         }
-        self.corner = (0..self.pos.len() as u32)
+        self.corner = (0..self.mesh.pos.len() as u32)
             .map(|v| match self.feature_neighbours(v)[..] {
                 [] => false,
                 [x, y] => {
-                    let p = self.pos[v as usize];
-                    sharp(sub(p, self.pos[x as usize]), sub(self.pos[y as usize], p))
+                    let p = self.mesh.pos[v as usize];
+                    sharp(
+                        sub(p, self.mesh.pos[x as usize]),
+                        sub(self.mesh.pos[y as usize], p),
+                    )
                 }
                 _ => true,
             })
@@ -48,7 +48,8 @@ impl Work {
     }
 
     fn feature_neighbours(&self, v: u32) -> Vec<u32> {
-        self.neighbours(v)
+        self.mesh
+            .neighbours(v)
             .into_iter()
             .filter(|&w| self.feature.contains(&ekey(v, w)))
             .collect()
@@ -58,81 +59,47 @@ impl Work {
     fn rank(&self, v: u32) -> u8 {
         if self.corner[v as usize] {
             2
-        } else if self
-            .neighbours(v)
-            .into_iter()
-            .any(|w| self.feature.contains(&ekey(v, w)))
-        {
+        } else if !self.feature_neighbours(v).is_empty() {
             1
         } else {
             0
         }
     }
 
-    fn faces_of(&self, v: u32) -> impl Iterator<Item = u32> + '_ {
-        self.vf[v as usize]
-            .iter()
-            .copied()
-            .filter(|&f| self.face_alive[f as usize])
-    }
-
-    fn neighbours(&self, v: u32) -> Vec<u32> {
-        let mut n: Vec<u32> = self
-            .faces_of(v)
-            .flat_map(|f| self.faces[f as usize])
-            .filter(|&w| w != v)
-            .collect();
-        n.sort_unstable();
-        n.dedup();
-        n
-    }
-
-    fn edge_faces(&self, a: u32, b: u32) -> Vec<u32> {
-        self.faces_of(a)
-            .filter(|&f| self.faces[f as usize].contains(&b))
-            .collect()
-    }
-
-    fn on_boundary(&self, v: u32) -> bool {
-        self.neighbours(v)
+    fn sorted_edges(&self, keep: impl Fn(f64) -> bool, descending: bool) -> Vec<(u32, u32)> {
+        let mut edges: Vec<(f64, u32, u32)> = self
+            .mesh
+            .edges()
             .into_iter()
-            .any(|w| self.edge_faces(v, w).len() == 1)
-    }
-
-    fn edges(&self) -> Vec<(u32, u32)> {
-        let mut e: Vec<(u32, u32)> = (0..self.faces.len())
-            .filter(|&f| self.face_alive[f])
-            .flat_map(|f| {
-                let t = self.faces[f];
-                [ekey(t[0], t[1]), ekey(t[1], t[2]), ekey(t[2], t[0])]
-            })
+            .map(|(a, b)| (self.mesh.edge_len(a, b), a, b))
+            .filter(|e| keep(e.0))
             .collect();
-        e.sort_unstable();
-        e.dedup();
-        e
-    }
-
-    fn len(&self, a: u32, b: u32) -> f64 {
-        dist(self.pos[a as usize], self.pos[b as usize])
-    }
-
-    fn normal(&self, f: u32) -> [f64; 3] {
-        face_normal(self.faces[f as usize].map(|v| self.pos[v as usize]))
+        edges.sort_by(|x, y| {
+            let ord = if descending {
+                y.0.total_cmp(&x.0)
+            } else {
+                x.0.total_cmp(&y.0)
+            };
+            ord.then((x.1, x.2).cmp(&(y.1, y.2)))
+        });
+        edges.into_iter().map(|(_, a, b)| (a, b)).collect()
     }
 
     fn split(&mut self, a: u32, b: u32) {
-        let m = self.pos.len() as u32;
-        self.pos
-            .push(scale(add(self.pos[a as usize], self.pos[b as usize]), 0.5));
-        self.alive.push(true);
+        let m = self.mesh.pos.len() as u32;
+        self.mesh.pos.push(scale(
+            add(self.mesh.pos[a as usize], self.mesh.pos[b as usize]),
+            0.5,
+        ));
+        self.mesh.alive.push(true);
         self.corner.push(false);
-        self.vf.push(vec![]);
+        self.mesh.vf.push(vec![]);
         if self.feature.remove(&ekey(a, b)) {
             self.feature.insert(ekey(a, m));
             self.feature.insert(ekey(m, b));
         }
-        for f in self.edge_faces(a, b) {
-            let t = self.faces[f as usize];
+        for f in self.mesh.edge_faces(a, b) {
+            let t = self.mesh.faces[f as usize];
             let k = (0..3)
                 .find(|&k| {
                     let (x, y) = (t[k], t[(k + 1) % 3]);
@@ -140,29 +107,38 @@ impl Work {
                 })
                 .unwrap();
             let (x, y, o) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
-            self.faces[f as usize] = [x, m, o];
-            let g = self.faces.len() as u32;
-            self.faces.push([m, y, o]);
-            self.face_alive.push(true);
-            self.vf[y as usize].retain(|&h| h != f);
-            self.vf[y as usize].push(g);
-            self.vf[o as usize].push(g);
-            self.vf[m as usize].extend([f, g]);
+            self.mesh.faces[f as usize] = [x, m, o];
+            let g = self.mesh.faces.len() as u32;
+            self.mesh.faces.push([m, y, o]);
+            self.mesh.face_alive.push(true);
+            self.mesh.vf[y as usize].retain(|&h| h != f);
+            self.mesh.vf[y as usize].push(g);
+            self.mesh.vf[o as usize].push(g);
+            self.mesh.vf[m as usize].extend([f, g]);
         }
     }
 
     fn flips_ok(&self, x: u32, target: [f64; 3], skip: &[u32]) -> bool {
-        self.faces_of(x).filter(|f| !skip.contains(f)).all(|f| {
-            let before = self.normal(f);
-            let t =
-                self.faces[f as usize].map(|v| if v == x { target } else { self.pos[v as usize] });
-            let after = face_normal(t);
-            dot(before, after) > 0.0 && !wireframes_core::predicates::collinear3(t[0], t[1], t[2])
-        })
+        self.mesh
+            .faces_of(x)
+            .filter(|f| !skip.contains(f))
+            .all(|f| {
+                let before = self.mesh.face_normal(f);
+                let t = self.mesh.faces[f as usize].map(|v| {
+                    if v == x {
+                        target
+                    } else {
+                        self.mesh.pos[v as usize]
+                    }
+                });
+                let after = face_normal(t);
+                dot(before, after) > 0.0
+                    && !wireframes_core::predicates::collinear3(t[0], t[1], t[2])
+            })
     }
 
     fn try_collapse(&mut self, a: u32, b: u32, hi: f64) -> bool {
-        let shared = self.edge_faces(a, b);
+        let shared = self.mesh.edge_faces(a, b);
         if shared.len() != 2 {
             return false;
         }
@@ -176,39 +152,21 @@ impl Work {
             _ => (a.min(b), a.max(b)),
         };
         let target = if ra == 0 && rb == 0 {
-            scale(add(self.pos[a as usize], self.pos[b as usize]), 0.5)
+            scale(
+                add(self.mesh.pos[a as usize], self.mesh.pos[b as usize]),
+                0.5,
+            )
         } else {
-            self.pos[keep as usize]
+            self.mesh.pos[keep as usize]
         };
-        let mut opposite: Vec<u32> = shared
-            .iter()
-            .map(|&f| {
-                *self.faces[f as usize]
-                    .iter()
-                    .find(|&&w| w != a && w != b)
-                    .unwrap()
-            })
-            .collect();
-        opposite.sort_unstable();
-        let (na, nb) = (self.neighbours(a), self.neighbours(b));
-        let common: Vec<u32> = na
-            .iter()
-            .copied()
-            .filter(|w| nb.binary_search(w).is_ok())
-            .collect();
-        if common != opposite {
+        if !self.mesh.link_ok(a, b, &shared) {
             return false;
         }
-        for &o in &opposite {
-            let valence = self.neighbours(o).len();
-            if valence <= 3 && !self.on_boundary(o) || valence <= 2 {
-                return false;
-            }
-        }
+        let (na, nb) = (self.mesh.neighbours(a), self.mesh.neighbours(b));
         if na
             .iter()
             .chain(&nb)
-            .any(|&w| w != a && w != b && dist(self.pos[w as usize], target) > hi)
+            .any(|&w| w != a && w != b && dist(self.mesh.pos[w as usize], target) > hi)
         {
             return false;
         }
@@ -220,51 +178,33 @@ impl Work {
                 self.feature.insert(ekey(keep, w));
             }
         }
-        for &f in &shared {
-            self.face_alive[f as usize] = false;
-        }
-        let moved: Vec<u32> = self.faces_of(gone).collect();
-        for f in moved {
-            for w in self.faces[f as usize].iter_mut() {
-                if *w == gone {
-                    *w = keep;
-                }
-            }
-            self.vf[keep as usize].push(f);
-        }
-        self.vf[gone as usize].clear();
-        let live = &self.face_alive;
-        self.vf[keep as usize].retain(|&f| live[f as usize]);
-        self.vf[keep as usize].sort_unstable();
-        self.vf[keep as usize].dedup();
-        self.alive[gone as usize] = false;
-        self.pos[keep as usize] = target;
+        self.mesh.collapse(keep, gone, target, &shared);
         true
     }
 
     fn try_flip(&mut self, a: u32, b: u32) -> bool {
-        let shared = self.edge_faces(a, b);
+        let shared = self.mesh.edge_faces(a, b);
         if shared.len() != 2 || self.feature.contains(&ekey(a, b)) {
             return false;
         }
-        let t = self.faces[shared[0] as usize];
+        let t = self.mesh.faces[shared[0] as usize];
         let (f1, f2) = if (0..3).any(|k| t[k] == a && t[(k + 1) % 3] == b) {
             (shared[0], shared[1])
         } else {
             (shared[1], shared[0])
         };
         let opp = |f: u32| {
-            *self.faces[f as usize]
+            *self.mesh.faces[f as usize]
                 .iter()
                 .find(|&&w| w != a && w != b)
                 .unwrap()
         };
         let (c, d) = (opp(f1), opp(f2));
-        if c == d || self.neighbours(c).contains(&d) {
+        if c == d || self.mesh.neighbours(c).contains(&d) {
             return false;
         }
-        let want = |v: u32| if self.on_boundary(v) { 4 } else { 6 };
-        let val = |v: u32| self.neighbours(v).len() as i64;
+        let want = |v: u32| if self.mesh.on_boundary(v) { 4 } else { 6 };
+        let val = |v: u32| self.mesh.neighbours(v).len() as i64;
         let dev = |da: i64, db: i64, dc: i64, dd: i64| {
             (val(a) + da - want(a)).abs()
                 + (val(b) + db - want(b)).abs()
@@ -274,36 +214,37 @@ impl Work {
         if val(a) <= 3 || val(b) <= 3 || dev(-1, -1, 1, 1) >= dev(0, 0, 0, 0) {
             return false;
         }
-        let ref_n = add(self.normal(f1), self.normal(f2));
+        let ref_n = add(self.mesh.face_normal(f1), self.mesh.face_normal(f2));
         let n1 = [c, a, d];
         let n2 = [d, b, c];
         for t in [n1, n2] {
-            let p = t.map(|v| self.pos[v as usize]);
+            let p = t.map(|v| self.mesh.pos[v as usize]);
             if wireframes_core::predicates::collinear3(p[0], p[1], p[2])
                 || dot(face_normal(p), ref_n) <= 0.0
             {
                 return false;
             }
         }
-        self.faces[f1 as usize] = n1;
-        self.faces[f2 as usize] = n2;
-        self.vf[b as usize].retain(|&f| f != f1);
-        self.vf[a as usize].retain(|&f| f != f2);
-        self.vf[c as usize].push(f2);
-        self.vf[d as usize].push(f1);
+        self.mesh.faces[f1 as usize] = n1;
+        self.mesh.faces[f2 as usize] = n2;
+        self.mesh.vf[b as usize].retain(|&f| f != f1);
+        self.mesh.vf[a as usize].retain(|&f| f != f2);
+        self.mesh.vf[c as usize].push(f2);
+        self.mesh.vf[d as usize].push(f1);
         true
     }
 
     fn vertex_normal(&self, v: u32) -> [f64; 3] {
-        crate::geom::normalize(
-            self.faces_of(v)
-                .fold([0.0; 3], |s, f| add(s, self.normal(f))),
+        normalize(
+            self.mesh
+                .faces_of(v)
+                .fold([0.0; 3], |s, f| add(s, self.mesh.face_normal(f))),
         )
     }
 }
 
 pub fn remesh(mesh: &Mesh, edge_length: f64, iterations: usize) -> Result<Mesh> {
-    check_finite("mesh vertices", mesh.vertices())?;
+    check_finite(mesh.vertices(), "mesh vertices")?;
     let l = tolerance::check("edge_length", edge_length)?;
     if l == 0.0 {
         return Err(Error::invalid("edge_length must be > 0"));
@@ -314,105 +255,72 @@ pub fn remesh(mesh: &Mesh, edge_length: f64, iterations: usize) -> Result<Mesh> 
     check_distinct_corners(mesh.triangles())?;
     HalfEdges::new(mesh)?;
     let (hi, lo) = (4.0 / 3.0 * l, 4.0 / 5.0 * l);
-    let n = mesh.n_vertices();
     let mut w = Work {
-        pos: mesh.vertices().to_vec(),
-        faces: mesh.triangles().to_vec(),
-        face_alive: vec![true; mesh.n_faces()],
-        vf: vec![vec![]; n],
-        alive: vec![true; n],
+        mesh: EditMesh::from_mesh(mesh),
         feature: HashSet::new(),
         corner: vec![],
     };
-    for (f, t) in mesh.triangles().iter().enumerate() {
-        for &v in t {
-            w.vf[v as usize].push(f as u32);
-        }
-    }
     w.mark_features();
     let index = SurfaceIndex::new(mesh);
     for _ in 0..iterations {
         loop {
-            let mut long: Vec<(f64, u32, u32)> = w
-                .edges()
-                .into_iter()
-                .map(|(a, b)| (w.len(a, b), a, b))
-                .filter(|e| e.0 > hi)
-                .collect();
+            let long = w.sorted_edges(|len| len > hi, true);
             if long.is_empty() {
                 break;
             }
-            long.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
-            for (_, a, b) in long {
-                if w.edge_faces(a, b).is_empty() || w.len(a, b) <= hi {
+            for (a, b) in long {
+                if w.mesh.edge_faces(a, b).is_empty() || w.mesh.edge_len(a, b) <= hi {
                     continue;
                 }
                 w.split(a, b);
             }
         }
-        let mut short: Vec<(f64, u32, u32)> = w
-            .edges()
-            .into_iter()
-            .map(|(a, b)| (w.len(a, b), a, b))
-            .filter(|e| e.0 < lo)
-            .collect();
-        short.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
-        for (_, a, b) in short {
-            if w.alive[a as usize] && w.alive[b as usize] && w.len(a, b) < lo {
+        for (a, b) in w.sorted_edges(|len| len < lo, false) {
+            if w.mesh.alive[a as usize] && w.mesh.alive[b as usize] && w.mesh.edge_len(a, b) < lo {
                 w.try_collapse(a, b, hi);
             }
         }
-        for (a, b) in w.edges() {
+        for (a, b) in w.mesh.edges() {
             w.try_flip(a, b);
         }
-        let free: Vec<bool> = (0..w.pos.len() as u32)
-            .map(|v| w.alive[v as usize] && w.faces_of(v).next().is_some() && w.rank(v) == 0)
-            .collect();
-        let relaxed: Vec<[f64; 3]> = (0..w.pos.len() as u32)
+        let free: Vec<bool> = (0..w.mesh.pos.len() as u32)
             .map(|v| {
-                let p = w.pos[v as usize];
+                w.mesh.alive[v as usize] && w.mesh.faces_of(v).next().is_some() && w.rank(v) == 0
+            })
+            .collect();
+        let relaxed: Vec<[f64; 3]> = (0..w.mesh.pos.len() as u32)
+            .map(|v| {
+                let p = w.mesh.pos[v as usize];
                 if !free[v as usize] {
                     return p;
                 }
-                let nb: Vec<[f64; 3]> =
-                    w.neighbours(v).iter().map(|&u| w.pos[u as usize]).collect();
+                let nb: Vec<[f64; 3]> = w
+                    .mesh
+                    .neighbours(v)
+                    .iter()
+                    .map(|&u| w.mesh.pos[u as usize])
+                    .collect();
                 let d = sub(centroid(&nb), p);
                 let nrm = w.vertex_normal(v);
                 add(p, sub(d, scale(nrm, dot(nrm, d))))
             })
             .collect();
-        let moved: Vec<usize> = (0..w.pos.len()).filter(|&v| free[v]).collect();
+        let moved: Vec<usize> = (0..w.mesh.pos.len()).filter(|&v| free[v]).collect();
         let targets: Vec<[f64; 3]> = moved.iter().map(|&v| relaxed[v]).collect();
         for (&v, c) in moved.iter().zip(index.closest(&targets)) {
-            w.pos[v] = c.point;
+            w.mesh.pos[v] = c.point;
         }
     }
-    let mut new_id = vec![u32::MAX; w.pos.len()];
-    let mut verts = vec![];
-    let live: Vec<usize> = (0..w.faces.len()).filter(|&f| w.face_alive[f]).collect();
-    for &f in &live {
-        for v in w.faces[f] {
-            if new_id[v as usize] == u32::MAX {
-                new_id[v as usize] = verts.len() as u32;
-                verts.push(w.pos[v as usize]);
-            }
-        }
-    }
-    let tris: Vec<[u32; 3]> = live
+    let (verts, tris, _, _) = w.mesh.compact(true);
+    let centroids: Vec<[f64; 3]> = tris
         .iter()
-        .map(|&f| w.faces[f].map(|v| new_id[v as usize]))
-        .collect();
-    let centroids: Vec<[f64; 3]> = live
-        .iter()
-        .map(|&f| centroid(&w.faces[f].map(|v| w.pos[v as usize])))
+        .map(|t| centroid(&t.map(|v| verts[v as usize])))
         .collect();
     let rows: Vec<u32> = index.closest(&centroids).iter().map(|c| c.face).collect();
     let nv = verts.len();
-    let out = Mesh::new(verts, tris)?
-        .with_attributes(Table::new(nv), mesh.face_attributes().take(&rows))?;
-    Ok(out
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone()))
+    Ok(Mesh::new(verts, tris)?
+        .with_attributes(Table::new(nv), mesh.face_attributes().take(&rows))?
+        .with_meta_from(mesh))
 }
 
 #[cfg(test)]

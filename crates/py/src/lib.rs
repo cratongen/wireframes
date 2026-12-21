@@ -22,7 +22,6 @@ fn _wireframes(m: &Bound<PyModule>) -> PyResult<()> {
     io::register(m)?;
     ops::register(m)?;
     boolean::register(m)?;
-    query::register(m)?;
     build::register(m)?;
     Ok(())
 }

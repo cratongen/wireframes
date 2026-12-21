@@ -1,3 +1,4 @@
+use wireframes_core::vec3::{add, scale, sub};
 use wireframes_core::{EdgeMap, Error, Mesh, Result};
 
 /// Vertex neighbours from unique edges, and whether each vertex is on a boundary
@@ -24,14 +25,10 @@ fn laplacian_step(v: &[[f64; 3]], nb: &[Vec<u32>], fixed: &[bool], w: f64) -> Ve
             if fixed[i] || nb[i].is_empty() {
                 return p;
             }
-            let k = nb[i].len() as f64;
-            let mut m = [0.0; 3];
-            for &j in &nb[i] {
-                for c in 0..3 {
-                    m[c] += v[j as usize][c] - p[c];
-                }
-            }
-            [0, 1, 2].map(|c| p[c] + w * m[c] / k)
+            let m = nb[i]
+                .iter()
+                .fold([0.0; 3], |acc, &j| add(acc, sub(v[j as usize], p)));
+            add(p, scale(m, w / nb[i].len() as f64))
         })
         .collect()
 }
@@ -82,7 +79,7 @@ pub fn smooth_taubin(
     let scaled = out
         .vertices()
         .iter()
-        .map(|p| [0, 1, 2].map(|k| c[k] + s * (p[k] - c[k])))
+        .map(|&p| add(c, scale(sub(p, c), s)))
         .collect();
     out.with_vertices(scaled)
 }

@@ -369,25 +369,22 @@ impl Expansion {
             return Expansion::zero();
         }
         let mut out = Vec::with_capacity(2 * v.len());
+        let mut push = |x: f64| {
+            if x != 0.0 {
+                out.push(x);
+            }
+        };
         let (mut q, h) = two_product(v[0], b);
-        if h != 0.0 {
-            out.push(h);
-        }
+        push(h);
         for &c in &v[1..] {
             let (t1, t0) = two_product(c, b);
             let (s, h) = two_sum(q, t0);
-            if h != 0.0 {
-                out.push(h);
-            }
+            push(h);
             let (s2, h) = fast_two_sum(t1, s);
-            if h != 0.0 {
-                out.push(h);
-            }
+            push(h);
             q = s2;
         }
-        if q != 0.0 {
-            out.push(q);
-        }
+        push(q);
         Self::checked(compress(out), || self.wide().mul(&Wide::of(b)))
     }
 
@@ -446,28 +443,29 @@ pub fn quotient_estimate(n: &Expansion, d: &Expansion) -> f64 {
     ldexp(mn / md, en - ed)
 }
 
-type V3 = [Expansion; 3];
+pub type V3 = [Expansion; 3];
 
-fn ex(p: [f64; 3]) -> V3 {
+pub fn ex(p: [f64; 3]) -> V3 {
     p.map(Expansion::from_f64)
 }
 
-fn sub_f(a: [f64; 3], b: [f64; 3]) -> V3 {
+pub fn sub_f(a: [f64; 3], b: [f64; 3]) -> V3 {
     [0, 1, 2].map(|k| Expansion::diff_f64(a[k], b[k]))
 }
 
-fn cross(u: &V3, v: &V3) -> V3 {
-    [
-        u[1].product(&v[2]).diff(&u[2].product(&v[1])),
-        u[2].product(&v[0]).diff(&u[0].product(&v[2])),
-        u[0].product(&v[1]).diff(&u[1].product(&v[0])),
-    ]
+pub fn cross(u: &V3, v: &V3) -> V3 {
+    [0, 1, 2].map(|k| {
+        let (i, j) = kept_axes(k);
+        u[i].product(&v[j]).diff(&u[j].product(&v[i]))
+    })
 }
 
-fn dot(u: &V3, v: &V3) -> Expansion {
-    u[0].product(&v[0])
-        .sum(&u[1].product(&v[1]))
-        .sum(&u[2].product(&v[2]))
+pub fn dot(u: &V3, v: &V3) -> Expansion {
+    (0..3).fold(Expansion::zero(), |acc, k| acc.sum(&u[k].product(&v[k])))
+}
+
+pub fn dot_f(u: &V3, p: [f64; 3]) -> Expansion {
+    (0..3).fold(Expansion::zero(), |acc, k| acc.sum(&u[k].scale(p[k])))
 }
 
 /// Sign of the volume enclosed by a closed, consistently wound triangle
@@ -487,10 +485,7 @@ pub fn shell_volume_sign(v: &[[f64; 3]], faces: &[[u32; 3]]) -> Sign {
         if !filtered {
             break;
         }
-        let [a, b, c] = t.map(|i| {
-            let p = v[i as usize];
-            [p[0] - o[0], p[1] - o[1], p[2] - o[2]]
-        });
+        let [a, b, c] = t.map(|i| crate::vec3::sub(v[i as usize], o));
         filtered = [a, b, c]
             .as_flattened()
             .iter()
@@ -524,7 +519,7 @@ pub fn shell_volume_sign(v: &[[f64; 3]], faces: &[[u32; 3]]) -> Sign {
         .sign()
 }
 
-fn normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> V3 {
+pub fn normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> V3 {
     cross(&sub_f(b, a), &sub_f(c, a))
 }
 
@@ -560,18 +555,23 @@ impl ImplicitPoint {
             }
             ImplicitPoint::Tpi { planes } => {
                 let n = planes.map(|p| normal(p[0], p[1], p[2]));
-                let d: Vec<Expansion> = (0..3).map(|i| dot(&n[i], &ex(planes[i][0]))).collect();
-                let c12 = cross(&n[1], &n[2]);
-                let c20 = cross(&n[2], &n[0]);
-                let c01 = cross(&n[0], &n[1]);
-                let w = dot(&n[0], &c12);
+                let d = [0, 1, 2].map(|i| dot_f(&n[i], planes[i][0]));
+                let c = [0, 1, 2].map(|i| cross(&n[(i + 1) % 3], &n[(i + 2) % 3]));
+                let w = dot(&n[0], &c[0]);
                 let x = [0, 1, 2].map(|k| {
-                    d[0].product(&c12[k])
-                        .sum(&d[1].product(&c20[k]))
-                        .sum(&d[2].product(&c01[k]))
+                    (0..3).fold(Expansion::zero(), |acc, i| acc.sum(&d[i].product(&c[i][k])))
                 });
                 (x, w)
             }
+        }
+    }
+
+    pub(crate) fn pos_homogeneous(&self) -> (V3, Expansion) {
+        let (x, w) = self.homogeneous();
+        if w.sign() == Sign::Negative {
+            (x.map(|e| e.neg()), w.neg())
+        } else {
+            (x, w)
         }
     }
 
@@ -588,15 +588,10 @@ impl ImplicitPoint {
         if let ImplicitPoint::Explicit(p) = self {
             return *p;
         }
-        let (x, w) = self.homogeneous();
+        let (x, w) = self.pos_homogeneous();
         if w.sign() == Sign::Zero {
             return [f64::NAN; 3];
         }
-        let (x, w) = if w.sign() == Sign::Negative {
-            (x.map(|e| e.neg()), w.neg())
-        } else {
-            (x, w)
-        };
         [0, 1, 2].map(|k| round_quotient(&x[k], &w))
     }
 }
@@ -617,35 +612,22 @@ pub fn round_quotient(n: &Expansion, d: &Expansion) -> f64 {
     if c.is_nan() {
         return c;
     }
-    let (lo, hi) = match above(c) {
-        Sign::Zero => return c,
-        Sign::Positive => {
-            let mut lo = c;
-            loop {
-                if lo == f64::INFINITY {
-                    return lo;
-                }
-                let hi = lo.next_up();
-                match above(hi) {
-                    Sign::Zero => return hi,
-                    Sign::Negative => break (lo, hi),
-                    Sign::Positive => lo = hi,
-                }
-            }
+    let dir = above(c);
+    if dir == Sign::Zero {
+        return c;
+    }
+    let up = dir == Sign::Positive;
+    let limit = if up { f64::INFINITY } else { f64::NEG_INFINITY };
+    let mut cur = c;
+    let (lo, hi) = loop {
+        if cur == limit {
+            return cur;
         }
-        Sign::Negative => {
-            let mut hi = c;
-            loop {
-                if hi == f64::NEG_INFINITY {
-                    return hi;
-                }
-                let lo = hi.next_down();
-                match above(lo) {
-                    Sign::Zero => return lo,
-                    Sign::Positive => break (lo, hi),
-                    Sign::Negative => hi = lo,
-                }
-            }
+        let next = if up { cur.next_up() } else { cur.next_down() };
+        match above(next) {
+            Sign::Zero => return next,
+            s if s == dir => cur = next,
+            _ => break if up { (cur, next) } else { (next, cur) },
         }
     };
     match n.scale(2.0).diff(&times_d(lo)).diff(&times_d(hi)).sign() {
@@ -674,17 +656,15 @@ pub fn orient3d_i(a: &ImplicitPoint, b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> S
 /// `drop` (axes kept in cyclic order, see [`crate::predicates::kept_axes`]).
 pub fn orient2d_i(a: &ImplicitPoint, b: &ImplicitPoint, c: &ImplicitPoint, drop: usize) -> Sign {
     let (i, j) = kept_axes(drop);
-    let (pa, wa) = a.homogeneous();
-    let (pb, wb) = b.homogeneous();
-    let (pc, wc) = c.homogeneous();
+    let [(pa, wa), (pb, wb), (pc, wc)] = [a, b, c].map(ImplicitPoint::homogeneous);
     let m1 = pb[i].product(&wc).diff(&wb.product(&pc[i]));
     let m2 = pb[j].product(&wc).diff(&wb.product(&pc[j]));
     let m3 = pb[i].product(&pc[j]).diff(&pb[j].product(&pc[i]));
-    let det = pa[i]
+    pa[i]
         .product(&m2)
         .diff(&pa[j].product(&m1))
-        .sum(&wa.product(&m3));
-    det.sign()
+        .sum(&wa.product(&m3))
+        .sign()
         .times(wa.sign())
         .times(wb.sign())
         .times(wc.sign())
@@ -697,17 +677,13 @@ pub fn cmp_axis(a: &ImplicitPoint, b: &ImplicitPoint, axis: usize) -> Ordering {
     }
     let (pa, wa) = a.homogeneous();
     let (pb, wb) = b.homogeneous();
-    let s = pa[axis]
+    pa[axis]
         .product(&wb)
         .diff(&pb[axis].product(&wa))
         .sign()
         .times(wa.sign())
-        .times(wb.sign());
-    match s {
-        Sign::Negative => Ordering::Less,
-        Sign::Zero => Ordering::Equal,
-        Sign::Positive => Ordering::Greater,
-    }
+        .times(wb.sign())
+        .to_ordering()
 }
 
 /// Lexicographic order by x, then y, then z.
@@ -724,10 +700,7 @@ pub fn same_point(a: &ImplicitPoint, b: &ImplicitPoint) -> bool {
 
 /// Exact sign of `(p - origin) . normal`.
 pub fn plane_side(p: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Sign {
-    let d = sub_f(p, origin);
-    (0..3)
-        .fold(Expansion::zero(), |acc, k| acc.sum(&d[k].scale(normal[k])))
-        .sign()
+    dot_f(&sub_f(p, origin), normal).sign()
 }
 
 type V2 = [Expansion; 2];
@@ -753,11 +726,11 @@ pub(crate) fn orient3d_any(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -
 /// [`crate::predicates::incircle`] at any magnitude.
 pub(crate) fn incircle_any(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     let r = [a, b, c].map(|p| sub2(p, d));
-    let lift = |v: &V2| v[0].product(&v[0]).sum(&v[1].product(&v[1]));
-    lift(&r[0])
-        .product(&cross2(&r[1], &r[2]))
-        .sum(&lift(&r[1]).product(&cross2(&r[2], &r[0])))
-        .sum(&lift(&r[2]).product(&cross2(&r[0], &r[1])))
+    (0..3)
+        .fold(Expansion::zero(), |acc, i| {
+            let lift = r[i][0].product(&r[i][0]).sum(&r[i][1].product(&r[i][1]));
+            acc.sum(&lift.product(&cross2(&r[(i + 1) % 3], &r[(i + 2) % 3])))
+        })
         .estimate()
 }
 

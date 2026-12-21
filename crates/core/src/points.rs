@@ -1,5 +1,5 @@
-use crate::mesh::check_finite;
-use crate::{Aabb, Column, Error, Result, Table};
+use crate::mesh::{check_rows, impl_spatial_meta};
+use crate::{Column, Result, Table, tolerance};
 
 /// Points with one attribute row each.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -10,9 +10,11 @@ pub struct PointSet {
     pub length_unit: Option<String>,
 }
 
+impl_spatial_meta!(PointSet, coords, "coords", "point set has");
+
 impl PointSet {
     pub fn new(coords: Vec<[f64; 3]>) -> Result<PointSet> {
-        check_finite("coords", &coords)?;
+        tolerance::check_finite(&coords, "coords")?;
         let n = coords.len();
         Ok(PointSet {
             coords,
@@ -23,13 +25,7 @@ impl PointSet {
     }
 
     pub fn with_attributes(mut self, table: Table) -> Result<PointSet> {
-        if table.rows() != self.coords.len() {
-            return Err(Error::invalid(format!(
-                "attribute table has {} rows, there are {} points",
-                table.rows(),
-                self.coords.len()
-            )));
-        }
+        check_rows("attribute", &table, self.coords.len(), Some("points"))?;
         self.attributes = table;
         Ok(self)
     }
@@ -55,10 +51,6 @@ impl PointSet {
         self.coords.is_empty()
     }
 
-    pub fn bounds(&self) -> Option<Aabb> {
-        (!self.coords.is_empty()).then(|| Aabb::from_points(&self.coords))
-    }
-
     pub fn filter(&self, keep: &[bool]) -> Result<PointSet> {
         let attributes = self.attributes.filter(keep)?;
         let coords = self
@@ -74,29 +66,6 @@ impl PointSet {
             crs: self.crs.clone(),
             length_unit: self.length_unit.clone(),
         })
-    }
-
-    pub fn with_crs(mut self, crs: Option<String>) -> PointSet {
-        self.crs = crs;
-        self
-    }
-
-    pub fn with_length_unit(mut self, unit: Option<String>) -> PointSet {
-        self.length_unit = unit;
-        self
-    }
-
-    pub fn with_vertices(mut self, coords: Vec<[f64; 3]>) -> Result<PointSet> {
-        if coords.len() != self.coords.len() {
-            return Err(Error::invalid(format!(
-                "coords has {} rows, point set has {}",
-                coords.len(),
-                self.coords.len()
-            )));
-        }
-        check_finite("coords", &coords)?;
-        self.coords = coords;
-        Ok(self)
     }
 }
 

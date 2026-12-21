@@ -6,7 +6,7 @@ Needs matplotlib: ``pip install "wireframes[plot]"``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -50,9 +50,10 @@ def _categories(raw: np.ndarray) -> tuple[np.ndarray, list[str] | None]:
     NaN for nulls."""
     if raw.dtype.kind in "biuf":
         return raw.astype(float), None
-    keys = list(dict.fromkeys(x for x in raw.tolist() if x is not None))
+    items = raw.tolist()
+    keys = list(dict.fromkeys(x for x in items if x is not None))
     index = {k: i for i, k in enumerate(keys)}
-    return np.array([np.nan if x is None else index[x] for x in raw.tolist()], dtype=float), keys
+    return np.array([np.nan if x is None else index[x] for x in items], dtype=float), keys
 
 
 def _limits(keys: list[str] | None) -> dict[str, float]:
@@ -88,24 +89,27 @@ def _mesh_values(mesh: Mesh, values: Any) -> tuple[np.ndarray, bool, list[str] |
     return v, per_face, keys
 
 
-def _face_values(mesh: Mesh, values: Any) -> tuple[np.ndarray, list[str] | None]:
-    v, per_face, keys = _mesh_values(mesh, values)
-    return (v if per_face else v[mesh.triangles].mean(axis=1)), keys
-
-
 def _point_values(points: PointSet, values: Any) -> tuple[np.ndarray | None, list[str] | None]:
     if values is None:
         return None, None
     if isinstance(values, str):
-        if values not in points.attributes:
-            return None, None
-        return _categories(points[values])
+        return _categories(points[values]) if values in points.attributes else (None, None)
     raw = np.asarray(values)
     return _categories(raw) if len(raw) == len(points) else (None, None)
 
 
-def _ring(part: np.ndarray, closed: bool) -> np.ndarray:
-    return np.vstack([part, part[:1]]) if closed else part
+def _rings(lines: Polylines) -> Iterator[np.ndarray]:
+    for part, closed in zip(lines.parts, lines.closed, strict=True):
+        yield np.vstack([part, part[:1]]) if closed else part
+
+
+def _style_2d(ax: Any, items: list[Any], xlabel: str, ylabel: str, *, nbins: int | None = None) -> None:
+    ax.set_aspect("equal")
+    ax.ticklabel_format(useOffset=False, style="plain")
+    if nbins is not None:
+        ax.locator_params(nbins=nbins)
+    ax.set_xlabel(_unit_label(items, xlabel))
+    ax.set_ylabel(_unit_label(items, ylabel))
 
 
 def plan(
@@ -156,23 +160,20 @@ def plan(
             if item.n_faces == 0:
                 continue
             v, per_face, keys = _mesh_values(item, values)
-            style = {"cmap": cmap, "edgecolors": "0.3" if edges else "none", "linewidth": 0.2}
-            style |= _limits(keys)
+            style = {"cmap": cmap, "edgecolors": "0.3" if edges else "none", "linewidth": 0.2} | _limits(keys)
             if per_face:
                 art = ax.tripcolor(item.x, item.y, item.triangles, facecolors=v, **style)
             else:
                 art = ax.tripcolor(item.x, item.y, item.triangles, v, shading="gouraud", **style)
-            if edges and not per_face:
-                ax.triplot(item.x, item.y, item.triangles, color="0.3", linewidth=0.2)
+                if edges:
+                    ax.triplot(item.x, item.y, item.triangles, color="0.3", linewidth=0.2)
             _colorbar(fig, ax, art, values if isinstance(values, str) else "z", keys)
         elif isinstance(item, Polylines):
             features = item.feature
-            for p, (part, closed) in enumerate(zip(item.parts, item.closed, strict=True)):
-                line = _ring(part, closed)
+            for p, line in enumerate(_rings(item)):
                 ax.plot(line[:, 0], line[:, 1], color="k", linewidth=1.0)
-                first = p == 0 or features[p] != features[p - 1]
-                if label and first:
-                    ax.annotate(str(features[p]), (part[0, 0], part[0, 1]), fontsize=7)
+                if label and (p == 0 or features[p] != features[p - 1]):
+                    ax.annotate(str(features[p]), (line[0, 0], line[0, 1]), fontsize=7)
         else:
             c, keys = _point_values(item, values)
             if c is None:
@@ -181,24 +182,20 @@ def plan(
                 art = ax.scatter(item.x, item.y, c=c, s=8, cmap=cmap, **_limits(keys))
                 if keys is not None:
                     _colorbar(fig, ax, art, values if isinstance(values, str) else "", keys)
-    ax.set_aspect("equal")
-    ax.ticklabel_format(useOffset=False, style="plain")
-    ax.locator_params(nbins=5)
-    ax.set_xlabel(_unit_label(items, "x"))
-    ax.set_ylabel(_unit_label(items, "y"))
+    _style_2d(ax, items, "x", "y", nbins=5)
     return fig, ax
 
 
-def _basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
-    """``(u, v, vertical)``: in-plane axes; for a vertical plane ``u`` is horizontal and ``v`` is +z."""
+def _basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """``(u, v, unit_n, vertical)``: in-plane axes and unit normal; vertical planes use horizontal ``u`` and +z."""
     n = normal / np.linalg.norm(normal)
     if abs(n[2]) < 1e-12:
         u = np.array([-n[1], n[0], 0.0])
-        return u / np.linalg.norm(u), np.array([0.0, 0.0, 1.0]), True
+        return u / np.linalg.norm(u), np.array([0.0, 0.0, 1.0]), n, True
     axis = np.eye(3)[np.argmin(np.abs(n))]
     u = np.cross(n, axis)
     u /= np.linalg.norm(u)
-    return u, np.cross(n, u), False
+    return u, np.cross(n, u), n, False
 
 
 def section(
@@ -248,8 +245,7 @@ def section(
     n = np.asarray(normal, dtype=float)
     if o.shape != (3,) or n.shape != (3,) or not np.linalg.norm(n) > 0:
         raise InvalidInput("origin and normal must have 3 values and normal must be nonzero")
-    u, v, vertical = _basis(n)
-    unit_n = n / np.linalg.norm(n)
+    u, v, unit_n, vertical = _basis(n)
     fig, ax = _figure(ax)
 
     def project(p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -257,9 +253,7 @@ def section(
         return d @ u, (p[:, 2] if vertical else d @ v)
 
     def near(p: np.ndarray) -> np.ndarray:
-        if thickness is None:
-            return np.ones(len(p), dtype=bool)
-        return np.abs((p - o) @ unit_n) <= thickness / 2
+        return np.ones(len(p), dtype=bool) if thickness is None else np.abs((p - o) @ unit_n) <= thickness / 2
 
     cycle = plt.rcParams["axes.prop_cycle"].by_key()["color"]
     for item in items:
@@ -267,26 +261,20 @@ def section(
             lines = item.slice_by_plane(o, n)
             colors = ["k"] * len(lines)
             if values is not None and len(lines):
-                labels = lines.attributes[values]
-                keys = list(dict.fromkeys(labels.tolist()))
-                colors = [cycle[keys.index(x) % len(cycle)] for x in labels.tolist()]
-            for p, (part, closed) in enumerate(zip(lines.parts, lines.closed, strict=True)):
-                s, z = project(_ring(part, closed))
+                labels = lines.attributes[values].tolist()
+                keys = list(dict.fromkeys(labels))
+                colors = [cycle[keys.index(x) % len(cycle)] for x in labels]
+            for p, line in enumerate(_rings(lines)):
+                s, z = project(line)
                 ax.plot(s, z, color=colors[lines.feature[p]], linewidth=1.2)
         elif isinstance(item, Polylines):
-            for part, closed in zip(item.parts, item.closed, strict=True):
-                line = _ring(part, closed)
+            for line in _rings(item):
                 s, z = project(line)
                 keep = near(line)
                 ax.plot(np.where(keep, s, np.nan), np.where(keep, z, np.nan), color="0.3", linewidth=0.8)
         else:
-            keep = near(item.coords)
-            s, z = project(item.coords[keep])
-            ax.scatter(s, z, s=8, color="0.2")
-    ax.set_aspect("equal")
-    ax.ticklabel_format(useOffset=False, style="plain")
-    ax.set_xlabel(_unit_label(items, "distance along section" if vertical else "u"))
-    ax.set_ylabel(_unit_label(items, "z" if vertical else "v"))
+            ax.scatter(*project(item.coords[near(item.coords)]), s=8, color="0.2")
+    _style_2d(ax, items, "distance along section" if vertical else "u", "z" if vertical else "v")
     return fig, ax
 
 
@@ -335,58 +323,51 @@ def surface3d(
     """
     items = _items(data)
     fig, ax = _figure(ax, projection="3d")
-    lo = np.full(3, np.inf)
-    hi = np.full(3, -np.inf)
-    first_mesh = True
+    lo, hi, first_mesh = np.full(3, np.inf), np.full(3, -np.inf), True
     for item in items:
         if item.bounds is not None:
-            lo = np.minimum(lo, item.bounds[0])
-            hi = np.maximum(hi, item.bounds[1])
+            lo, hi = np.minimum(lo, item.bounds[0]), np.maximum(hi, item.bounds[1])
         if isinstance(item, Mesh):
             if item.n_faces == 0:
                 continue
-            tris = item.coords[item.triangles]
-            fv, keys = _face_values(item, values)
+            v, per_face, keys = _mesh_values(item, values)
+            fv = v if per_face else v[item.triangles].mean(axis=1)
             norm = Normalize(**_limits(keys)) if keys is not None else Normalize(np.nanmin(fv), np.nanmax(fv))
             faces = colormaps[cmap](norm(fv))
-            shade = 0.6 + 0.4 * np.abs(item.face_normals[:, 2])
-            faces[:, :3] *= shade[:, None]
+            faces[:, :3] *= (0.6 + 0.4 * np.abs(item.face_normals[:, 2]))[:, None]
             segments = _mark_problems(item, problems, faces) if problems is not None and first_mesh else []
-            ax.add_collection3d(Poly3DCollection(tris, facecolors=faces, edgecolors="none"))
+            ax.add_collection3d(
+                Poly3DCollection(item.coords[item.triangles], facecolors=faces, edgecolors="none")
+            )
             if segments:
                 ax.computed_zorder = False
                 ax.add_collection3d(Line3DCollection(segments, colors="red", linewidths=2.0, zorder=10))
             first_mesh = False
         elif isinstance(item, Polylines):
-            for part, closed in zip(item.parts, item.closed, strict=True):
-                line = _ring(part, closed)
+            for line in _rings(item):
                 ax.plot(line[:, 0], line[:, 1], line[:, 2], color="k", linewidth=1.0)
         else:
             ax.scatter(item.x, item.y, item.z, s=6, color="k")
     if np.all(np.isfinite(lo)):
-        ax.set_xlim(lo[0], hi[0])
-        ax.set_ylim(lo[1], hi[1])
-        ax.set_zlim(lo[2], hi[2])
+        for k, setter in enumerate((ax.set_xlim, ax.set_ylim, ax.set_zlim)):
+            setter(lo[k], hi[k])
         ax.set_box_aspect(np.maximum(hi - lo, 1e-9 * max(np.max(hi - lo), 1.0)))
     ax.view_init(elev=elev, azim=azim)
-    ax.set_xlabel(_unit_label(items, "x"))
-    ax.set_ylabel(_unit_label(items, "y"))
-    ax.set_zlabel(_unit_label(items, "z"))
+    for axis, setter in zip("xyz", (ax.set_xlabel, ax.set_ylabel, ax.set_zlabel), strict=True):
+        setter(_unit_label(items, axis))
     return fig, ax
 
 
 def _mark_problems(mesh: Mesh, report: MeshReport, faces: np.ndarray) -> list[np.ndarray]:
     """Colours problem faces orange in `faces`; returns the boundary and non-manifold edges as segments."""
-    table = report.problems
-    kind, face, edge = table["kind"], table["face"], table["edge"]
-    has_face, has_edge = table.mask("face"), table.mask("edge")
+    t = report.problems
     segments = []
-    for k, f, e, hf, he in zip(kind, face, edge, has_face, has_edge, strict=True):
+    for k, f, e, hf, he in zip(t["kind"], t["face"], t["edge"], t.mask("face"), t.mask("edge"), strict=True):
         if not hf or f >= mesh.n_faces:
             continue
         if k in ("boundary_edge", "non_manifold_edge") and he:
-            t = mesh.triangles[f]
-            segments.append(mesh.coords[[t[e], t[(e + 1) % 3]]])
+            tri = mesh.triangles[f]
+            segments.append(mesh.coords[[tri[e], tri[(e + 1) % 3]]])
         else:
             faces[f] = (1.0, 0.55, 0.0, 1.0)
     return segments

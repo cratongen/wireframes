@@ -1,8 +1,9 @@
 use rayon::prelude::*;
+use wireframes_core::tolerance::check_finite;
+use wireframes_core::vec3::{det3, dot};
 use wireframes_core::{Aabb, Bvh, Error, Mesh, Result};
 use wireframes_ops::{box_meets, box_volume};
 
-use crate::distance::check_finite;
 use crate::{Location, SolidIndex};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -16,7 +17,7 @@ pub struct Blocks {
 }
 
 fn check(blocks: &Blocks) -> Result<()> {
-    check_finite("centroids", &blocks.centroids)?;
+    check_finite(&blocks.centroids, "centroids")?;
     if blocks.size.iter().any(|s| !(s.is_finite() && *s > 0.0)) {
         return Err(Error::invalid(format!(
             "size must be positive and finite: size is {:?}",
@@ -25,13 +26,10 @@ fn check(blocks: &Blocks) -> Result<()> {
     }
     if let Some(r) = blocks.rotation {
         let col = |k: usize| [r[0][k], r[1][k], r[2][k]];
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let orthonormal = (0..3).all(|i| {
             (0..3).all(|j| (dot(col(i), col(j)) - if i == j { 1.0 } else { 0.0 }).abs() <= 1e-12)
         });
-        let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
-            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        let det = det3(r);
         if !orthonormal || (det - 1.0).abs() > 1e-12 || r.iter().flatten().any(|x| !x.is_finite()) {
             return Err(Error::invalid(format!(
                 "rotation must be orthonormal with determinant +1: rotation is {r:?}"

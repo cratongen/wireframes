@@ -6,38 +6,19 @@ use std::fmt::Write as _;
 
 use wireframes_core::{Column, ColumnData, Error, PointSet, Polylines, Result, Table};
 
-use crate::common::polygons;
-use crate::vtk::{Fan, fmt_f64};
+use crate::common::{
+    PolygonFan, Scanner, Welder, check_allowed_columns, cross, decode_text, find, fmt_at, fmt_err,
+    fmt_f64, invalid, parse_int_lenient, tris_and_quads, unit_or_zero, unsup, unsupported_column,
+};
 use crate::{Data, DxfEntity, WriteOptions};
-
-const CP1252_HIGH: [char; 32] = [
-    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
-    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
-];
-
-/// UTF-8 when valid, else Windows-1252.
-pub(crate) fn decode_text(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b
-            .iter()
-            .map(|&c| match c {
-                0x80..=0x9F => CP1252_HIGH[(c - 0x80) as usize],
-                _ => c as char,
-            })
-            .collect(),
-    }
-}
 
 /// AC1021 (AutoCAD 2007) and later store text as UTF-8; earlier versions use a code page.
 fn utf8_only(b: &[u8]) -> bool {
-    let Some(i) = b.windows(8).position(|w| w == b"$ACADVER") else {
+    let Some(i) = find(b, b"$ACADVER") else {
         return false;
     };
-    let rest = &b[i + 8..b.len().min(i + 48)];
-    rest.windows(6)
+    b[i + 8..b.len().min(i + 48)]
+        .windows(6)
         .find(|w| w.starts_with(b"AC") && w[2..].iter().all(u8::is_ascii_digit))
         .is_some_and(|v| v >= &b"AC1021"[..])
 }
@@ -53,28 +34,24 @@ fn dxf_text(b: &[u8], utf8_only: bool) -> Result<String> {
 /// Replaces AutoCAD `\U+XXXX` escapes in one left-to-right pass, so a decoded
 /// backslash never starts another escape.
 fn unescape_unicode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    let (mut out, mut rest) = (String::with_capacity(s.len()), s);
     while let Some(i) = rest.find('\\') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let c = tail
+        if let Some(c) = tail
             .get(1..7)
             .filter(|t| {
-                (t.starts_with("U+") || t.starts_with("u+"))
+                t.as_bytes()[..2].eq_ignore_ascii_case(b"u+")
                     && t[2..].bytes().all(|b| b.is_ascii_hexdigit())
             })
             .and_then(|t| u32::from_str_radix(&t[2..], 16).ok())
-            .and_then(char::from_u32);
-        match c {
-            Some(c) => {
-                out.push(c);
-                rest = &tail[7..];
-            }
-            None => {
-                out.push('\\');
-                rest = &tail[1..];
-            }
+            .and_then(char::from_u32)
+        {
+            out.push(c);
+            rest = &tail[7..];
+        } else {
+            out.push('\\');
+            rest = &tail[1..];
         }
     }
     out.push_str(rest);
@@ -86,9 +63,7 @@ fn unescape_unicode(s: &str) -> String {
 /// the reader's trimming and an R2000 code page.
 fn escape_layer(l: &str, what: &str) -> Result<String> {
     if l.is_empty() || l.contains(['\n', '\r']) {
-        return Err(Error::invalid(format!(
-            "{what} layer {l:?} is not a valid dxf layer name"
-        )));
+        return Err(invalid!("{what} layer {l:?} is not a valid dxf layer name"));
     }
     let n = l.chars().count();
     let mut out = String::with_capacity(l.len());
@@ -96,9 +71,9 @@ fn escape_layer(l: &str, what: &str) -> Result<String> {
         let edge = c == ' ' && (i == 0 || i + 1 == n);
         if c == '\\' || edge || !(c.is_ascii_graphic() || c == ' ') {
             if c as u32 > 0xFFFF {
-                return Err(Error::invalid(format!(
+                return Err(invalid!(
                     "{what} layer {l:?} has {c:?}, outside what dxf \\U+XXXX escapes can hold"
-                )));
+                ));
             }
             let _ = write!(out, "\\U+{:04X}", c as u32);
         } else {
@@ -114,44 +89,35 @@ struct Group {
     line: Option<u64>,
 }
 
-fn group_err(g: &Group, m: String) -> Error {
-    match g.line {
-        Some(l) => Error::format_at(l, m),
-        None => Error::format(m),
-    }
-}
-
 impl Group {
+    fn err(&self, m: impl Into<String>) -> Error {
+        match self.line {
+            Some(l) => Error::format_at(l, m),
+            None => Error::format(m),
+        }
+    }
+
     fn f64(&self) -> Result<f64> {
         match self.value.trim().parse::<f64>() {
             Ok(x) if x.is_finite() => Ok(x),
-            Ok(_) => Err(group_err(
-                self,
-                format!("group {} value {:?} is not finite", self.code, self.value),
-            )),
-            Err(_) => Err(group_err(
-                self,
-                format!("group {} value {:?} is not a number", self.code, self.value),
-            )),
+            Ok(_) => Err(self.err(format!(
+                "group {} value {:?} is not finite",
+                self.code, self.value
+            ))),
+            Err(_) => Err(self.err(format!(
+                "group {} value {:?} is not a number",
+                self.code, self.value
+            ))),
         }
     }
 
     fn i64(&self) -> Result<i64> {
-        let v = self.value.trim();
-        v.parse::<i64>()
-            .or_else(|_| match v.parse::<f64>() {
-                Ok(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => Ok(x as i64),
-                _ => Err(()),
-            })
-            .map_err(|_| {
-                group_err(
-                    self,
-                    format!(
-                        "group {} value {:?} is not an integer",
-                        self.code, self.value
-                    ),
-                )
-            })
+        parse_int_lenient(self.value.trim()).ok_or_else(|| {
+            self.err(format!(
+                "group {} value {:?} is not an integer",
+                self.code, self.value
+            ))
+        })
     }
 }
 
@@ -165,18 +131,19 @@ fn ascii_groups(b: &[u8]) -> Result<Vec<Group>> {
         if c.is_empty() && lines[i..].iter().all(|l| l.trim().is_empty()) {
             break;
         }
-        let code = c.parse::<i32>().map_err(|_| {
-            Error::format_at(i as u64 + 1, format!("expected a group code, found {c:?}"))
-        })?;
+        let code = c
+            .parse::<i32>()
+            .map_err(|_| fmt_at!(i as u64 + 1, "expected a group code, found {c:?}"))?;
         let value = lines
             .get(i + 1)
-            .ok_or_else(|| Error::format_at(i as u64 + 1, "group code without a value"))?;
+            .ok_or_else(|| Error::format_at(i as u64 + 1, "group code without a value"))?
+            .trim();
         out.push(Group {
             code,
-            value: unescape_unicode(value.trim()),
+            value: unescape_unicode(value),
             line: Some(i as u64 + 2),
         });
-        if code == 0 && value.trim() == "EOF" {
+        if code == 0 && value == "EOF" {
             break;
         }
         i += 2;
@@ -190,41 +157,34 @@ fn binary_groups(b: &[u8]) -> Result<Vec<Group>> {
     let short = || Error::format("binary dxf ends inside a group");
     let two_byte = b.get(1) == Some(&0);
     let utf8 = utf8_only(b);
-    let mut pos = 0;
+    let mut s = Scanner::new(b);
     let mut out = Vec::new();
-    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
-        let s = b
-            .get(*pos..pos.checked_add(n).ok_or_else(short)?)
-            .ok_or_else(short)?;
-        *pos += n;
-        Ok(s)
-    };
-    while pos < b.len() {
+    macro_rules! rd {
+        ($t:ty) => {
+            s.read_le::<$t>().ok_or_else(short)?
+        };
+    }
+    while s.pos < s.b.len() {
         let code = if two_byte {
-            i16::from_le_bytes(take(&mut pos, 2)?.try_into().expect("2 bytes")) as i32
+            rd!(i16) as i32
         } else {
-            match take(&mut pos, 1)?[0] {
-                255 => i16::from_le_bytes(take(&mut pos, 2)?.try_into().expect("2 bytes")) as i32,
+            match rd!(u8) {
+                255 => rd!(i16) as i32,
                 c => c as i32,
             }
         };
         let value = match code {
-            10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => fmt_f64(
-                f64::from_le_bytes(take(&mut pos, 8)?.try_into().expect("8 bytes")),
-            ),
+            10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => fmt_f64(rd!(f64)),
             60..=79 | 170..=179 | 270..=289 | 370..=389 | 400..=409 | 1060..=1070 => {
-                i16::from_le_bytes(take(&mut pos, 2)?.try_into().expect("2 bytes")).to_string()
+                rd!(i16).to_string()
             }
-            90..=99 | 420..=429 | 440..=459 | 1071 => {
-                i32::from_le_bytes(take(&mut pos, 4)?.try_into().expect("4 bytes")).to_string()
-            }
-            160..=169 => {
-                i64::from_le_bytes(take(&mut pos, 8)?.try_into().expect("8 bytes")).to_string()
-            }
-            290..=299 => take(&mut pos, 1)?[0].to_string(),
+            90..=99 | 420..=429 | 440..=459 | 1071 => rd!(i32).to_string(),
+            160..=169 => rd!(i64).to_string(),
+            290..=299 => rd!(u8).to_string(),
             310..=319 | 1004 => {
-                let n = take(&mut pos, 1)?[0] as usize;
-                take(&mut pos, n)?
+                let n = rd!(u8) as usize;
+                s.take(n)
+                    .ok_or_else(short)?
                     .iter()
                     .map(|x| format!("{x:02X}"))
                     .collect()
@@ -240,16 +200,15 @@ fn binary_groups(b: &[u8]) -> Result<Vec<Group>> {
             | 999
             | 1000..=1003
             | 1005..=1009 => {
-                let n = b[pos..].iter().position(|&c| c == 0).ok_or_else(short)?;
-                let s = unescape_unicode(&dxf_text(&b[pos..pos + n], utf8)?);
-                pos += n + 1;
-                s
+                let n = s.b[s.pos..]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .ok_or_else(short)?;
+                let text = unescape_unicode(&dxf_text(&s.b[s.pos..s.pos + n], utf8)?);
+                s.pos += n + 1;
+                text
             }
-            _ => {
-                return Err(Error::format(format!(
-                    "unknown binary dxf group code {code}"
-                )));
-            }
+            _ => return Err(fmt_err!("unknown binary dxf group code {code}")),
         };
         let eof = code == 0 && value == "EOF";
         out.push(Group {
@@ -284,22 +243,30 @@ fn point(body: &[Group], code: i32) -> Result<[f64; 3]> {
     ])
 }
 
+fn extrusion(body: &[Group]) -> Result<[f64; 3]> {
+    Ok([
+        f_or(body, 210, 0.0)?,
+        f_or(body, 220, 0.0)?,
+        f_or(body, 230, 1.0)?,
+    ])
+}
+
 /// A point whose x, y and z groups must all be present.
 fn required_point(kind: &str, head: &Group, body: &[Group], code: i32) -> Result<[f64; 3]> {
     let mut p = [0.0; 3];
     for (k, c) in [code, code + 10, code + 20].into_iter().enumerate() {
         p[k] = first(body, c)
-            .ok_or_else(|| group_err(head, format!("{kind} has no group {c}")))?
+            .ok_or_else(|| head.err(format!("{kind} has no group {c}")))?
             .f64()?;
     }
     Ok(p)
 }
 
+const BYLAYER: i64 = 256;
+
 fn layer(body: &[Group]) -> String {
     first(body, 8).map_or_else(|| "0".to_string(), |g| g.value.clone())
 }
-
-const BYLAYER: i64 = 256;
 
 fn color(body: &[Group]) -> Result<i64> {
     i_or(body, 62, BYLAYER)
@@ -310,28 +277,17 @@ fn ocs(n: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     if n == [0.0, 0.0, 1.0] {
         return None;
     }
-    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if len == 0.0 || !len.is_finite() {
+    let n = unit_or_zero(n);
+    if n == [0.0; 3] {
         return None;
     }
-    let n = n.map(|x| x / len);
-    let cross = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let unit = |v: [f64; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        v.map(|x| x / l)
-    };
-    let ax = if n[0].abs() < 1.0 / 64.0 && n[1].abs() < 1.0 / 64.0 {
-        unit(cross([0.0, 1.0, 0.0], n))
+    let ref_axis = if n[0].abs() < 1.0 / 64.0 && n[1].abs() < 1.0 / 64.0 {
+        [0.0, 1.0, 0.0]
     } else {
-        unit(cross([0.0, 0.0, 1.0], n))
+        [0.0, 0.0, 1.0]
     };
-    let ay = unit(cross(n, ax));
+    let ax = unit_or_zero(cross(ref_axis, n));
+    let ay = unit_or_zero(cross(n, ax));
     Some([ax, ay, n])
 }
 
@@ -343,60 +299,70 @@ fn to_wcs(m: Option<[[f64; 3]; 3]>, p: [f64; 3]) -> [f64; 3] {
 }
 
 #[derive(Default)]
+struct LayerColor {
+    layers: Vec<String>,
+    colors: Vec<i64>,
+}
+
+impl LayerColor {
+    fn push(&mut self, layer: String, color: i64) {
+        self.layers.push(layer);
+        self.colors.push(color);
+    }
+
+    fn push_n(&mut self, layer: &str, color: i64, n: usize) {
+        self.layers
+            .extend(std::iter::repeat_n(layer.to_string(), n));
+        self.colors.extend(std::iter::repeat_n(color, n));
+    }
+
+    fn into_table(self) -> Result<Table> {
+        let mut t =
+            Table::new(self.layers.len()).with_column("layer", Column::utf8(self.layers))?;
+        if self.colors.iter().any(|&c| c != BYLAYER) {
+            t = t.with_column("color", Column::i64(self.colors))?;
+        }
+        Ok(t)
+    }
+}
+
+#[derive(Default)]
 struct Out {
-    weld: HashMap<[u64; 3], u32>,
-    vertices: Vec<[f64; 3]>,
-    fan: Fan,
-    face_layer: Vec<String>,
-    face_color: Vec<i64>,
+    weld: Welder,
+    fan: PolygonFan,
+    face_attrs: LayerColor,
     parts: Vec<Vec<[f64; 3]>>,
     closed: Vec<bool>,
-    part_layer: Vec<String>,
-    part_color: Vec<i64>,
+    part_attrs: LayerColor,
     part_feature: Vec<Option<i64>>,
     points: Vec<[f64; 3]>,
-    point_layer: Vec<String>,
-    point_color: Vec<i64>,
+    point_attrs: LayerColor,
     skipped: BTreeMap<String, usize>,
     bulges: usize,
     paper: usize,
     smoothed: usize,
     short_parts: usize,
-    short_faces: usize,
 }
 
 impl Out {
     fn vid(&mut self, p: [f64; 3]) -> u32 {
-        let key = p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
-        let n = self.vertices.len() as u32;
-        *self.weld.entry(key).or_insert_with(|| {
-            self.vertices.push(p);
-            n
-        })
+        self.weld.insert(p)
     }
 
     fn face(&mut self, corners: &[u32], layer: &str, color: i64) {
-        let before = self.fan.tris.len();
-        self.fan.polygon(corners, 0);
-        for _ in before..self.fan.tris.len() {
-            self.face_layer.push(layer.to_string());
-            self.face_color.push(color);
-        }
+        let n = self.fan.push(corners, 0);
+        self.face_attrs.push_n(layer, color, n);
     }
 
-    fn part(&mut self, v: Vec<[f64; 3]>, mut closed: bool, body: &[Group]) -> Result<()> {
+    fn part(&mut self, v: Vec<[f64; 3]>, closed: bool, body: &[Group]) -> Result<()> {
         let (layer, color, feature) = (layer(body), color(body)?, xdata_feature(body)?);
-        if closed && v.len() < 3 {
-            closed = false;
-        }
         if v.is_empty() {
             self.short_parts += 1;
             return Ok(());
         }
+        self.closed.push(closed && v.len() >= 3);
         self.parts.push(v);
-        self.closed.push(closed);
-        self.part_layer.push(layer);
-        self.part_color.push(color);
+        self.part_attrs.push(layer, color);
         self.part_feature.push(feature);
         Ok(())
     }
@@ -422,94 +388,81 @@ fn xdata_feature(body: &[Group]) -> Result<Option<i64>> {
 }
 
 fn polyline(out: &mut Out, start: &Group, head: &[Group], verts: &[&[Group]]) -> Result<()> {
-    let flags = i_or(head, 70, 0)?;
-    let lay = layer(head);
-    let col = color(head)?;
+    let (flags, lay, col) = (i_or(head, 70, 0)?, layer(head), color(head)?);
     let vflag = |v: &[Group]| i_or(v, 70, 0);
     if flags & 64 != 0 {
         let mut local = Vec::new();
         for v in verts {
-            let f = vflag(v)?;
-            if f & 128 != 0 && f & 64 != 0 {
-                let p = point(v, 10)?;
-                local.push(out.vid(p));
+            if vflag(v)? & 192 == 192 {
+                local.push(out.vid(point(v, 10)?));
             }
         }
         for v in verts {
-            let f = vflag(v)?;
-            if f & 128 == 0 || f & 64 != 0 {
+            if vflag(v)? & 192 != 128 {
                 continue;
             }
             let mut ids = Vec::with_capacity(4);
-            for code in 71..=74 {
-                let Some(g) = first(v, code) else {
-                    continue;
-                };
+            for g in (71..=74).filter_map(|c| first(v, c)) {
                 let k = g.i64()?.unsigned_abs() as usize;
-                if k == 0 {
-                    continue;
+                if k > 0 {
+                    ids.push(*local.get(k - 1).ok_or_else(|| {
+                        g.err(format!("polyface face uses vertex {k} of {}", local.len()))
+                    })?);
                 }
-                let id = *local.get(k - 1).ok_or_else(|| {
-                    group_err(
-                        g,
-                        format!("polyface face uses vertex {k} of {}", local.len()),
-                    )
-                })?;
-                ids.push(id);
             }
             if ids.len() == 4 && ids[3] == ids[2] {
                 ids.pop();
             }
             if ids.len() < 3 {
-                out.short_faces += 1;
-                continue;
+                out.fan.push(&ids, 0);
+            } else {
+                out.face(&ids, &lay, first(v, 62).map_or(Ok(col), Group::i64)?);
             }
-            let c = match first(v, 62) {
-                Some(g) => g.i64()?,
-                None => col,
-            };
-            out.face(&ids, &lay, c);
         }
         return Ok(());
     }
     if flags & 16 != 0 {
         let fitted = i_or(head, 75, 0)? != 0 && flags & 4 != 0;
-        let (m, n) = if fitted {
-            (i_or(head, 73, 0)?, i_or(head, 74, 0)?)
-        } else {
-            (i_or(head, 71, 0)?, i_or(head, 72, 0)?)
-        };
+        let (cm, cn) = if fitted { (73, 74) } else { (71, 72) };
+        let (m, n) = (
+            i_or(head, cm, 0)?.max(0) as usize,
+            i_or(head, cn, 0)?.max(0) as usize,
+        );
         let mut grid = Vec::new();
         for v in verts {
-            if fitted && vflag(v)? & 16 != 0 {
-                continue;
+            if !(fitted && vflag(v)? & 16 != 0) {
+                grid.push(out.vid(point(v, 10)?));
             }
-            let p = point(v, 10)?;
-            grid.push(out.vid(p));
         }
-        let (m, n) = (m.max(0) as usize, n.max(0) as usize);
         if m.checked_mul(n) != Some(grid.len()) {
-            return Err(group_err(
-                start,
-                format!(
-                    "polygon mesh declares {m} x {n} vertices but has {}",
-                    grid.len()
-                ),
-            ));
+            return Err(start.err(format!(
+                "polygon mesh declares {m} x {n} vertices but has {}",
+                grid.len()
+            )));
         }
-        let (wrap_m, wrap_n) = (flags & 1 != 0, flags & 32 != 0);
-        let rows = if wrap_m { m } else { m.saturating_sub(1) };
-        let cols = if wrap_n { n } else { n.saturating_sub(1) };
+        let rows = if flags & 1 != 0 {
+            m
+        } else {
+            m.saturating_sub(1)
+        };
+        let cols = if flags & 32 != 0 {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
         for i in 0..rows {
             for j in 0..cols {
                 let (i1, j1) = ((i + 1) % m, (j + 1) % n);
-                let q = [
-                    grid[i * n + j],
-                    grid[i * n + j1],
-                    grid[i1 * n + j1],
-                    grid[i1 * n + j],
-                ];
-                out.face(&q, &lay, col);
+                out.face(
+                    &[
+                        grid[i * n + j],
+                        grid[i * n + j1],
+                        grid[i1 * n + j1],
+                        grid[i1 * n + j],
+                    ],
+                    &lay,
+                    col,
+                );
             }
         }
         return Ok(());
@@ -522,32 +475,19 @@ fn polyline(out: &mut Out, start: &Group, head: &[Group], verts: &[&[Group]]) ->
             }
         }
     } else {
-        let elevation = f_or(head, 30, 0.0)?;
-        let m = ocs(extrusion(head)?);
+        let (elevation, m) = (f_or(head, 30, 0.0)?, ocs(extrusion(head)?));
         for v in verts {
-            if vflag(v)? & 16 != 0 {
-                continue;
+            if vflag(v)? & 16 == 0 {
+                out.bulges += usize::from(f_or(v, 42, 0.0)? != 0.0);
+                pts.push(to_wcs(m, [f_or(v, 10, 0.0)?, f_or(v, 20, 0.0)?, elevation]));
             }
-            if f_or(v, 42, 0.0)? != 0.0 {
-                out.bulges += 1;
-            }
-            pts.push(to_wcs(m, [f_or(v, 10, 0.0)?, f_or(v, 20, 0.0)?, elevation]));
         }
     }
     out.part(pts, flags & 1 != 0, head)
 }
 
-fn extrusion(body: &[Group]) -> Result<[f64; 3]> {
-    Ok([
-        f_or(body, 210, 0.0)?,
-        f_or(body, 220, 0.0)?,
-        f_or(body, 230, 1.0)?,
-    ])
-}
-
 fn lwpolyline(out: &mut Out, body: &[Group]) -> Result<()> {
-    let elevation = f_or(body, 38, 0.0)?;
-    let m = ocs(extrusion(body)?);
+    let (elevation, m) = (f_or(body, 38, 0.0)?, ocs(extrusion(body)?));
     let mut xy: Vec<[f64; 2]> = Vec::new();
     for g in body {
         match g.code {
@@ -569,11 +509,8 @@ fn lwpolyline(out: &mut Out, body: &[Group]) -> Result<()> {
 }
 
 fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
-    let bad = |g: &Group, m: &str| group_err(g, format!("MESH entity: {m}"));
-    let mut verts: Option<Vec<u32>> = None;
-    let mut list: Option<&[Group]> = None;
-    let mut smoothed = false;
-    let mut j = 0;
+    let bad = |g: &Group, m: &str| g.err(format!("MESH entity: {m}"));
+    let (mut verts, mut list, mut smoothed, mut j) = (None, None, false, 0);
     while j < body.len() {
         let at = &body[j];
         match at.code {
@@ -589,7 +526,7 @@ fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
                 }
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    if body[j].code != 10 || body[j + 1].code != 20 || body[j + 2].code != 30 {
+                    if [body[j].code, body[j + 1].code, body[j + 2].code] != [10, 20, 30] {
                         return Err(bad(&body[j], "expected vertex groups 10, 20, 30"));
                     }
                     let p = [body[j].f64()?, body[j + 1].f64()?, body[j + 2].f64()?];
@@ -605,10 +542,8 @@ fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
                 if j + n > body.len() {
                     return Err(bad(at, "face list ends early"));
                 }
-                for g in &body[j..j + n] {
-                    if g.code != 90 {
-                        return Err(bad(g, "expected face list group 90"));
-                    }
+                if let Some(g) = body[j..j + n].iter().find(|g| g.code != 90) {
+                    return Err(bad(g, "expected face list group 90"));
                 }
                 list = Some(&body[j..j + n]);
                 j += n;
@@ -617,9 +552,12 @@ fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
         }
     }
     out.smoothed += usize::from(smoothed);
-    let verts = verts.unwrap_or_default();
-    let list = list.unwrap_or_default();
-    let (lay, col) = (layer(body), color(body)?);
+    let (verts, list, lay, col) = (
+        verts.unwrap_or_default(),
+        list.unwrap_or_default(),
+        layer(body),
+        color(body)?,
+    );
     let mut i = 0;
     while i < list.len() {
         let n = usize::try_from(list[i].i64()?).map_err(|_| bad(&list[i], "negative face size"))?;
@@ -635,11 +573,7 @@ fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
                     .ok_or_else(|| bad(g, &format!("face uses vertex {k} of {}", verts.len())))
             })
             .collect::<Result<Vec<u32>>>()?;
-        if ids.len() < 3 {
-            out.short_faces += 1;
-        } else {
-            out.face(&ids, &lay, col);
-        }
+        out.face(&ids, &lay, col);
         i += 1 + n;
     }
     Ok(())
@@ -669,12 +603,19 @@ fn unit_code(name: &str) -> i64 {
     }
 }
 
-fn attr_table(layers: Vec<String>, colors: Vec<i64>) -> Result<Table> {
-    let mut t = Table::new(layers.len()).with_column("layer", Column::utf8(layers))?;
-    if colors.iter().any(|&c| c != BYLAYER) {
-        t = t.with_column("color", Column::i64(colors))?;
+fn take_polyline_verts<'a>(
+    entities: &[(&str, &Group, &'a [Group])],
+    k: &mut usize,
+) -> Vec<&'a [Group]> {
+    let mut verts = Vec::new();
+    while *k < entities.len() && entities[*k].0 == "VERTEX" {
+        verts.push(entities[*k].2);
+        *k += 1;
     }
-    Ok(t)
+    if *k < entities.len() && entities[*k].0 == "SEQEND" {
+        *k += 1;
+    }
+    verts
 }
 
 pub fn read(r: &[u8]) -> Result<Data> {
@@ -683,32 +624,25 @@ pub fn read(r: &[u8]) -> Result<Data> {
         Some(rest) => binary_groups(rest)?,
         None => ascii_groups(r.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(r))?,
     };
-    let ends_with_eof = groups
+    if !groups
         .last()
-        .is_some_and(|g| g.code == 0 && g.value == "EOF");
-    if !ends_with_eof {
+        .is_some_and(|g| g.code == 0 && g.value == "EOF")
+    {
         let m = "file ends without the 0/EOF group; it is truncated";
-        return Err(match groups.last() {
-            Some(g) => group_err(g, m.to_string()),
-            None => Error::format(m),
-        });
+        return Err(groups.last().map_or_else(|| Error::format(m), |g| g.err(m)));
     }
     let mut entities: Vec<(&str, &Group, &[Group])> = Vec::new();
-    let mut section = String::new();
-    let mut length_unit = None;
-    let mut i = 0;
+    let (mut section, mut length_unit, mut i) = (String::new(), None, 0);
     while i < groups.len() {
         if groups[i].code != 0 {
             i += 1;
             continue;
         }
         let kind = groups[i].value.as_str();
-        let start = i + 1;
-        let mut end = start;
-        while end < groups.len() && groups[end].code != 0 {
-            end += 1;
-        }
-        let body = &groups[start..end];
+        let end = (i + 1..groups.len())
+            .find(|&j| groups[j].code == 0)
+            .unwrap_or(groups.len());
+        let body = &groups[i + 1..end];
         match kind {
             "SECTION" => {
                 section = first(body, 2).map(|g| g.value.clone()).unwrap_or_default();
@@ -730,35 +664,25 @@ pub fn read(r: &[u8]) -> Result<Data> {
         }
         i = end;
     }
-    let mut out = Out::default();
-    let mut k = 0;
+    let (mut out, mut k) = (Out::default(), 0);
     while k < entities.len() {
         let (kind, head, body) = entities[k];
         k += 1;
         if i_or(body, 67, 0)? == 1 && !matches!(kind, "VERTEX" | "SEQEND") {
             out.paper += 1;
             if kind == "POLYLINE" {
-                while k < entities.len() && entities[k].0 == "VERTEX" {
-                    k += 1;
-                }
-                if k < entities.len() && entities[k].0 == "SEQEND" {
-                    k += 1;
-                }
+                take_polyline_verts(&entities, &mut k);
             }
             continue;
         }
         match kind {
             "3DFACE" => {
-                let c = [
-                    required_point(kind, head, body, 10)?,
-                    required_point(kind, head, body, 11)?,
-                    required_point(kind, head, body, 12)?,
-                ];
-                let mut ids = vec![out.vid(c[0]), out.vid(c[1]), out.vid(c[2])];
-                if first(body, 13).is_some()
-                    || first(body, 23).is_some()
-                    || first(body, 33).is_some()
-                {
+                let mut ids = Vec::with_capacity(4);
+                for c in [10, 11, 12] {
+                    let p = required_point(kind, head, body, c)?;
+                    ids.push(out.vid(p));
+                }
+                if [13, 23, 33].iter().any(|&c| first(body, c).is_some()) {
                     let d = out.vid(required_point(kind, head, body, 13)?);
                     if d != ids[2] {
                         ids.push(d);
@@ -767,25 +691,14 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 out.face(&ids, &layer(body), color(body)?);
             }
             "POLYLINE" => {
-                let mut verts = Vec::new();
-                while k < entities.len() && entities[k].0 == "VERTEX" {
-                    verts.push(entities[k].2);
-                    k += 1;
-                }
-                if k < entities.len() && entities[k].0 == "SEQEND" {
-                    k += 1;
-                }
+                let verts = take_polyline_verts(&entities, &mut k);
                 polyline(&mut out, head, body, &verts)?;
             }
             "LWPOLYLINE" => lwpolyline(&mut out, body)?,
-            "LINE" => {
-                let v = vec![point(body, 10)?, point(body, 11)?];
-                out.part(v, false, body)?;
-            }
+            "LINE" => out.part(vec![point(body, 10)?, point(body, 11)?], false, body)?,
             "POINT" => {
                 out.points.push(point(body, 10)?);
-                out.point_layer.push(layer(body));
-                out.point_color.push(color(body)?);
+                out.point_attrs.push(layer(body), color(body)?);
             }
             "MESH" if !binary => mesh_entity(&mut out, head, body)?,
             "VERTEX" | "SEQEND" => {}
@@ -797,68 +710,71 @@ pub fn read(r: &[u8]) -> Result<Data> {
         .iter()
         .map(|(kind, n)| format!("skipped {n} {kind} entities"))
         .collect();
-    if out.bulges > 0 {
-        warnings.push(format!(
-            "ignored nonzero bulge on {} polyline vertices; arcs read as straight segments",
-            out.bulges
-        ));
+    for (n, msg) in [
+        (
+            out.bulges,
+            format!(
+                "ignored nonzero bulge on {} polyline vertices; arcs read as straight segments",
+                out.bulges
+            ),
+        ),
+        (
+            out.paper,
+            format!(
+                "skipped {} paper space entities (group 67 = 1); only model space is read",
+                out.paper
+            ),
+        ),
+        (
+            out.smoothed,
+            format!(
+                "read the level-0 cage of {} MESH entities with a smoothing level above 0; CAD shows the subdivided surface, which is not read",
+                out.smoothed
+            ),
+        ),
+        (
+            out.short_parts,
+            format!("skipped {} polylines with no vertices", out.short_parts),
+        ),
+    ] {
+        if n > 0 {
+            warnings.push(msg);
+        }
     }
-    if out.paper > 0 {
-        warnings.push(format!(
-            "skipped {} paper space entities (group 67 = 1); only model space is read",
-            out.paper
-        ));
-    }
-    if out.smoothed > 0 {
-        warnings.push(format!(
-            "read the level-0 cage of {} MESH entities with a smoothing level above 0; \
-             CAD shows the subdivided surface, which is not read",
-            out.smoothed
-        ));
-    }
-    if out.short_parts > 0 {
-        warnings.push(format!(
-            "skipped {} polylines with no vertices",
-            out.short_parts
-        ));
-    }
-    if out.short_faces > 0 {
-        warnings.push(format!(
-            "skipped {} faces with fewer than 3 corners",
-            out.short_faces
-        ));
-    }
+    out.fan.warn_skipped(&mut warnings);
     let mut data = Data {
         length_unit: length_unit.clone(),
         warnings,
         ..Data::default()
     };
-    if !out.fan.tris.is_empty() || !out.vertices.is_empty() {
-        let n = out.vertices.len();
-        let faces = attr_table(out.face_layer, out.face_color)?;
-        let mesh = out.fan.mesh(out.vertices, Table::new(n), faces)?;
-        data.mesh = Some(mesh.with_length_unit(length_unit.clone()));
+    if !out.fan.tris.is_empty() || !out.weld.verts.is_empty() {
+        let n = out.weld.verts.len();
+        data.mesh = Some(out.fan.into_mesh(
+            out.weld.verts,
+            Table::new(n),
+            out.face_attrs.into_table()?,
+        )?);
     }
     if !out.parts.is_empty() {
         let tags = &out.part_feature;
-        let mut feature_of_part = Vec::with_capacity(tags.len());
-        let mut firsts = Vec::new();
+        let (mut feature_of_part, mut firsts) = (Vec::with_capacity(tags.len()), Vec::new());
         for (p, tag) in tags.iter().enumerate() {
             if p == 0 || tag.is_none() || *tag != tags[p - 1] {
                 firsts.push(p as u32);
             }
             feature_of_part.push(firsts.len() as u32 - 1);
         }
-        let parts = attr_table(out.part_layer, out.part_color)?;
-        let pl = Polylines::from_parts(out.parts, out.closed, Some(feature_of_part))?
-            .with_attributes(parts.take(&firsts))?;
-        data.polylines = Some(pl.with_length_unit(length_unit.clone()));
+        let parts = out.part_attrs.into_table()?;
+        data.polylines = Some(
+            Polylines::from_parts(out.parts, out.closed, Some(feature_of_part))?
+                .with_attributes(parts.take(&firsts))?,
+        );
     }
     if !out.points.is_empty() {
-        let ps = PointSet::new(out.points)?
-            .with_attributes(attr_table(out.point_layer, out.point_color)?)?;
-        data.points = Some(ps.with_length_unit(length_unit));
+        data.points =
+            Some(PointSet::new(out.points)?.with_attributes(out.point_attrs.into_table()?)?);
     }
+    data.apply_metadata(None, length_unit.as_deref());
     Ok(data)
 }
 
@@ -871,8 +787,7 @@ fn layer_color(
     opts: &WriteOptions,
 ) -> Result<(Vec<String>, Vec<Option<i64>>)> {
     let rows = table.rows();
-    let mut layers = vec!["0".to_string(); rows];
-    let mut colors = vec![None; rows];
+    let (mut layers, mut colors) = (vec!["0".to_string(); rows], vec![None; rows]);
     for (name, col) in table.names().iter().zip(table.columns()) {
         match (name.as_str(), &col.data) {
             ("layer", ColumnData::Utf8(v)) => {
@@ -890,25 +805,19 @@ fn layer_color(
                 }
             }
             (n, _) if extra.contains(&n) => {}
-            _ if opts.skip_unsupported_columns => {}
-            _ => {
-                return Err(Error::Unsupported(format!(
-                    "dxf cannot store {what} column {name:?} ({}); it stores layer (utf8) and color (int64)",
+            _ => unsupported_column(
+                "dxf",
+                what,
+                name,
+                &format!(
+                    " ({}); it stores layer (utf8) and color (int64)",
                     col.type_name()
-                )));
-            }
+                ),
+                opts,
+            )?,
         }
     }
     Ok((layers, colors))
-}
-
-fn no_columns(table: &Table, what: &str, opts: &WriteOptions) -> Result<()> {
-    match table.names().first() {
-        Some(n) if !opts.skip_unsupported_columns => Err(Error::Unsupported(format!(
-            "dxf cannot store {what} column {n:?}"
-        ))),
-        _ => Ok(()),
-    }
 }
 
 struct W(String);
@@ -918,14 +827,10 @@ impl W {
         let _ = write!(self.0, "{code:>3}\n{value}\n");
     }
 
-    fn f(&mut self, code: i32, x: f64) {
-        self.g(code, fmt_f64(x));
-    }
-
     fn p(&mut self, code: i32, p: [f64; 3]) {
-        self.f(code, p[0]);
-        self.f(code + 10, p[1]);
-        self.f(code + 20, p[2]);
+        for (k, x) in p.into_iter().enumerate() {
+            self.g(code + k as i32 * 10, fmt_f64(x));
+        }
     }
 
     fn entity(&mut self, kind: &str, layer: &str, color: Option<i64>) {
@@ -934,6 +839,19 @@ impl W {
         if let Some(c) = color {
             self.g(62, c);
         }
+    }
+
+    fn polyline_head(&mut self, layer: &str, color: Option<i64>, flags: i32) {
+        self.entity("POLYLINE", layer, color);
+        self.g(66, 1);
+        self.p(10, [0.0; 3]);
+        self.g(70, flags);
+    }
+
+    fn vertex(&mut self, layer: &str, color: Option<i64>, p: [f64; 3], flags: i32) {
+        self.entity("VERTEX", layer, color);
+        self.p(10, p);
+        self.g(70, flags);
     }
 }
 
@@ -953,51 +871,37 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         }
     };
     if let Some(m) = &data.mesh {
-        no_columns(m.vertex_attributes(), "vertex", opts)?;
-        let (polys, table) = polygons(m)?;
-        let (layers, colors) = layer_color(&table, &[], "face", opts)?;
-        let mut faces: Vec<(Vec<u32>, usize)> = Vec::with_capacity(polys.len());
-        for (k, p) in polys.into_iter().enumerate() {
-            if p.len() <= 4 {
-                faces.push((p, k));
-            } else {
-                for i in 1..p.len() - 1 {
-                    faces.push((vec![p[0], p[i], p[i + 1]], k));
-                }
-            }
-        }
+        check_allowed_columns("dxf", "vertex", m.vertex_attributes(), &[], opts)?;
+        let faces = tris_and_quads(m)?;
+        let (layers, colors) = layer_color(m.face_attributes(), &["polygon"], "face", opts)?;
         let v = m.vertices();
         match opts.dxf_entity {
             DxfEntity::Face3d => {
-                for (f, k) in &faces {
-                    note(&layers[*k]);
-                    ents.entity("3DFACE", &layers[*k], colors[*k]);
-                    for (c, &id) in f.iter().enumerate() {
+                for &(k, ids, n) in &faces {
+                    note(&layers[k]);
+                    ents.entity("3DFACE", &layers[k], colors[k]);
+                    for (c, &id) in ids[..n as usize].iter().enumerate() {
                         ents.p(10 + c as i32, v[id as usize]);
                     }
-                    if f.len() == 3 {
-                        ents.p(13, v[f[2] as usize]);
+                    if n == 3 {
+                        ents.p(13, v[ids[2] as usize]);
                     }
                 }
             }
             DxfEntity::Polyface => {
                 let mut s = 0;
                 while s < faces.len() {
-                    let lay = &layers[faces[s].1];
+                    let lay = &layers[faces[s].0];
                     note(lay);
-                    let mut local: HashMap<u32, usize> = HashMap::new();
-                    let mut order: Vec<u32> = Vec::new();
-                    let mut e = s;
-                    while e < faces.len() && layers[faces[e].1] == *lay && e - s < POLYFACE_MAX {
-                        let new = faces[e]
-                            .0
-                            .iter()
-                            .filter(|id| !local.contains_key(id))
-                            .count();
-                        if order.len() + new > POLYFACE_MAX {
+                    let (mut local, mut order, mut e) = (HashMap::new(), Vec::new(), s);
+                    while e < faces.len() && layers[faces[e].0] == *lay && e - s < POLYFACE_MAX {
+                        let ids = &faces[e].1[..faces[e].2 as usize];
+                        if order.len() + ids.iter().filter(|&&id| !local.contains_key(&id)).count()
+                            > POLYFACE_MAX
+                        {
                             break;
                         }
-                        for &id in &faces[e].0 {
+                        for &id in ids {
                             local.entry(id).or_insert_with(|| {
                                 order.push(id);
                                 order.len()
@@ -1005,22 +909,15 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
                         }
                         e += 1;
                     }
-                    ents.entity("POLYLINE", lay, None);
-                    ents.g(66, 1);
-                    ents.p(10, [0.0; 3]);
-                    ents.g(70, 64);
+                    ents.polyline_head(lay, None, 64);
                     ents.g(71, order.len());
                     ents.g(72, e - s);
                     for &id in &order {
-                        ents.entity("VERTEX", lay, None);
-                        ents.p(10, v[id as usize]);
-                        ents.g(70, 192);
+                        ents.vertex(lay, None, v[id as usize], 192);
                     }
-                    for (f, k) in &faces[s..e] {
-                        ents.entity("VERTEX", lay, colors[*k]);
-                        ents.p(10, [0.0; 3]);
-                        ents.g(70, 128);
-                        for (c, id) in f.iter().enumerate() {
+                    for &(k, ids, n) in &faces[s..e] {
+                        ents.vertex(lay, colors[k], [0.0; 3], 128);
+                        for (c, id) in ids[..n as usize].iter().enumerate() {
                             ents.g(71 + c as i32, local[id]);
                         }
                     }
@@ -1031,30 +928,24 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         }
     }
     if let Some(pl) = &data.polylines {
-        no_columns(pl.vertex_attributes(), "polyline vertex", opts)?;
+        check_allowed_columns("dxf", "polyline vertex", pl.vertex_attributes(), &[], opts)?;
         let (layers, colors) = layer_color(pl.attributes(), &[], "polyline", opts)?;
         for f in 0..pl.len() {
             note(&layers[f]);
             let parts = pl.feature_parts(f);
             if parts.is_empty() {
-                return Err(Error::Unsupported(format!(
+                return Err(unsup!(
                     "dxf cannot store polyline feature {f}: it has no parts"
-                )));
+                ));
             }
-            let multipart = parts.len() > 1;
-            for p in parts {
-                ents.entity("POLYLINE", &layers[f], colors[f]);
-                ents.g(66, 1);
-                ents.p(10, [0.0; 3]);
-                ents.g(70, 8 | pl.closed()[p] as i32);
-                if multipart {
+            for p in parts.clone() {
+                ents.polyline_head(&layers[f], colors[f], 8 | pl.closed()[p] as i32);
+                if parts.len() > 1 {
                     ents.g(1001, WIREFRAMES_APP);
                     ents.g(1071, f);
                 }
                 for &q in pl.part(p) {
-                    ents.entity("VERTEX", &layers[f], None);
-                    ents.p(10, q);
-                    ents.g(70, 32);
+                    ents.vertex(&layers[f], None, q, 32);
                 }
                 ents.entity("SEQEND", &layers[f], None);
             }
@@ -1068,52 +959,23 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
             ents.p(10, q);
         }
     }
-    let unit = data
-        .length_unit
-        .as_deref()
-        .or_else(|| data.mesh.as_ref().and_then(|m| m.length_unit.as_deref()))
-        .or_else(|| {
-            data.polylines
-                .as_ref()
-                .and_then(|m| m.length_unit.as_deref())
-        })
-        .or_else(|| data.points.as_ref().and_then(|m| m.length_unit.as_deref()))
-        .map_or(0, unit_code);
-    let mut w = W(String::new());
-    w.g(0, "SECTION");
-    w.g(2, "HEADER");
-    w.g(9, "$ACADVER");
-    w.g(1, "AC1015");
-    w.g(9, "$INSUNITS");
-    w.g(70, unit);
-    w.g(0, "ENDSEC");
-    w.g(0, "SECTION");
-    w.g(2, "TABLES");
-    w.g(0, "TABLE");
-    w.g(2, "LAYER");
-    w.g(70, used.len());
+    let unit = data.first_length_unit().map_or(0, unit_code);
+    let mut out = format!(
+        "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$INSUNITS\n 70\n{unit}\n  0\nENDSEC\n  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n 70\n{}\n",
+        used.len()
+    );
     for l in &used {
-        w.g(0, "LAYER");
-        w.g(2, l);
-        w.g(70, 0);
-        w.g(62, 7);
-        w.g(6, "CONTINUOUS");
+        let _ = write!(
+            out,
+            "  0\nLAYER\n  2\n{l}\n 70\n0\n 62\n7\n  6\nCONTINUOUS\n"
+        );
     }
-    w.g(0, "ENDTAB");
-    w.g(0, "TABLE");
-    w.g(2, "APPID");
-    w.g(70, 1);
-    w.g(0, "APPID");
-    w.g(2, WIREFRAMES_APP);
-    w.g(70, 0);
-    w.g(0, "ENDTAB");
-    w.g(0, "ENDSEC");
-    w.g(0, "SECTION");
-    w.g(2, "ENTITIES");
-    w.0.push_str(&ents.0);
-    w.g(0, "ENDSEC");
-    w.g(0, "EOF");
-    Ok(w.0.into_bytes())
+    let _ = write!(
+        out,
+        "  0\nENDTAB\n  0\nTABLE\n  2\nAPPID\n 70\n1\n  0\nAPPID\n  2\n{WIREFRAMES_APP}\n 70\n0\n  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{}  0\nENDSEC\n  0\nEOF\n",
+        ents.0
+    );
+    Ok(out.into_bytes())
 }
 
 #[cfg(test)]

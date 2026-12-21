@@ -3,13 +3,11 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use wireframes_core::exact::shell_volume_sign;
 use wireframes_core::predicates::{Sign, collinear3};
-use wireframes_core::topology::{Shells, shell_location};
-use wireframes_core::validate::{degenerate_mask, earliest_within};
+use wireframes_core::topology::{Shells, UnionFind, shell_depths};
+use wireframes_core::validate::{degenerate_mask, earliest_within, for_each_pair_within};
 use wireframes_core::{
-    Aabb, EdgeMap, Mesh, MeshProblemKind, MeshSummary, Result, tolerance, validate,
+    Aabb, EdgeMap, Mesh, MeshProblemKind, MeshSummary, Result, tolerance, validate, vec3,
 };
-
-use crate::measure::{cross, dot, norm, sub};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HoleFill {
@@ -94,47 +92,15 @@ pub struct RepairReport {
     pub holes_left: usize,
 }
 
-fn root(parent: &mut [u32], mut i: u32) -> u32 {
-    while parent[i as usize] != i {
-        parent[i as usize] = parent[parent[i as usize] as usize];
-        i = parent[i as usize];
-    }
-    i
-}
-
 /// Smallest index of each vertex's cluster, the transitive closure of pairs
 /// within `tol`.
 fn clusters(v: &[[f64; 3]], tol: f64) -> Vec<u32> {
     if tol == 0.0 {
         return earliest_within(v, 0.0);
     }
-    let cell = |p: [f64; 3]| p.map(|x| (x / tol).floor() as i64);
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
-    let mut parent: Vec<u32> = (0..v.len() as u32).collect();
-    let t2 = tol * tol;
-    for (i, &p) in v.iter().enumerate() {
-        let c = cell(p);
-        for dx in -1..=1i64 {
-            for dy in -1..=1i64 {
-                for dz in -1..=1i64 {
-                    let k = [
-                        c[0].saturating_add(dx),
-                        c[1].saturating_add(dy),
-                        c[2].saturating_add(dz),
-                    ];
-                    for &j in grid.get(&k).into_iter().flatten() {
-                        let d = sub(p, v[j as usize]);
-                        if dot(d, d) <= t2 {
-                            let (a, b) = (root(&mut parent, i as u32), root(&mut parent, j));
-                            parent[a.max(b) as usize] = a.min(b);
-                        }
-                    }
-                }
-            }
-        }
-        grid.entry(c).or_default().push(i as u32);
-    }
-    (0..v.len() as u32).map(|i| root(&mut parent, i)).collect()
+    let mut uf = UnionFind::new(v.len());
+    for_each_pair_within(v, tol, |i, j| uf.union(i, j));
+    (0..v.len() as u32).map(|i| uf.find(i)).collect()
 }
 
 struct Component {
@@ -148,14 +114,6 @@ struct Component {
 /// winding parity relative to the component's first face.
 fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<Component> {
     let tris = mesh.triangles();
-    let forward = |f: u32, e: u32| {
-        let t = tris[f as usize];
-        let k = edges.face_edges[f as usize]
-            .iter()
-            .position(|&x| x == e)
-            .expect("face holds edge");
-        t[k] < t[(k + 1) % 3]
-    };
     let mut parity: Vec<Option<bool>> = vec![None; tris.len()];
     let mut out = vec![];
     for start in (0..tris.len() as u32).filter(|&f| !skip[f as usize]) {
@@ -182,7 +140,7 @@ fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<Component> {
                     }
                 };
                 let g = if a == f { b } else { a };
-                let want = pf ^ (forward(f, e) == forward(g, e));
+                let want = pf ^ (edges.is_forward(mesh, f, e) == edges.is_forward(mesh, g, e));
                 match parity[g as usize] {
                     None => {
                         parity[g as usize] = Some(want);
@@ -218,13 +176,7 @@ fn orient(mesh: &Mesh) -> Vec<bool> {
         .iter()
         .map(|&c| comps[c].faces.iter().map(|&f| tris[f as usize]).collect())
         .collect();
-    let boxes: Vec<Aabb> = face_lists
-        .iter()
-        .map(|fs| {
-            let pts: Vec<[f64; 3]> = fs.iter().flatten().map(|&i| v[i as usize]).collect();
-            Aabb::from_points(&pts)
-        })
-        .collect();
+    let depths = shell_depths(v, &face_lists);
     let flip_closed: Vec<bool> = (0..closed.len())
         .into_par_iter()
         .map(|s| {
@@ -239,18 +191,7 @@ fn orient(mesh: &Mesh) -> Vec<bool> {
                 })
                 .collect();
             let vol = shell_volume_sign(v, &wound);
-            if vol == Sign::Zero {
-                return false;
-            }
-            let depth = (0..closed.len())
-                .filter(|&t| t != s)
-                .filter(|&t| {
-                    let (a, b) = (&boxes[t], &boxes[s]);
-                    (0..3).all(|k| a.min[k] <= b.min[k] && b.max[k] <= a.max[k])
-                        && shell_location(v, &face_lists[s], &face_lists[t]) == Some(-1)
-                })
-                .count();
-            (depth % 2 == 0) != (vol == Sign::Positive)
+            vol != Sign::Zero && depths[s].is_multiple_of(2) != (vol == Sign::Positive)
         })
         .collect();
     let mut flip = vec![false; tris.len()];
@@ -269,63 +210,6 @@ fn orient(mesh: &Mesh) -> Vec<bool> {
     flip
 }
 
-/// Boundary loops in face direction and whether each can be filled: closed,
-/// at least 3 vertices, and no vertex with two outgoing boundary half-edges.
-fn boundary_loops(mesh: &Mesh) -> Vec<(Vec<u32>, bool)> {
-    let tris = mesh.triangles();
-    let skip = degenerate_mask(mesh);
-    let edges = EdgeMap::new(mesh, Some(&skip));
-    let mut half: Vec<(u32, u32)> = vec![];
-    for e in 0..edges.edges.len() as u32 {
-        if let [f] = *edges.faces_of_edge(e) {
-            let k = edges.face_edges[f as usize]
-                .iter()
-                .position(|&x| x == e)
-                .expect("face holds edge");
-            half.push((3 * f + k as u32, tris[f as usize][k]));
-        }
-    }
-    half.sort_unstable();
-    let target = |h: u32| tris[(h / 3) as usize][((h % 3 + 1) % 3) as usize];
-    let mut leaving: Vec<(u32, u32)> = half.iter().map(|&(h, o)| (o, h)).collect();
-    leaving.sort_unstable();
-    let out_degree = |v: u32| {
-        let from = leaving.partition_point(|&(o, _)| o < v);
-        leaving[from..].iter().take_while(|&&(o, _)| o == v).count()
-    };
-    let mut used: HashMap<u32, bool> = half.iter().map(|&(h, _)| (h, false)).collect();
-    let mut loops = vec![];
-    for &(start, first) in &half {
-        if used[&start] {
-            continue;
-        }
-        let mut ring = vec![];
-        let mut h = start;
-        let closed = loop {
-            used.insert(h, true);
-            ring.push(tris[(h / 3) as usize][(h % 3) as usize]);
-            let v = target(h);
-            let from = leaving.partition_point(|&(o, _)| o < v);
-            match leaving[from..]
-                .iter()
-                .take_while(|&&(o, _)| o == v)
-                .find(|&&(_, g)| !used[&g])
-            {
-                Some(&(_, g)) => h = g,
-                None => break v == first,
-            }
-        };
-        let ok = closed && ring.len() >= 3 && ring.iter().all(|&v| out_degree(v) == 1);
-        loops.push((ring, ok));
-    }
-    loops
-}
-
-fn tri_area2(v: &[[f64; 3]], t: [u32; 3]) -> f64 {
-    let [a, b, c] = t.map(|i| v[i as usize]);
-    norm(cross(sub(b, a), sub(c, a)))
-}
-
 /// Triangles closing polygon `p` (already in the winding the new faces take).
 fn fill(v: &[[f64; 3]], p: &[u32], how: HoleFill) -> Vec<[u32; 3]> {
     let n = p.len();
@@ -333,13 +217,12 @@ fn fill(v: &[[f64; 3]], p: &[u32], how: HoleFill) -> Vec<[u32; 3]> {
         return (1..n - 1).map(|i| [p[0], p[i], p[i + 1]]).collect();
     }
     let o = Aabb::from_points(&p.iter().map(|&i| v[i as usize]).collect::<Vec<_>>()).min;
-    let local: Vec<[f64; 3]> = p.iter().map(|&i| sub(v[i as usize], o)).collect();
+    let local: Vec<[f64; 3]> = p.iter().map(|&i| vec3::sub(v[i as usize], o)).collect();
     let cost = |i: usize, m: usize, j: usize| {
-        let degenerate =
-            wireframes_core::predicates::collinear3(local[i], local[m], local[j]) as usize;
+        let degenerate = collinear3(local[i], local[m], local[j]) as usize;
         (
             degenerate,
-            tri_area2(&local, [i as u32, m as u32, j as u32]),
+            vec3::norm(vec3::face_normal([local[i], local[m], local[j]])),
         )
     };
     let mut w = vec![(0usize, 0.0f64); n * n];
@@ -388,28 +271,7 @@ fn shell_buckets(welded: &Mesh, keep: &[bool], degenerate: &[bool], split: bool)
     let skip: Vec<bool> = (0..nf).map(|f| !keep[f] || degenerate[f]).collect();
     let edges = EdgeMap::new(welded, Some(&skip));
     let shells = Shells::new(welded, &edges);
-    let tris = welded.triangles();
-    let mut closed = vec![true; shells.count];
-    for id in 0..edges.edges.len() as u32 {
-        let fs = edges.faces_of_edge(id);
-        let open = match *fs {
-            [_] => true,
-            [a, b] => {
-                let [p, q] = edges.edges[id as usize];
-                let dir = |f: u32| {
-                    let t = tris[f as usize];
-                    (0..3).any(|k| t[k] == p && t[(k + 1) % 3] == q)
-                };
-                dir(a) == dir(b)
-            }
-            _ => shells.non_manifold.binary_search(&id).is_ok(),
-        };
-        if open {
-            for &f in fs {
-                closed[shells.of[f as usize] as usize] = false;
-            }
-        }
-    }
+    let closed = shells.closed_oriented(welded, &edges);
     (0..nf)
         .map(|f| match shells.of[f] {
             s if s != u32::MAX && closed[s as usize] => s,
@@ -575,7 +437,11 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         }
     }
 
-    let loops = boundary_loops(&Mesh::new(vertices.clone(), out_tris.clone())?);
+    let loops = {
+        let cur = Mesh::new(vertices.clone(), out_tris.clone())?;
+        let skip = degenerate_mask(&cur);
+        EdgeMap::new(&cur, Some(&skip)).boundary_loops(&cur)
+    };
     let edge = |a: u32, b: u32| [a.min(b), a.max(b)];
     let sorted = |mut t: [u32; 3]| {
         t.sort_unstable();
@@ -641,15 +507,13 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
     );
     actions.extend(added);
 
-    let mut face_rows: Vec<Option<u32>> = kept_faces.iter().map(|&f| Some(f)).collect();
-    face_rows.resize(out_tris.len(), None);
+    let n_out = out_tris.len();
     let out = Mesh::new(vertices, out_tris)?
         .with_attributes(
             mesh.vertex_attributes().take(&kept_vertices),
-            mesh.face_attributes().take_or_null(&face_rows),
+            mesh.face_attributes().take(&kept_faces).pad_nulls(n_out),
         )?
-        .with_crs(mesh.crs.clone())
-        .with_length_unit(mesh.length_unit.clone());
+        .with_meta_from(mesh);
     let after = validate(&out, tol)?.summary;
     Ok((
         out,
