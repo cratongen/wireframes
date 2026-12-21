@@ -32,6 +32,11 @@ dynamic = ["version"]
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8"]
 
+[project.urls]
+Homepage = "https://cratongen.github.io/wireframes/"
+Repository = "https://github.com/cratongen/wireframes"
+Documentation = "https://cratongen.github.io/wireframes/"
+
 [dependency-groups]
 dev = [
     "maturin>=1.10,<2",
