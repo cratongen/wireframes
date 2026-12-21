@@ -1,6 +1,7 @@
 use rayon::prelude::*;
+use wireframes_core::exact::{Expansion, quotient_estimate};
 use wireframes_core::intersect::closest_on_triangle;
-use wireframes_core::predicates::orient2d;
+use wireframes_core::predicates::{collinear3, orient2d};
 use wireframes_core::vec3::{norm2, sub};
 use wireframes_core::{Aabb, Bvh, Mesh, Result, units};
 
@@ -22,6 +23,14 @@ fn plan_index(surface: &Mesh) -> Bvh {
     Bvh::new(&boxes)
 }
 
+fn orient2d_ex(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Expansion {
+    let ax = Expansion::diff_f64(a[0], c[0]);
+    let ay = Expansion::diff_f64(a[1], c[1]);
+    let bx = Expansion::diff_f64(b[0], c[0]);
+    let by = Expansion::diff_f64(b[1], c[1]);
+    ax.product(&by).diff(&bx.product(&ay))
+}
+
 /// z of face `c` above `p` when its closed plan triangle covers `p`.
 fn z_on(c: [[f64; 3]; 3], p: [f64; 2]) -> Option<f64> {
     let q = c.map(|v| [v[0], v[1]]);
@@ -39,7 +48,27 @@ fn z_on(c: [[f64; 3]; 3], p: [f64; 2]) -> Option<f64> {
     }
     // Every w shares the sign of `whole` or is 0, and not all are 0, so sum != 0.
     let sum = w[0] + w[1] + w[2];
-    Some(c[0][2] + (w[1] * (c[1][2] - c[0][2]) + w[2] * (c[2][2] - c[0][2])) / sum)
+    if sum != 0.0
+        && sum.is_finite()
+        && w.iter()
+            .all(|&x| x == 0.0 || (x.is_normal() && x.abs() < f64::MAX))
+    {
+        let z = c[0][2] + (w[1] * (c[1][2] - c[0][2]) + w[2] * (c[2][2] - c[0][2])) / sum;
+        if z.is_finite() {
+            return Some(z);
+        }
+    }
+    let ew = [
+        orient2d_ex(q[1], q[2], p),
+        orient2d_ex(q[2], q[0], p),
+        orient2d_ex(q[0], q[1], p),
+    ];
+    let esum = ew[0].sum(&ew[1]).sum(&ew[2]);
+    let num = ew[0]
+        .scale(c[0][2])
+        .sum(&ew[1].scale(c[1][2]))
+        .sum(&ew[2].scale(c[2][2]));
+    Some(quotient_estimate(&num, &esum))
 }
 
 fn surface_z_with(surface: &Mesh, index: &Bvh, p: [f64; 2]) -> f64 {
@@ -105,7 +134,11 @@ pub fn thickness(
                 return f64::NAN;
             }
             let p = sub([xy[i][0], xy[i][1], zt[i]], o);
-            let d2 = |f: u32| norm2(sub(closest_on_triangle(p, local.corners(f), false), p));
+            let d2 = |f: u32| {
+                let c = local.corners(f);
+                let deg = collinear3(c[0], c[1], c[2]);
+                norm2(sub(closest_on_triangle(p, c, deg), p))
+            };
             let d = index.nearest(p, d2).map_or(f64::NAN, |(_, d2)| d2.sqrt());
             if vertical[i] < 0.0 { -d } else { d }
         })

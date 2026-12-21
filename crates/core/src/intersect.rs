@@ -281,9 +281,19 @@ fn closest_on_edges_origin(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
     .expect("three edges")
 }
 
-/// Closest point of triangle `t` to the origin (Ericson, Real-Time Collision
-/// Detection, 5.1.5). Degenerate triangles use their three edges.
-pub fn closest_on_triangle_origin(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
+fn scale_pow2(mut x: f64, mut e: i32) -> f64 {
+    while e > 1000 {
+        x *= 2f64.powi(1000);
+        e -= 1000;
+    }
+    while e < -1000 {
+        x *= 2f64.powi(-1000);
+        e += 1000;
+    }
+    x * 2f64.powi(e)
+}
+
+fn closest_on_triangle_origin_scaled(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
     let [a, b, c] = t;
     if degenerate {
         return closest_on_edges_origin(a, b, c);
@@ -324,6 +334,25 @@ pub fn closest_on_triangle_origin(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3
     let denom = 1.0 / sum;
     let (v, w) = (vb * denom, vc * denom);
     [0, 1, 2].map(|k| a[k] + ab[k] * v + ac[k] * w)
+}
+
+/// Closest point of triangle `t` to the origin (Ericson, Real-Time Collision
+/// Detection, 5.1.5). Degenerate triangles use their three edges.
+pub fn closest_on_triangle_origin(t: [[f64; 3]; 3], degenerate: bool) -> [f64; 3] {
+    let max_c = t
+        .as_flattened()
+        .iter()
+        .map(|x| x.abs())
+        .fold(0.0f64, f64::max);
+    if max_c == 0.0 {
+        return [0.0; 3];
+    }
+    if max_c.is_finite() && !(1e-60..=1e60).contains(&max_c) {
+        let e = max_c.log2().floor() as i32;
+        let scaled = t.map(|p| p.map(|x| scale_pow2(x, -e)));
+        return closest_on_triangle_origin_scaled(scaled, degenerate).map(|x| scale_pow2(x, e));
+    }
+    closest_on_triangle_origin_scaled(t, degenerate)
 }
 
 /// Closest point of triangle `t` to `p` (Ericson, Real-Time Collision

@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use crate::exact::{self, Expansion, ImplicitPoint, V3, orient2d_i, orient3d_i};
+use crate::exact::{self, Expansion, ImplicitPoint, V3};
 use crate::intersect::point_in_triangle;
 use crate::predicates::{Sign, orient2d, projection_axis, side_of_plane};
 use crate::tolerance::key3;
@@ -536,25 +536,33 @@ pub fn ray_crosses_h(c: [[f64; 3]; 3], x: &V3, w: &Expansion) -> bool {
     exact::dot(&exact::normal(c[0], c[1], c[2]), &below).sign() == s
 }
 
-/// [`locate_point`] for an exact implicit point, with the same ray and
-/// perturbation.
-pub fn locate_implicit(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: &ImplicitPoint) -> i8 {
-    let x = ImplicitPoint::Explicit;
+/// [`locate_point`] for the exact homogeneous point `hp / hw` with `hw > 0`.
+fn locate_homogeneous(vertices: &[[f64; 3]], faces: &[[u32; 3]], hp: &V3, hw: &Expansion) -> i8 {
     let corners = |t: &[u32; 3]| t.map(|i| vertices[i as usize]);
     let on = |c: [[f64; 3]; 3]| {
-        orient3d_i(p, c[1], c[2], c[0]) == Sign::Zero
-            && projection_axis(c).is_some_and(|k| {
-                let s = orient2d_i(&x(c[0]), &x(c[1]), &x(c[2]), k);
-                (0..3).all(|i| orient2d_i(&x(c[i]), &x(c[(i + 1) % 3]), p, k) != s.flip())
+        let rel = [0, 1, 2].map(|k| hw.scale(c[0][k]).diff(&hp[k]));
+        exact::dot(&exact::normal(c[0], c[1], c[2]), &rel).sign() == Sign::Zero
+            && projection_axis(c).is_some_and(|drop| {
+                let (ii, jj) = crate::predicates::kept_axes(drop);
+                let s = Sign::of(crate::predicates::orient2d_axis(c[0], c[1], c[2], drop));
+                (0..3).all(|e| {
+                    let (a, b) = (c[e], c[(e + 1) % 3]);
+                    let o = Expansion::diff_f64(b[ii], a[ii])
+                        .product(&hp[jj].diff(&hw.scale(a[jj])))
+                        .diff(
+                            &Expansion::diff_f64(b[jj], a[jj])
+                                .product(&hp[ii].diff(&hw.scale(a[ii]))),
+                        );
+                    o.sign() != s.flip()
+                })
             })
     };
     if faces.iter().any(|t| on(corners(t))) {
         return 0;
     }
-    let (hp, hw) = p.pos_homogeneous();
     if faces
         .iter()
-        .filter(|t| ray_crosses_h(corners(t), &hp, &hw))
+        .filter(|t| ray_crosses_h(corners(t), hp, hw))
         .count()
         % 2
         == 1
@@ -563,6 +571,13 @@ pub fn locate_implicit(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: &ImplicitPo
     } else {
         1
     }
+}
+
+/// [`locate_point`] for an exact implicit point, with the same ray and
+/// perturbation.
+pub fn locate_implicit(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: &ImplicitPoint) -> i8 {
+    let (hp, hw) = p.pos_homogeneous();
+    locate_homogeneous(vertices, faces, &hp, &hw)
 }
 
 /// An exact point strictly inside the segment `pq`: where it meets the axis
@@ -584,8 +599,10 @@ fn inside_segment(p: [f64; 3], q: [f64; 3]) -> Option<ImplicitPoint> {
 
 /// Location of the closed shell `inner` against the closed shell `outer`: -1
 /// inside, 1 outside. Taken from the first vertex of `inner` off `outer`,
-/// else from an exact point inside the first edge of `inner` off `outer`
-/// (shells may touch at every vertex); `None` when all of those lie on `outer`.
+/// else from an exact point inside the first edge of `inner` off `outer`,
+/// else from the exact centroid of the first face of `inner` off `outer`
+/// (shells may touch at every vertex and edge); `None` when all of those lie
+/// on `outer`.
 pub fn shell_location(vertices: &[[f64; 3]], inner: &[[u32; 3]], outer: &[[u32; 3]]) -> Option<i8> {
     let v = |i: u32| vertices[i as usize];
     if let Some(l) = inner
@@ -596,11 +613,28 @@ pub fn shell_location(vertices: &[[f64; 3]], inner: &[[u32; 3]], outer: &[[u32; 
     {
         return Some(l);
     }
-    inner
+    if let Some(l) = inner
         .iter()
         .flat_map(|t| (0..3).map(move |e| (t[e], t[(e + 1) % 3])))
         .filter_map(|(a, b)| inside_segment(v(a), v(b)))
         .map(|p| locate_implicit(vertices, outer, &p))
+        .find(|&l| l != 0)
+    {
+        return Some(l);
+    }
+    let hw = Expansion::from_f64(3.0);
+    inner
+        .iter()
+        .map(|t| t.map(v))
+        .filter(|c| projection_axis(*c).is_some())
+        .map(|c| {
+            let hp = [0, 1, 2].map(|k| {
+                Expansion::from_f64(c[0][k])
+                    .sum(&Expansion::from_f64(c[1][k]))
+                    .sum(&Expansion::from_f64(c[2][k]))
+            });
+            locate_homogeneous(vertices, outer, &hp, &hw)
+        })
         .find(|&l| l != 0)
 }
 

@@ -1,3 +1,4 @@
+use wireframes_core::predicates::orient3d;
 use wireframes_core::{Error, Mesh, Result, tolerance, units, vec3};
 
 fn with_geometry(mesh: &Mesh, vertices: Vec<[f64; 3]>, flip: bool) -> Result<Mesh> {
@@ -28,11 +29,12 @@ pub fn transform(mesh: &Mesh, m: [[f64; 4]; 4]) -> Result<Mesh> {
             m[3]
         )));
     }
-    let det = vec3::det3([
+    let det = orient3d(
         [m[0][0], m[0][1], m[0][2]],
         [m[1][0], m[1][1], m[1][2]],
         [m[2][0], m[2][1], m[2][2]],
-    ]);
+        [0.0; 3],
+    );
     let vertices = mesh
         .vertices()
         .iter()

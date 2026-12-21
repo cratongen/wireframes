@@ -1,9 +1,9 @@
 use proptest::prelude::*;
 use wireframes_core::fixtures::{self, Rng};
-use wireframes_core::{Aabb, Mesh};
+use wireframes_core::{Aabb, Mesh, vec3};
 use wireframes_ops::{
     HoleFill, RepairOptions, RepairReport, ThicknessMode, area, box_volume, centroid, components,
-    flip, repair, thickness, translate, volume, volume_by_elevation,
+    flip, repair, surface_z, thickness, transform, translate, volume, volume_by_elevation,
 };
 
 fn close(a: f64, b: f64) -> bool {
@@ -217,6 +217,180 @@ proptest! {
             .unwrap()[0];
         let want = (a + g[0] * p[0] + g[1] * p[1]) - (b + g[2] * p[0] + g[3] * p[1]);
         prop_assert!(close(t, want), "{} {}", t, want);
+    }
+
+    #[test]
+    fn affine_transform_scales_volume_by_abs_det(
+        which in 0usize..4,
+        a in proptest::array::uniform3(proptest::array::uniform3(-3.0..3.0f64)),
+        t in proptest::array::uniform3(-50.0..50.0f64),
+    ) {
+        let det = vec3::det3(a);
+        prop_assume!(det.abs() > 0.2);
+        let m = solid(which);
+        let mat = [
+            [a[0][0], a[0][1], a[0][2], t[0]],
+            [a[1][0], a[1][1], a[1][2], t[1]],
+            [a[2][0], a[2][1], a[2][2], t[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let out = transform(&m, mat).unwrap();
+        let v = volume(&out).unwrap();
+        prop_assert!(v > 0.0, "volume should remain positive: {v}");
+        prop_assert!(
+            close(v, det.abs() * volume(&m).unwrap()),
+            "{v} vs {}",
+            det.abs() * volume(&m).unwrap()
+        );
+    }
+}
+
+#[test]
+fn repair_flips_inward_self_touching_and_edge_touching_shells() {
+    let modes = [
+        ("default", RepairOptions::default(), 16usize),
+        (
+            "weld_touching_shells",
+            RepairOptions {
+                weld_touching_shells: true,
+                ..RepairOptions::default()
+            },
+            14,
+        ),
+        (
+            "no_weld",
+            RepairOptions {
+                weld: None,
+                ..RepairOptions::default()
+            },
+            14,
+        ),
+    ];
+
+    let self_touch = fixtures::flipped(&fixtures::voxels(&fixtures::EDGE_LOOP));
+    assert_eq!(self_touch.validate(0.0).unwrap().summary.inward_shells, 1);
+    for (name, opts, _) in &modes {
+        let (out, r) = repair(&self_touch, opts).unwrap();
+        assert!(r.after.is_solid(), "EDGE_LOOP {name}: {:?}", r.after);
+        assert_eq!(r.after.inward_shells, 0, "EDGE_LOOP {name}");
+        assert_eq!(r.after.shells, 1, "EDGE_LOOP {name}");
+        assert!(close(volume(&out).unwrap(), 5.0), "EDGE_LOOP {name}");
+        let (again, r2) = repair(&out, opts).unwrap();
+        assert!(r2.actions.is_empty(), "EDGE_LOOP {name}: {:?}", r2.actions);
+        assert_eq!(again, out, "EDGE_LOOP {name}");
+    }
+
+    let welded_touch = fixtures::flipped(&fixtures::edge_touching_cubes(true));
+    for (name, opts, want_verts) in &modes {
+        let (out, r) = repair(&welded_touch, opts).unwrap();
+        assert!(r.after.is_solid(), "edge_touching {name}: {:?}", r.after);
+        assert_eq!(r.after.inward_shells, 0, "edge_touching {name}");
+        assert_eq!(r.after.shells, 2, "edge_touching {name}");
+        assert_eq!(out.n_vertices(), *want_verts, "edge_touching {name}");
+        assert!(close(volume(&out).unwrap(), 2.0), "edge_touching {name}");
+        let (again, r2) = repair(&out, opts).unwrap();
+        assert!(
+            r2.actions.is_empty(),
+            "edge_touching {name}: {:?}",
+            r2.actions
+        );
+        assert_eq!(again, out, "edge_touching {name}");
+    }
+}
+
+#[test]
+fn transform_flips_reflections_at_extreme_scales() {
+    let cube = fixtures::cube();
+    let t0 = cube.triangles()[0];
+    let flipped_t0 = [t0[0], t0[2], t0[1]];
+
+    let tiny = 1e-110;
+    let m_tiny = [
+        [-tiny, 0.0, 0.0, 0.0],
+        [0.0, tiny, 0.0, 0.0],
+        [0.0, 0.0, tiny, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let out_tiny = transform(&cube, m_tiny).unwrap();
+    assert_eq!(out_tiny.triangles()[0], flipped_t0);
+    assert!(out_tiny.validate(0.0).unwrap().summary.is_solid());
+
+    let small_cube = cube
+        .clone()
+        .with_vertices(
+            cube.vertices()
+                .iter()
+                .map(|p| p.map(|x| x * 1e-100))
+                .collect(),
+        )
+        .unwrap();
+    let huge = 1e110;
+    for mat in [
+        [
+            [-huge, 0.0, 0.0, 0.0],
+            [0.0, huge, 0.0, 0.0],
+            [0.0, 0.0, huge, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        [
+            [huge, huge, 0.0, 0.0],
+            [2.0 * huge, huge, 0.0, 0.0],
+            [0.0, 0.0, huge, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    ] {
+        let out_huge = transform(&small_cube, mat).unwrap();
+        assert_eq!(out_huge.triangles()[0], flipped_t0);
+        assert!(out_huge.validate(0.0).unwrap().summary.is_solid());
+        assert!(volume(&out_huge).unwrap() > 0.0);
+    }
+}
+
+#[test]
+fn thickness_normal_handles_degenerate_faces_and_surface_z_handles_extreme_scale() {
+    let top = plane(5.0, 0.0, 0.0);
+    let mut bv = plane(1.0, 0.0, 0.0).vertices().to_vec();
+    bv.push([5.0, 0.0, 1.0]);
+    let bottom = Mesh::new(bv, vec![[0, 0, 1], [0, 4, 1], [0, 1, 2], [0, 2, 3]]).unwrap();
+    let t = thickness(
+        &top,
+        &bottom,
+        &[[5.0, 5.0], [0.0, 0.0], [5.0, 0.0]],
+        ThicknessMode::Normal,
+    )
+    .unwrap();
+    for x in &t {
+        assert!(x.is_finite() && close(*x, 4.0), "{t:?}");
+    }
+
+    let s = 1e160;
+    let big = Mesh::new(
+        vec![[0.0, 0.0, 10.0], [s, 0.0, 20.0], [0.0, s, 30.0]],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let zs = surface_z(
+        &big,
+        &[
+            [0.25 * s, 0.25 * s],
+            [0.0, 0.0],
+            [s, 0.0],
+            [0.0, s],
+            [0.5 * s, 0.5 * s],
+        ],
+    );
+    for (&got, want) in zs.iter().zip([17.5, 10.0, 20.0, 30.0, 25.0]) {
+        assert!(got.is_finite() && close(got, want), "{got} vs {want}");
+    }
+
+    let thin = Mesh::new(
+        vec![[0.0, 0.0, 0.0], [1.0, 1.0 / 3.0, 0.0], [3.0, 1.0, 10.0]],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let zt = surface_z(&thin, &[[0.0, 0.0], [1.0, 1.0 / 3.0], [3.0, 1.0]]);
+    for (&got, want) in zt.iter().zip([0.0, 0.0, 10.0]) {
+        assert!(got.is_finite() && close(got, want), "{got} vs {want}");
     }
 }
 

@@ -7,7 +7,7 @@ use crate::intersect::{SegTri, TriTri, seg_tri, tri_tri};
 use crate::predicates::{Sign, collinear3, orient3d};
 use crate::tolerance::{self, key3};
 use crate::topology::{Radial, Shells, UnionFind, radial_pairs_at, shell_depths};
-use crate::{Aabb, Bvh, EdgeMap, Mesh, Result, vec3};
+use crate::{Aabb, Bvh, EdgeMap, Mesh, Result};
 
 /// Declaration order is the sort order of problems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -176,21 +176,41 @@ fn sort_dedup<T: Ord>(v: &mut Vec<T>) {
     v.dedup();
 }
 
+fn within_tol(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    let d = [0, 1, 2].map(|k| (a[k] - b[k]).abs());
+    let m = d[0].max(d[1]).max(d[2]);
+    if m == 0.0 {
+        return true;
+    }
+    if m > tol {
+        return false;
+    }
+    let s = [d[0] / m, d[1] / m, d[2] / m];
+    m * (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt() <= tol
+}
+
 /// Calls `f(i, j)` for every pair of vertices with `j < i` within Euclidean
 /// distance `tol` (`tol > 0`).
 pub fn for_each_pair_within(vertices: &[[f64; 3]], tol: f64, mut f: impl FnMut(u32, u32)) {
     debug_assert!(tol > 0.0);
     let cell = |x: f64| (x / tol).floor() as i64;
     let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
-    let t2 = tol * tol;
     for (i, &p) in vertices.iter().enumerate() {
         let c = p.map(cell);
         for dx in -1..=1i64 {
+            let Some(kx) = c[0].checked_add(dx) else {
+                continue;
+            };
             for dy in -1..=1i64 {
+                let Some(ky) = c[1].checked_add(dy) else {
+                    continue;
+                };
                 for dz in -1..=1i64 {
-                    let k = [0, 1, 2].map(|a| c[a].saturating_add([dx, dy, dz][a]));
-                    for &j in grid.get(&k).into_iter().flatten() {
-                        if vec3::norm2(vec3::sub(p, vertices[j as usize])) <= t2 {
+                    let Some(kz) = c[2].checked_add(dz) else {
+                        continue;
+                    };
+                    for &j in grid.get(&[kx, ky, kz]).into_iter().flatten() {
+                        if within_tol(p, vertices[j as usize], tol) {
                             f(i as u32, j);
                         }
                     }

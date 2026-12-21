@@ -186,7 +186,7 @@ pub(crate) fn labels_of(obj: &Bound<PyAny>) -> (Option<String>, Option<String>) 
 
 /// Plan coordinates of points given as `(n, 2)` or `(n, 3)` (z ignored).
 pub(crate) fn plan_arg(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<[f64; 2]>> {
-    Ok(points_arg(obj, what, true)?
+    Ok(crate::query::finite_points(obj, what, true)?
         .into_iter()
         .map(|p| [p[0], p[1]])
         .collect())
@@ -585,8 +585,35 @@ impl PyTable {
     /// >>> t.with_columns({"cu": [0.1, 0.2, 0.3], "au": [1.0, 2.0, 3.0]})["au"].tolist()
     /// [1.0, 2.0, 3.0]
     fn with_columns(&self, data: &Bound<PyAny>) -> PyResult<PyTable> {
-        let more = mapping_table(data, None, "data")?;
+        let more = match data.cast::<PyTable>() {
+            Ok(t) => t.get().inner.clone(),
+            Err(_) => mapping_table(data, None, "data")?,
+        };
+        if self.inner.rows() > 0
+            && more.num_columns() == 0
+            && more.rows() != 0
+            && more.rows() != self.inner.rows()
+        {
+            return Err(invalid(format!(
+                "data has {} rows, expected {}",
+                more.rows(),
+                self.inner.rows()
+            )));
+        }
         Ok(append(self.base_table(more.rows()), &more)?.into())
+    }
+
+    /// A table with only the named columns in order, keeping masks, types and units.
+    fn _select(&self, names: Vec<String>) -> PyResult<PyTable> {
+        let mut out = Table::new(self.inner.rows());
+        for name in &names {
+            let c = self
+                .inner
+                .column(name)
+                .ok_or_else(|| missing(name, self.inner.names()))?;
+            out = out.with_column(name, c.clone()).map_err(to_py)?;
+        }
+        Ok(out.into())
     }
 
     /// Column name to numpy values, as ``column`` gives them.
@@ -1002,6 +1029,20 @@ pub(crate) struct PyPolylines {
     pub(crate) inner: Polylines,
 }
 
+impl PyPolylines {
+    fn check_feature(&self, feature: Option<usize>) -> PyResult<()> {
+        if let Some(f) = feature
+            && f >= self.inner.len()
+        {
+            return Err(invalid(format!(
+                "feature {f} does not exist; there are {}",
+                self.inner.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 spatial_common!(
     PyPolylines,
     vertices,
@@ -1164,14 +1205,7 @@ impl PyPolylines {
         feature: Option<usize>,
     ) -> PyResult<Bound<'py, PyArray1<bool>>> {
         let xy = plan_arg(points, "points")?;
-        if let Some(f) = feature
-            && f >= self.inner.len()
-        {
-            return Err(invalid(format!(
-                "feature {f} does not exist; there are {}",
-                self.inner.len()
-            )));
-        }
+        self.check_feature(feature)?;
         let p = &self.inner;
         let out = py.detach(|| {
             xy.iter()
@@ -1240,6 +1274,7 @@ impl PyPolylines {
         signed: bool,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let xy = plan_arg(points, "points")?;
+        self.check_feature(feature)?;
         let p = &self.inner;
         let out = py.detach(|| {
             xy.iter()

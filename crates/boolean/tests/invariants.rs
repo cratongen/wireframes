@@ -2,7 +2,7 @@ mod support;
 use support::closed_manifold;
 
 use proptest::prelude::*;
-use wireframes_boolean::{BooleanOptions, Op, boolean};
+use wireframes_boolean::{BooleanOptions, Op, boolean, cut_fill};
 use wireframes_core::fixtures::{self, broken};
 use wireframes_core::topology::locate_point;
 use wireframes_core::{Error, Mesh};
@@ -542,4 +542,130 @@ fn an_empty_result_chains_into_further_booleans_and_clips() {
         &BooleanOptions::default(),
     );
     assert!(matches!(e, Err(Error::InvalidMesh { .. })));
+}
+
+#[test]
+fn cut_fill_handles_near_collinear_triangle() {
+    let thin = Mesh::new(
+        vec![[0.0, 0.0, 0.0], [1.0, 1.0 / 3.0, 0.0], [3.0, 1.0, 10.0]],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let flat = Mesh::new(
+        vec![
+            [0.0, 0.0, 5.0],
+            [3.0, 0.0, 5.0],
+            [3.0, 1.0, 5.0],
+            [0.0, 1.0, 5.0],
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let thin_plus = Mesh::new(
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0 / 3.0, 0.0],
+            [3.0, 1.0, 10.0],
+            [0.0, 1.0, 5.0],
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    for (name, design) in [("thin", &thin), ("thin_plus", &thin_plus)] {
+        let ab = cut_fill(&flat, design, None).unwrap();
+        let ba = cut_fill(design, &flat, None).unwrap();
+        for cf in [ab, ba] {
+            assert!(
+                cf.cut.is_finite()
+                    && cf.fill.is_finite()
+                    && cf.net.is_finite()
+                    && cf.cut_area.is_finite()
+                    && cf.fill_area.is_finite()
+                    && cf.area.is_finite(),
+                "{name}: {cf:?}"
+            );
+            assert!(
+                cf.cut >= 0.0
+                    && cf.fill >= 0.0
+                    && cf.cut_area >= 0.0
+                    && cf.fill_area >= 0.0
+                    && cf.area >= 0.0,
+                "{name}: {cf:?}"
+            );
+            assert!(close(cf.net, cf.fill - cf.cut, 1e-12), "{name}: {cf:?}");
+        }
+        assert!(close(ab.cut, ba.fill, 1e-9), "{name}: {ab:?} vs {ba:?}");
+        assert!(close(ab.fill, ba.cut, 1e-9), "{name}: {ab:?} vs {ba:?}");
+        assert!(close(ab.net, -ba.net, 1e-9), "{name}: {ab:?} vs {ba:?}");
+    }
+    let ab2 = cut_fill(&flat, &thin_plus, None).unwrap();
+    assert!(close(ab2.area, 1.5, 1e-12), "{ab2:?}");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn cut_fill_is_conserved_antisymmetric_and_transitive(
+        s1 in 0u64..1000,
+        s2 in 0u64..1000,
+        s3 in 0u64..1000,
+        dz2 in -15.0..15.0f64,
+        dz3 in -15.0..15.0f64,
+    ) {
+        let a = fixtures::pit_surface(5, s1);
+        let b = fixtures::translated(&fixtures::pit_surface(5, s2), [0.0, 0.0, dz2]);
+        let c = fixtures::translated(&fixtures::pit_surface(5, s3), [0.0, 0.0, dz3]);
+        let ab = cut_fill(&a, &b, None).unwrap();
+        let ba = cut_fill(&b, &a, None).unwrap();
+        let bc = cut_fill(&b, &c, None).unwrap();
+        let ac = cut_fill(&a, &c, None).unwrap();
+        for cf in [ab, ba, bc, ac] {
+            prop_assert!(close(cf.net, cf.fill - cf.cut, 1e-12), "{:?}", cf);
+        }
+        prop_assert!(close(ab.cut, ba.fill, 1e-9), "{:?} vs {:?}", ab, ba);
+        prop_assert!(close(ab.fill, ba.cut, 1e-9), "{:?} vs {:?}", ab, ba);
+        prop_assert!(close(ac.net, ab.net + bc.net, 1e-9), "{} vs {} + {}", ac.net, ab.net, bc.net);
+    }
+
+    #[test]
+    fn boolean_algebra_absorption_and_idempotency(
+        lo in proptest::array::uniform3(-4i32..6),
+        size in proptest::array::uniform3(2i32..8),
+        seed in 0u64..1000,
+    ) {
+        let a = fixtures::box_mesh([0.0; 3], [2.0; 3]);
+        let lo = lo.map(|x| x as f64 * 0.25);
+        let hi = [0, 1, 2].map(|k| lo[k] + size[k] as f64 * 0.25);
+        let b = fixtures::box_mesh(lo, hi);
+
+        let aa_u = run(&a, &a, Op::Union);
+        let aa_i = run(&a, &a, Op::Intersection);
+        prop_assert!(close(volume(&aa_u), volume(&a), 1e-12));
+        prop_assert!(close(volume(&aa_i), volume(&a), 1e-12));
+        prop_assert!(run(&a, &a, Op::SymmetricDifference).is_empty());
+        prop_assert!(run(&a, &a, Op::Difference).is_empty());
+
+        let ab_i = run(&a, &b, Op::Intersection);
+        let ab_u = run(&a, &b, Op::Union);
+        let abs_or = run(&a, &ab_i, Op::Union);
+        let abs_and = run(&a, &ab_u, Op::Intersection);
+        prop_assert!(closed_manifold(&abs_or) && closed_manifold(&abs_and));
+        prop_assert!(close(volume(&abs_or), volume(&a), 1e-12));
+        prop_assert!(close(volume(&abs_and), volume(&a), 1e-12));
+
+        let loc = |m: &Mesh, p| if m.is_empty() { 1 } else { locate_point(m.vertices(), m.triangles(), p) };
+        for p in fixtures::random_points(seed, 24, [-1.5; 3], [3.5; 3]) {
+            let la = loc(&a, p);
+            if la == 0 {
+                continue;
+            }
+            for derived in [&aa_u, &aa_i, &abs_or, &abs_and] {
+                let ld = loc(derived, p);
+                if ld != 0 {
+                    prop_assert_eq!(ld, la, "at {:?}", p);
+                }
+            }
+        }
+    }
 }

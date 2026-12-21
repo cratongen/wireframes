@@ -102,6 +102,8 @@ def _column(values: Any) -> tuple[str, Any, Any]:
         raise InvalidInput(f"column values must be one-dimensional, got shape {a.shape}")
     kind = a.dtype.kind
     if kind in "biu":
+        if a.dtype == np.uint64 and a.size and int(a.max()) >= (1 << 63):
+            raise InvalidInput("uint64 values exceed int64 range")
         tag, dt = ("bool", bool) if kind == "b" else ("int64", np.int64)
         return tag, np.ascontiguousarray(a, dtype=dt), None
     if kind == "f":
@@ -121,6 +123,8 @@ def _column(values: Any) -> tuple[str, Any, Any]:
         if all(isinstance(x, (bool, np.bool_)) for x in present):
             return "bool", np.array([bool(x) if ok else False for x, ok in pairs]), mask
         if all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in present):
+            if any(int(x) < -(1 << 63) or int(x) >= (1 << 63) for x in present):
+                raise InvalidInput("integer values exceed int64 range")
             return "int64", np.array([int(x) if ok else 0 for x, ok in pairs], dtype=np.int64), mask
     try:
         return "float64", np.array([float(x) if ok else np.nan for x, ok in pairs], dtype=np.float64), mask
@@ -291,13 +295,15 @@ def _from_table(
             features.append(len(first_rows) - 1)
     breaks.append(len(xs))
     pieces = [coords[a:b] for a, b in pairwise(breaks)] if len(xs) else []
+    first_mask = np.zeros(len(xs), dtype=bool)
+    first_mask[first_rows] = True
     skip = {feature, x, y, z, part}
     return Polylines(
         pieces,
         closed=closed,
         features=features,
-        attributes={feature: ids[first_rows]},
-        vertex_attributes={n: table[n] for n in table.column_names if n not in skip},
+        attributes=table.filter(first_mask)._select([feature]),
+        vertex_attributes=table._select([n for n in table.column_names if n not in skip]),
         crs=crs,
         length_unit=length_unit,
     )
@@ -318,8 +324,8 @@ def _to_points(self: Polylines) -> PointSet:
     (4, ['feature', 'part'])
     """
     table = self.to_table()
-    attributes = {n: table[n] for n in table.column_names if n not in ("x", "y", "z", "vertex", "closed")}
-    return PointSet(self.coords, attributes, crs=self.crs, length_unit=self.length_unit)
+    keep = [n for n in table.column_names if n not in ("x", "y", "z", "vertex", "closed")]
+    return PointSet(self.coords, table._select(keep), crs=self.crs, length_unit=self.length_unit)
 
 
 def _axis(a: int) -> property:

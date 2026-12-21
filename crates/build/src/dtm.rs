@@ -66,15 +66,15 @@ impl Merger {
             .collect();
         cells.sort_unstable();
         cells.dedup();
-        let s2 = self.spacing * self.spacing;
         let mut found: Option<u32> = None;
         for &i in cells.iter().flat_map(|c| self.grid.get(c)).flatten() {
             let q = self.kept[i as usize];
-            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+            let dx = p[0] - q[0];
+            let dy = p[1] - q[1];
             let hit = if self.spacing > 0.0 {
-                d2 < s2
+                (dx == 0.0 && dy == 0.0) || dx.hypot(dy) < self.spacing
             } else {
-                p[0] == q[0] && p[1] == q[1]
+                dx == 0.0 && dy == 0.0
             };
             if hit && found.is_none_or(|f| i < f) {
                 found = Some(i);
@@ -196,7 +196,7 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
 
 fn plan_len(verts: &[[f64; 3]], a: u32, b: u32) -> f64 {
     let (p, q) = (verts[a as usize], verts[b as usize]);
-    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+    (p[0] - q[0]).hypot(p[1] - q[1])
 }
 
 fn peel_long_edges(verts: &[[f64; 3]], tris: &[[u32; 3]], keep: &mut [bool], max_edge: f64) {

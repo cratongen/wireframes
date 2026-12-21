@@ -5,10 +5,10 @@ use wireframes_core::Column;
 use wireframes_ops::{HoleFill, RepairAction, RepairOptions, RepairReport, ThicknessMode};
 
 use crate::containers::{
-    PyMesh, PyTable, array_n, array1, build_table, floats, impl_from, plan_arg, points_arg,
-    py_getters, vec3,
+    PyMesh, PyTable, array_n, array1, build_table, floats, impl_from, plan_arg, py_getters, vec3,
 };
 use crate::errors::{invalid, to_py};
+use crate::query::finite_points;
 use crate::validate::{nullable_col, summary_dict};
 
 /// What ``Mesh.repair`` changed, step by step, and how input vertices and
@@ -455,7 +455,7 @@ impl PyMesh {
         py: Python<'py>,
         points: &Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let p = points_arg(points, "points", false)?;
+        let p = finite_points(points, "points", false)?;
         Ok(array1(
             py,
             py.detach(|| wireframes_ops::vertical_distance(&self.inner, &p)),

@@ -7,7 +7,7 @@ use crate::{Column, Error, Result, Table, tolerance, units, vec3};
 
 /// 3D strings grouped into features. A closed part does not repeat its first
 /// vertex; in plan, a feature's inside is even-odd over its closed parts.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Polylines {
     vertices: Vec<[f64; 3]>,
     /// Offsets into `vertices`, `n_parts + 1` long, starting at 0.
@@ -20,6 +20,12 @@ pub struct Polylines {
     attributes: Table,
     pub crs: Option<String>,
     pub length_unit: Option<String>,
+}
+
+impl Default for Polylines {
+    fn default() -> Self {
+        Polylines::empty()
+    }
 }
 
 impl_spatial_meta!(Polylines, vertices, "vertices", "polylines have");
@@ -38,14 +44,11 @@ fn check_offsets(what: &str, offsets: &[u32], total: usize) -> Result<()> {
     Ok(())
 }
 
-fn in_ring(xy: [f64; 2], ring: &[[f64; 3]]) -> bool {
+/// Strict even-odd crossing test; assumes `xy` does not lie on `ring`'s edges.
+fn in_ring_strict(xy: [f64; 2], ring: &[[f64; 3]]) -> bool {
     let mut inside = false;
-    let p = [xy[0], xy[1], 0.0];
     for i in 0..ring.len() {
         let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-        if on_segment_2d(p, a, b, 2) {
-            return true;
-        }
         if (a[1] > xy[1]) != (b[1] > xy[1]) {
             let o = Sign::of(orient2d([a[0], a[1]], [b[0], b[1]], xy));
             if (o == Sign::Positive) == (b[1] > a[1]) {
@@ -54,6 +57,67 @@ fn in_ring(xy: [f64; 2], ring: &[[f64; 3]]) -> bool {
         }
     }
     inside
+}
+
+/// Finds a point strictly inside `ring` and not on `outer`, if one exists.
+fn interior_point_off(ring: &[[f64; 3]], outer: &[[f64; 3]]) -> Option<[f64; 2]> {
+    let n = ring.len();
+    if n < 3 {
+        return None;
+    }
+    let valid = |p: [f64; 2]| !on_ring(p, ring) && in_ring_strict(p, ring) && !on_ring(p, outer);
+    for i in 0..n {
+        let a = ring[(i + n - 1) % n];
+        let b = ring[i];
+        let c = ring[(i + 1) % n];
+        for (wa, wb, wc) in [
+            (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            (0.25, 0.25, 0.5),
+            (0.5, 0.25, 0.25),
+        ] {
+            let p = [
+                wa * a[0] + wb * b[0] + wc * c[0],
+                wa * a[1] + wb * b[1] + wc * c[1],
+            ];
+            if valid(p) {
+                return Some(p);
+            }
+        }
+    }
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let p = [
+                0.5 * ring[i][0] + 0.5 * ring[j][0],
+                0.5 * ring[i][1] + 0.5 * ring[j][1],
+            ];
+            if valid(p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Whether non-crossing ring `inner` lies strictly inside `outer` (allowing
+/// boundary touches at vertices or edges).
+fn ring_inside(inner: &[[f64; 3]], outer: &[[f64; 3]]) -> bool {
+    for v in inner {
+        let xy = [v[0], v[1]];
+        if !on_ring(xy, outer) {
+            return in_ring_strict(xy, outer);
+        }
+    }
+    for i in 0..inner.len() {
+        let (a, b) = (inner[i], inner[(i + 1) % inner.len()]);
+        let xy = [0.5 * a[0] + 0.5 * b[0], 0.5 * a[1] + 0.5 * b[1]];
+        if on_segment_2d([xy[0], xy[1], 0.0], a, b, 2) && !on_ring(xy, outer) {
+            return in_ring_strict(xy, outer);
+        }
+    }
+    interior_point_off(inner, outer).is_some_and(|xy| in_ring_strict(xy, outer))
 }
 
 fn ring_area(ring: &[[f64; 3]]) -> f64 {
@@ -80,6 +144,19 @@ fn segment_distance(p: [f64; 2], a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 impl Polylines {
+    pub fn empty() -> Polylines {
+        Polylines {
+            vertices: vec![],
+            parts: vec![0],
+            features: vec![0],
+            closed: vec![],
+            vertex_attributes: Table::new(0),
+            attributes: Table::new(0),
+            crs: None,
+            length_unit: None,
+        }
+    }
+
     pub fn new(
         vertices: Vec<[f64; 3]>,
         parts: Vec<u32>,
@@ -321,12 +398,12 @@ impl Polylines {
                 rings
                     .iter()
                     .map(|&r| {
-                        let p = self.part(r)[0];
+                        let part = self.part(r);
                         let depth = rings
                             .iter()
-                            .filter(|&&o| o != r && in_ring([p[0], p[1]], self.part(o)))
+                            .filter(|&&o| o != r && ring_inside(part, self.part(o)))
                             .count();
-                        let a = ring_area(self.part(r));
+                        let a = ring_area(part);
                         if depth % 2 == 0 { a } else { -a }
                     })
                     .sum()
@@ -340,7 +417,12 @@ impl Polylines {
         if rings.iter().any(|&r| on_ring(xy, self.part(r))) {
             return true;
         }
-        rings.iter().filter(|&&r| in_ring(xy, self.part(r))).count() % 2 == 1
+        rings
+            .iter()
+            .filter(|&&r| in_ring_strict(xy, self.part(r)))
+            .count()
+            % 2
+            == 1
     }
 
     /// First feature containing `xy` in plan.

@@ -20,22 +20,66 @@ pub fn normalize_crs(crs: &str) -> String {
 }
 
 fn wkt_epsg(s: &str) -> Option<&str> {
-    let body = s.strip_suffix(']')?.trim_end();
-    for key in ["AUTHORITY[", "ID["] {
-        let Some(at) = body.rfind(key) else { continue };
-        let inner = body[at + key.len()..].trim_end_matches(']');
-        let mut fields = inner.split(',').map(|f| f.trim().trim_matches('"'));
-        if fields.next()?.eq_ignore_ascii_case("EPSG") {
-            let code = fields.next()?;
-            if !code.is_empty()
-                && code.bytes().all(|b| b.is_ascii_digit())
-                && fields.next().is_none()
-            {
-                return Some(code);
+    if !s.ends_with(']') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut top_closed = false;
+    let mut auth_start: Option<usize> = None;
+    let mut found: Option<&str> = None;
+
+    for (i, b) in s.bytes().enumerate() {
+        if top_closed {
+            return None;
+        }
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b'[' if !in_quotes => {
+                if depth == 1 {
+                    let prefix = s[..i].trim_end();
+                    let start = prefix
+                        .bytes()
+                        .rposition(|c| !c.is_ascii_alphanumeric() && c != b'_')
+                        .map_or(0, |p| p + 1);
+                    let kw = &prefix[start..];
+                    if kw.eq_ignore_ascii_case("AUTHORITY") || kw.eq_ignore_ascii_case("ID") {
+                        auth_start = Some(i + 1);
+                    }
+                }
+                depth += 1;
             }
+            b']' if !in_quotes => {
+                if depth == 0 {
+                    return None;
+                }
+                if depth == 2
+                    && let Some(start) = auth_start.take()
+                {
+                    let mut fields = s[start..i].split(',').map(|f| f.trim().trim_matches('"'));
+                    if let Some(auth) = fields.next()
+                        && auth.eq_ignore_ascii_case("EPSG")
+                        && let Some(code) = fields.next()
+                        && !code.is_empty()
+                        && code.bytes().all(|c| c.is_ascii_digit())
+                        && fields.next().is_none()
+                    {
+                        found = Some(code);
+                    }
+                }
+                depth -= 1;
+                if depth == 0 {
+                    top_closed = true;
+                }
+            }
+            _ => {}
         }
     }
-    None
+    if depth == 0 && !in_quotes && top_closed {
+        found
+    } else {
+        None
+    }
 }
 
 /// Metres per `unit`.

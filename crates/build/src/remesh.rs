@@ -85,12 +85,22 @@ impl Work {
         edges.into_iter().map(|(_, a, b)| (a, b)).collect()
     }
 
-    fn split(&mut self, a: u32, b: u32) {
+    fn split(&mut self, a: u32, b: u32) -> bool {
+        let pa = self.mesh.pos[a as usize];
+        let pb = self.mesh.pos[b as usize];
+        let mid = [0, 1, 2].map(|k| {
+            let s = pa[k] + pb[k];
+            if s.is_finite() {
+                0.5 * s
+            } else {
+                0.5 * pa[k] + 0.5 * pb[k]
+            }
+        });
+        if mid == pa || mid == pb {
+            return false;
+        }
         let m = self.mesh.pos.len() as u32;
-        self.mesh.pos.push(scale(
-            add(self.mesh.pos[a as usize], self.mesh.pos[b as usize]),
-            0.5,
-        ));
+        self.mesh.pos.push(mid);
         self.mesh.alive.push(true);
         self.corner.push(false);
         self.mesh.vf.push(vec![]);
@@ -116,6 +126,7 @@ impl Work {
             self.mesh.vf[o as usize].push(g);
             self.mesh.vf[m as usize].extend([f, g]);
         }
+        true
     }
 
     fn flips_ok(&self, x: u32, target: [f64; 3], skip: &[u32]) -> bool {
@@ -255,6 +266,23 @@ pub fn remesh(mesh: &Mesh, edge_length: f64, iterations: usize) -> Result<Mesh> 
     check_distinct_corners(mesh.triangles())?;
     HalfEdges::new(mesh)?;
     let (hi, lo) = (4.0 / 3.0 * l, 4.0 / 5.0 * l);
+    let max_coord = mesh
+        .vertices()
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, &x| m.max(x.abs()));
+    let max_coord_ulp = if max_coord == 0.0 {
+        0.0
+    } else if max_coord == f64::MAX {
+        max_coord - max_coord.next_down()
+    } else {
+        max_coord.next_up() - max_coord
+    };
+    if hi <= 2.0 * max_coord_ulp {
+        return Err(Error::invalid(
+            "edge_length is below floating-point resolution at mesh coordinates",
+        ));
+    }
     let mut w = Work {
         mesh: EditMesh::from_mesh(mesh),
         feature: HashSet::new(),
@@ -268,11 +296,17 @@ pub fn remesh(mesh: &Mesh, edge_length: f64, iterations: usize) -> Result<Mesh> 
             if long.is_empty() {
                 break;
             }
+            let mut made_progress = false;
             for (a, b) in long {
                 if w.mesh.edge_faces(a, b).is_empty() || w.mesh.edge_len(a, b) <= hi {
                     continue;
                 }
-                w.split(a, b);
+                if w.split(a, b) {
+                    made_progress = true;
+                }
+            }
+            if !made_progress {
+                break;
             }
         }
         for (a, b) in w.sorted_edges(|len| len < lo, false) {

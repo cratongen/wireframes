@@ -112,7 +112,7 @@ impl Param {
     }
 
     pub(crate) fn value(&self) -> f64 {
-        self.num.estimate() / self.den.estimate()
+        exact::quotient_estimate(&self.num, &self.den)
     }
 }
 

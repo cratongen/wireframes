@@ -18,9 +18,22 @@ pub fn offset(mesh: &Mesh, distance: f64) -> Result<Mesh> {
     let out = mesh.clone().with_vertices(v)?;
     let report = out.validate(0.0)?;
     let s = &report.summary;
-    if s.self_intersections > 0 || s.coplanar_overlaps > 0 || s.inward_shells > 0 {
+    if s.degenerate_faces > 0
+        || s.self_intersections > 0
+        || s.coplanar_overlaps > 0
+        || s.inward_shells > 0
+    {
+        let context = if s.degenerate_faces > 0
+            && s.self_intersections == 0
+            && s.coplanar_overlaps == 0
+            && s.inward_shells == 0
+        {
+            "offset result collapses faces to zero area; use a smaller distance"
+        } else {
+            "offset result self-intersects; use a smaller distance"
+        };
         return Err(Error::InvalidMesh {
-            context: "offset result self-intersects; use a smaller distance".into(),
+            context: context.into(),
             report: Box::new(report),
         });
     }

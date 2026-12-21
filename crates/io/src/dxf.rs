@@ -587,6 +587,8 @@ fn unit_name(code: i64) -> Option<&'static str> {
         5 => "cm",
         6 => "m",
         7 => "km",
+        10 => "yd",
+        21 => "us_ft",
         _ => return None,
     })
 }
@@ -599,6 +601,8 @@ fn unit_code(name: &str) -> i64 {
         "cm" => 5,
         "m" | "metre" | "meter" | "metres" | "meters" => 6,
         "km" => 7,
+        "yd" => 10,
+        "us_ft" | "us_survey_foot" => 21,
         _ => 0,
     }
 }

@@ -110,9 +110,10 @@ struct Component {
     closed: bool,
 }
 
-/// Edge-connected components through edges with exactly two faces, each face's
-/// winding parity relative to the component's first face.
-fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<Component> {
+/// Edge-connected components through edges with two faces and radially paired
+/// contact edges, each face's winding parity relative to the component's first
+/// face.
+fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap, shells: &Shells) -> Vec<Component> {
     let tris = mesh.triangles();
     let mut parity: Vec<Option<bool>> = vec![None; tris.len()];
     let mut out = vec![];
@@ -132,14 +133,27 @@ fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<Component> {
             c.faces.push(f);
             let pf = parity[f as usize].expect("set before push");
             for &e in &edges.face_edges[f as usize] {
-                let [a, b] = match *edges.faces_of_edge(e) {
-                    [a, b] => [a, b],
+                let g = match *edges.faces_of_edge(e) {
+                    [a, b] => {
+                        if a == f {
+                            b
+                        } else {
+                            a
+                        }
+                    }
+                    _ if shells.contacts.binary_search(&e).is_ok() => {
+                        let pair = shells
+                            .links(edges, e)
+                            .into_iter()
+                            .find(|&[a, b]| a == f || b == f)
+                            .expect("face on contact edge is paired");
+                        if pair[0] == f { pair[1] } else { pair[0] }
+                    }
                     _ => {
                         c.closed = false;
                         continue;
                     }
                 };
-                let g = if a == f { b } else { a };
                 let want = pf ^ (edges.is_forward(mesh, f, e) == edges.is_forward(mesh, g, e));
                 match parity[g as usize] {
                     None => {
@@ -163,12 +177,11 @@ fn components(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<Component> {
 }
 
 /// Per face, whether `orient` flips it.
-fn orient(mesh: &Mesh) -> Vec<bool> {
+fn orient_with(mesh: &Mesh, skip: &[bool], edges: &EdgeMap) -> Vec<bool> {
     let tris = mesh.triangles();
     let v = mesh.vertices();
-    let skip = degenerate_mask(mesh);
-    let edges = EdgeMap::new(mesh, Some(&skip));
-    let comps = components(mesh, &skip, &edges);
+    let shells = Shells::new(mesh, edges);
+    let comps = components(mesh, skip, edges, &shells);
     let closed: Vec<usize> = (0..comps.len())
         .filter(|&c| comps[c].orientable && comps[c].closed)
         .collect();
@@ -208,6 +221,13 @@ fn orient(mesh: &Mesh) -> Vec<bool> {
         }
     }
     flip
+}
+
+/// Per face, whether `orient` flips it.
+fn orient(mesh: &Mesh) -> Vec<bool> {
+    let skip = degenerate_mask(mesh);
+    let edges = EdgeMap::new(mesh, Some(&skip));
+    orient_with(mesh, &skip, &edges)
 }
 
 /// Triangles closing polygon `p` (already in the winding the new faces take).
@@ -263,15 +283,41 @@ const UNUSED: u32 = u32::MAX;
 /// Per face, the closed shell of `welded` it lies in when `split`, so each
 /// closed shell keeps its own vertices where it touches another; `OPEN` for
 /// every other face.
-fn shell_buckets(welded: &Mesh, keep: &[bool], degenerate: &[bool], split: bool) -> Vec<u32> {
+fn shell_buckets(
+    welded: &Mesh,
+    keep: &[bool],
+    degenerate: &[bool],
+    split: bool,
+    orient_faces: bool,
+) -> Vec<u32> {
     let nf = welded.n_faces();
     if !split {
         return vec![OPEN; nf];
     }
     let skip: Vec<bool> = (0..nf).map(|f| !keep[f] || degenerate[f]).collect();
     let edges = EdgeMap::new(welded, Some(&skip));
-    let shells = Shells::new(welded, &edges);
-    let closed = shells.closed_oriented(welded, &edges);
+    let oriented;
+    let (m, edges) = if orient_faces {
+        let flip = orient_with(welded, &skip, &edges);
+        if flip.iter().any(|&f| f) {
+            let tris = welded
+                .triangles()
+                .iter()
+                .zip(&flip)
+                .map(|(&t, &f)| if f { [t[0], t[2], t[1]] } else { t })
+                .collect();
+            oriented =
+                Mesh::new(welded.vertices().to_vec(), tris).expect("same vertices and faces");
+            let new_edges = EdgeMap::new(&oriented, Some(&skip));
+            (&oriented, new_edges)
+        } else {
+            (welded, edges)
+        }
+    } else {
+        (welded, edges)
+    };
+    let shells = Shells::new(m, &edges);
+    let closed = shells.closed_oriented(m, &edges);
     (0..nf)
         .map(|f| match shells.of[f] {
             s if s != u32::MAX && closed[s as usize] => s,
@@ -335,6 +381,7 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         &keep,
         &degenerate,
         weld.is_some() && !opts.weld_touching_shells,
+        opts.orient,
     );
     let orig = mesh.triangles();
     let kept_faces: Vec<u32> = (0..nf as u32).filter(|&f| keep[f as usize]).collect();

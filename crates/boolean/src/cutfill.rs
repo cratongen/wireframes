@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use rayon::prelude::*;
+use wireframes_core::exact::{Expansion, quotient_estimate};
 use wireframes_core::predicates::{Sign, orient2d};
 use wireframes_core::{Aabb, Bvh, Error, Mesh, Polylines, Result, units, vec3};
 
@@ -215,20 +216,46 @@ fn integrate(xy: &[P2], d: &[f64]) -> (f64, f64) {
     let (mut area, mut int) = (0.0, 0.0);
     for i in 1..xy.len().saturating_sub(1) {
         let (a, b, c) = (xy[0], xy[i], xy[i + 1]);
-        let ar = 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+        let ar = 0.5 * orient2d(a, b, c).max(0.0);
         area += ar;
         int += ar * (d[0] + d[i] + d[i + 1]) / 3.0;
     }
     (area, int)
 }
 
-fn z_at(c: [[f64; 3]; 3], p: P2) -> f64 {
-    let det = (c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]);
-    let l1 =
-        ((p[0] - c[0][0]) * (c[2][1] - c[0][1]) - (c[2][0] - c[0][0]) * (p[1] - c[0][1])) / det;
-    let l2 =
-        ((c[1][0] - c[0][0]) * (p[1] - c[0][1]) - (p[0] - c[0][0]) * (c[1][1] - c[0][1])) / det;
-    c[0][2] + l1 * (c[1][2] - c[0][2]) + l2 * (c[2][2] - c[0][2])
+fn z_at_exact(c: [[f64; 3]; 3], p: P2, oz: f64) -> f64 {
+    let [a, b, e] = c;
+    let bx = Expansion::diff_f64(b[0], a[0]);
+    let by = Expansion::diff_f64(b[1], a[1]);
+    let ex = Expansion::diff_f64(e[0], a[0]);
+    let ey = Expansion::diff_f64(e[1], a[1]);
+    let px = Expansion::diff_f64(p[0], a[0]);
+    let py = Expansion::diff_f64(p[1], a[1]);
+    let d = bx.product(&ey).diff(&by.product(&ex));
+    let u = px.product(&ey).diff(&py.product(&ex));
+    let v = bx.product(&py).diff(&by.product(&px));
+    let az = Expansion::diff_f64(a[2], oz);
+    let dbz = Expansion::diff_f64(b[2], a[2]);
+    let dez = Expansion::diff_f64(e[2], a[2]);
+    let num = az.product(&d).sum(&u.product(&dbz)).sum(&v.product(&dez));
+    quotient_estimate(&num, &d)
+}
+
+fn z_at(local_c: [[f64; 3]; 3], local_p: P2, orig_c: [[f64; 3]; 3], orig_p: P2, oz: f64) -> f64 {
+    let [a, b, e] = local_c;
+    let p1 = (b[0] - a[0]) * (e[1] - a[1]);
+    let p2 = (e[0] - a[0]) * (b[1] - a[1]);
+    let det = p1 - p2;
+    let mag = p1.abs() + p2.abs();
+    if det.is_finite() && mag.is_finite() && det.abs() > 1e-12 * mag {
+        let l1 = ((local_p[0] - a[0]) * (e[1] - a[1]) - (e[0] - a[0]) * (local_p[1] - a[1])) / det;
+        let l2 = ((b[0] - a[0]) * (local_p[1] - a[1]) - (local_p[0] - a[0]) * (b[1] - a[1])) / det;
+        let z = a[2] + l1 * (b[2] - a[2]) + l2 * (e[2] - a[2]);
+        if z.is_finite() {
+            return z;
+        }
+    }
+    z_at_exact(orig_c, orig_p, oz)
 }
 
 /// Where `d` reaches 0 between two ends whose exact signs differ. Their f64
@@ -256,22 +283,24 @@ fn cell(
     }
     let local = |c: [[f64; 3]; 3]| c.map(|p| vec3::sub(p, o));
     let (bl, dl) = (local(bc), local(dc));
-    let xy: Vec<P2> = poly
+    let raw_xy: Vec<P2> = poly
         .iter()
         .map(|v| {
             let q = v.p.to_f64();
-            [q[0] - o[0], q[1] - o[1]]
+            [q[0], q[1]]
         })
         .collect();
+    let xy: Vec<P2> = raw_xy.iter().map(|q| [q[0] - o[0], q[1] - o[1]]).collect();
     let s: Vec<Sign> = poly
         .iter()
         .map(|v| hp::height_diff_sign(&v.p, design, base))
         .collect();
     let d: Vec<f64> = xy
         .iter()
+        .zip(&raw_xy)
         .zip(&s)
-        .map(|(&p, &sg)| {
-            let v = z_at(dl, p) - z_at(bl, p);
+        .map(|((&p, &q), &sg)| {
+            let v = z_at(dl, p, dc, q, o[2]) - z_at(bl, p, bc, q, o[2]);
             match sg {
                 Sign::Zero => 0.0,
                 Sign::Positive => v.max(0.0),

@@ -1,5 +1,5 @@
 use wireframes_core::predicates::orient2d;
-use wireframes_core::{Error, HalfEdges, Mesh, Result};
+use wireframes_core::{EdgeMap, Error, HalfEdges, Mesh, Result};
 
 use crate::extrude::boundary_half_edges;
 use crate::geom::{flip_tris, triangulate_rings};
@@ -25,14 +25,20 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
         up = Some(s);
     }
     let up = up.unwrap_or(true);
-    let loops = HalfEdges::new(surface)?.boundary_loops(surface);
+    HalfEdges::new(surface)?;
+    let loops = EdgeMap::new(surface, None).boundary_loops(surface);
     if loops.len() != 1 {
         return Err(Error::invalid(format!(
             "surface must have exactly one boundary loop, found {}",
             loops.len()
         )));
     }
-    let ring = &loops[0];
+    if !loops[0].1 {
+        return Err(Error::invalid(
+            "surface boundary loop must be simple (not pinched or open)",
+        ));
+    }
+    let ring = &loops[0].0;
     let above = v[ring[0] as usize][2] > z;
     let used: Vec<u32> = surface.triangles().iter().flatten().copied().collect();
     if let Some(&bad) = used

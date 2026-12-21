@@ -39,7 +39,7 @@ impl Aabb {
     }
 
     pub fn center(&self) -> [f64; 3] {
-        [0, 1, 2].map(|k| 0.5 * (self.min[k] + self.max[k]))
+        [0, 1, 2].map(|k| 0.5 * self.min[k] + 0.5 * self.max[k])
     }
 
     /// Squared distance from `p` to the box, 0 inside.

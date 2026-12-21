@@ -15,6 +15,45 @@ impl Default for LoftOptions {
     }
 }
 
+/// Positive power-of-two factor scaling a max coordinate magnitude `m` to O(1).
+fn pow2_scale_max(m: f64) -> f64 {
+    if m > 0.0 && m.is_finite() {
+        2.0f64.powi((-(m.log2().floor() as i32)).clamp(-1022, 1022))
+    } else {
+        1.0
+    }
+}
+
+fn pow2_scale(pts: &[[f64; 3]]) -> f64 {
+    let m = pts
+        .iter()
+        .flatten()
+        .fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    pow2_scale_max(m)
+}
+
+fn pow2_scale_pair(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+    let m = a
+        .iter()
+        .chain(b)
+        .flatten()
+        .fold(0.0f64, |acc, &x| acc.max(x.abs()));
+    pow2_scale_max(m)
+}
+
+fn safe_normalize(a: [f64; 3]) -> [f64; 3] {
+    let s = pow2_scale(&[a]);
+    normalize(scale(a, s))
+}
+
+fn scaled_newell(ring: &[[f64; 3]]) -> [f64; 3] {
+    let o = ring[0];
+    let d: Vec<[f64; 3]> = ring.iter().map(|&p| sub(p, o)).collect();
+    let s = pow2_scale(&d);
+    let ds: Vec<[f64; 3]> = d.iter().map(|&p| scale(p, s)).collect();
+    newell(&ds)
+}
+
 fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
     norm(face_normal([a, b, c])) / 2.0
 }
@@ -22,15 +61,22 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 /// Area centroid of a planar ring, or its vertex average when the ring has no area.
 fn ring_centre(ring: &[[f64; 3]]) -> [f64; 3] {
     let c = centroid(ring);
-    let n = newell(ring);
+    let d: Vec<[f64; 3]> = ring.iter().map(|&p| sub(p, c)).collect();
+    let s = pow2_scale(&d);
+    let ds: Vec<[f64; 3]> = d.iter().map(|&p| scale(p, s)).collect();
+    let n = newell(&ds);
     let (mut sum, mut w) = ([0.0; 3], 0.0);
-    for (i, &p) in ring.iter().enumerate() {
-        let q = ring[(i + 1) % ring.len()];
-        let a = dot(cross(sub(p, c), sub(q, c)), n);
-        sum = add(sum, scale(add(add(c, p), q), a / 3.0));
+    for (i, &p) in ds.iter().enumerate() {
+        let q = ds[(i + 1) % ds.len()];
+        let a = dot(cross(p, q), n);
+        sum = add(sum, scale(add(p, q), a / 3.0));
         w += a;
     }
-    if w > 0.0 { scale(sum, 1.0 / w) } else { c }
+    if w > 0.0 && w.is_finite() {
+        add(c, scale(scale(sum, 1.0 / w), 1.0 / s))
+    } else {
+        c
+    }
 }
 
 /// Places a ring in the frame of a band: centred on its own centre, with the
@@ -73,6 +119,9 @@ fn canonical_start(ring: &[[f64; 3]]) -> usize {
 /// triangle area. Returns local corner indices: `(false, i)` is `a[i % m]`,
 /// `(true, j)` is `b[j % n]`. A ring of one vertex adds no triangles of its own.
 fn link(a: &[[f64; 3]], b: &[[f64; 3]]) -> Vec<[(bool, usize); 3]> {
+    let s = pow2_scale_pair(a, b);
+    let a: Vec<[f64; 3]> = a.iter().map(|&p| scale(p, s)).collect();
+    let b: Vec<[f64; 3]> = b.iter().map(|&p| scale(p, s)).collect();
     let (m, n) = (a.len(), b.len());
     let pa = |i: usize| a[i % m];
     let pb = |j: usize| b[j % n];
@@ -112,7 +161,14 @@ fn link(a: &[[f64; 3]], b: &[[f64; 3]]) -> Vec<[(bool, usize); 3]> {
     let (mut i, mut j) = (m, n);
     let mut out = vec![];
     while i > 0 || j > 0 {
-        if from_a[i * w + j] {
+        let step_a = if i == 0 {
+            false
+        } else if j == 0 {
+            true
+        } else {
+            from_a[i * w + j]
+        };
+        if step_a {
             i -= 1;
             if m > 1 {
                 out.push([(false, i % m), (false, (i + 1) % m), (true, j % n)]);
@@ -183,12 +239,12 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
         if !closed[s] {
             continue;
         }
-        let dir = if s + 1 < k {
+        let dir = safe_normalize(if s + 1 < k {
             sub(centres[s + 1], centres[s])
         } else {
             sub(centres[s], centres[s - 1])
-        };
-        let along = dot(newell(&rings[s]), dir);
+        });
+        let along = dot(scaled_newell(&rings[s]), dir);
         if along == 0.0 {
             return Err(Error::invalid(format!(
                 "section {s} lies parallel to the direction of the next section"
@@ -220,13 +276,22 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
     let mut tris = vec![];
     let mut section = vec![];
     for s in 0..k - 1 {
-        let axis = normalize(sub(centres[s + 1], centres[s]));
-        let a = overlay(&rings[s], centres[s], axis);
+        let axis = safe_normalize(sub(centres[s + 1], centres[s]));
+        let mut a = overlay(&rings[s], centres[s], axis);
         let mut b = overlay(&rings[s + 1], centres[s + 1], axis);
-        let (area_a, area_b) = (norm(newell(&a)), norm(newell(&b)));
+        let sa = pow2_scale(&a);
+        let sb = pow2_scale(&b);
+        let a_scaled: Vec<[f64; 3]> = a.iter().map(|&p| scale(p, sa)).collect();
+        let b_scaled: Vec<[f64; 3]> = b.iter().map(|&p| scale(p, sb)).collect();
+        let (area_a, area_b) = (norm(newell(&a_scaled)), norm(newell(&b_scaled)));
         if area_a > 0.0 && area_b > 0.0 {
             let k = (area_a / area_b).sqrt();
-            b.iter_mut().for_each(|p| *p = scale(*p, k));
+            a = a_scaled;
+            b = b_scaled.into_iter().map(|p| scale(p, k)).collect();
+        } else {
+            let sab = pow2_scale_pair(&a, &b);
+            a.iter_mut().for_each(|p| *p = scale(*p, sab));
+            b.iter_mut().for_each(|p| *p = scale(*p, sab));
         }
         let (mut best, mut bi, mut bj) = (f64::INFINITY, 0, 0);
         for (i, &p) in a.iter().enumerate() {

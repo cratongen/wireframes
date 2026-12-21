@@ -588,3 +588,108 @@ fn solids_of_touching_shells_locate_measure_and_trace() {
         assert!(close(inside, want, 1e-12), "{name}: {inside}");
     }
 }
+
+#[test]
+fn ray_segment_and_trace_at_extreme_scales() {
+    for s in [1e110_f64, 1e-110_f64] {
+        let m = fixtures::box_mesh([0.0; 3], [s; 3]);
+        let surf = SurfaceIndex::new(&m);
+        let solid = SolidIndex::new(&m).unwrap();
+        let o = [-s, 0.5 * s, 0.5 * s];
+        let end = [3.0 * s, 0.5 * s, 0.5 * s];
+        let dir = [s, 0.0, 0.0];
+
+        let rh = surf.ray_hits(&[o], &[dir]).unwrap();
+        assert_eq!(rh[0].len(), 2, "scale {s:e}: {:?}", rh[0]);
+        assert!(close(rh[0][0].t, 1.0, 1e-12), "scale {s:e}: {:?}", rh[0]);
+        assert!(close(rh[0][1].t, 2.0, 1e-12), "scale {s:e}: {:?}", rh[0]);
+        assert_eq!(
+            (rh[0][0].entering, rh[0][1].entering),
+            (Some(true), Some(false)),
+            "scale {s:e}"
+        );
+
+        let sh = surf.segment_hits(&[o], &[end]).unwrap();
+        assert_eq!(sh[0].len(), 2, "scale {s:e}: {:?}", sh[0]);
+        assert!(close(sh[0][0].t, 0.25, 1e-12), "scale {s:e}: {:?}", sh[0]);
+        assert!(close(sh[0][1].t, 0.5, 1e-12), "scale {s:e}: {:?}", sh[0]);
+        assert_eq!(
+            (sh[0][0].entering, sh[0][1].entering),
+            (Some(true), Some(false)),
+            "scale {s:e}"
+        );
+
+        let iv = solid
+            .trace_intervals(&Trace {
+                xyz: vec![o, end],
+                depth: vec![0.0, 4.0],
+            })
+            .unwrap();
+        assert_eq!(iv.len(), 3, "scale {s:e}: {iv:?}");
+        assert!(!iv[0].inside && iv[1].inside && !iv[2].inside, "{iv:?}");
+        assert!(close(iv[1].from, 1.0, 1e-12), "scale {s:e}: {iv:?}");
+        assert!(close(iv[1].to, 2.0, 1e-12), "scale {s:e}: {iv:?}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn location_and_signed_distance_signs_always_agree(which in 0usize..5, seed in 0u64..10_000) {
+        let m = small_solids().swap_remove(which);
+        let s = SolidIndex::new(&m).unwrap();
+        let mut pts = fixtures::random_points(seed, 32, [-2.0; 3], [2.0; 3]);
+        for f in (0..m.n_faces() as u32).step_by(1.max(m.n_faces() / 8)) {
+            let [a, b, c] = m.corners(f);
+            pts.push(a);
+            pts.push([0, 1, 2].map(|k| 0.5 * (a[k] + b[k])));
+            pts.push([0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0));
+        }
+        let locs = s.locate_all(&pts);
+        let dists = s.signed_distance(&pts);
+        for ((p, &loc), &d) in pts.iter().zip(&locs).zip(&dists) {
+            prop_assert!(d.is_finite(), "non-finite distance at {:?}", p);
+            prop_assert_eq!(Sign::of(d).to_i8(), loc as i8, "p={:?} loc={:?} d={}", p, loc, d);
+        }
+    }
+
+    #[test]
+    fn block_fraction_partition_of_unity_across_split_halves(
+        which in 0usize..5,
+        c in prop::array::uniform3(-1.2f64..1.2),
+        size in prop::array::uniform3(0.2f64..1.2),
+        yaw in -3.2f64..3.2,
+        pitch in -1.5f64..1.5,
+        roll in -3.2f64..3.2,
+        rotated: bool,
+        axis in 0usize..3,
+        alpha in 0.15f64..0.85,
+    ) {
+        let m = small_solids().swap_remove(which);
+        let s = SolidIndex::new(&m).unwrap();
+        let rot = rotated.then(|| rotation(yaw, pitch, roll));
+        let basis = rot.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let dir = [basis[0][axis], basis[1][axis], basis[2][axis]];
+
+        let mut size_lo = size;
+        let mut size_hi = size;
+        size_lo[axis] = alpha * size[axis];
+        size_hi[axis] = (1.0 - alpha) * size[axis];
+
+        let shift_lo = -0.5 * (1.0 - alpha) * size[axis];
+        let shift_hi = 0.5 * alpha * size[axis];
+        let c_lo = [0, 1, 2].map(|k| c[k] + shift_lo * dir[k]);
+        let c_hi = [0, 1, 2].map(|k| c[k] + shift_hi * dir[k]);
+
+        let f_whole = s.block_fraction(&Blocks { centroids: vec![c], size, rotation: rot }).unwrap()[0];
+        let f_lo = s.block_fraction(&Blocks { centroids: vec![c_lo], size: size_lo, rotation: rot }).unwrap()[0];
+        let f_hi = s.block_fraction(&Blocks { centroids: vec![c_hi], size: size_hi, rotation: rot }).unwrap()[0];
+
+        prop_assert!(
+            close(alpha * f_lo + (1.0 - alpha) * f_hi, f_whole, 1e-9),
+            "{} * {} + {} * {} != {}",
+            alpha, f_lo, 1.0 - alpha, f_hi, f_whole
+        );
+    }
+}
