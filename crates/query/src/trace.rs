@@ -1,7 +1,9 @@
+use rayon::prelude::*;
+use wireframes_core::predicates::Sign;
 use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Error, Result};
 
-use crate::ray::{HitKind, Line, Param};
+use crate::ray::{HitKind, Line, Param, RawHit};
 use crate::{Location, SolidIndex};
 
 /// Desurveyed trace vertices and their measured depths, non-decreasing.
@@ -51,68 +53,220 @@ fn check(trace: &Trace) -> Result<()> {
     Ok(())
 }
 
+struct Break {
+    t: Param,
+    face: Option<u32>,
+    /// `Some(entering)` when a single transversal `HitKind::Interior` hit
+    /// occurs at `t` with no coplanar hits present on the segment.
+    clean_interior: Option<bool>,
+}
+
 /// Pieces of one trace segment between consecutive distinct exact crossing
 /// parameters. A piece inside a coplanar range lies in a face and is inside;
-/// any other piece is open and holds no boundary point, so its exact midpoint
-/// decides its label.
-fn segment_pieces(index: &SolidIndex, line: Line, d0: f64, d1: f64, out: &mut Vec<Interval>) {
-    let hits = index.surface.raw_hits(&line);
-    let mut breaks: Vec<(Param, Option<u32>)> = vec![(Param::zero(), None), (Param::one(), None)];
-    for h in &hits {
-        breaks.push((h.lo.clone(), Some(h.face)));
-        breaks.push((h.hi.clone(), Some(h.face)));
+/// any other piece is open and holds no boundary point, so a clean transversal
+/// interior hit at either endpoint directly determines its label, falling back
+/// to `locate` / `locate_on_line` only when neither endpoint is a clean hit.
+fn segment_pieces(
+    index: &SolidIndex,
+    ends: [[f64; 3]; 2],
+    depth_span: [f64; 2],
+    mut hits: Vec<RawHit>,
+    cur_inside: &mut Option<bool>,
+    out: &mut Vec<Interval>,
+) {
+    let [p, q] = ends;
+    let [d0, d1] = depth_span;
+    if hits.is_empty() {
+        let inside = match *cur_inside {
+            Some(ins) => ins,
+            None => {
+                let ins = index.locate(p) == Location::Inside;
+                *cur_inside = Some(ins);
+                ins
+            }
+        };
+        if d1 > d0 {
+            out.push(Interval {
+                from: d0,
+                to: d1,
+                inside,
+                entry_face: None,
+                exit_face: None,
+            });
+        }
+        return;
     }
-    breaks.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(a.1.unwrap_or(u32::MAX).cmp(&b.1.unwrap_or(u32::MAX)))
-    });
-    breaks.dedup_by(|b, a| a.0.cmp(&b.0).is_eq());
+
+    let line = Line::Segment(p, q);
+    let has_coplanar = hits.iter().any(|h| h.kind == HitKind::Coplanar);
+    let breaks: Vec<Break> = if !has_coplanar {
+        hits.sort_by(|a, b| a.lo.cmp(&b.lo).then(a.face.cmp(&b.face)));
+        let zero = Param::zero();
+        let one = Param::one();
+        let mut breaks = Vec::with_capacity(hits.len() + 2);
+        if hits[0].lo.cmp(&zero).is_gt() {
+            breaks.push(Break {
+                t: zero,
+                face: None,
+                clean_interior: None,
+            });
+        }
+        let mut i = 0;
+        while i < hits.len() {
+            let mut j = i + 1;
+            while j < hits.len() && hits[i].lo.cmp(&hits[j].lo).is_eq() {
+                j += 1;
+            }
+            let h = &hits[i];
+            let clean_interior =
+                (j - i == 1 && h.kind == HitKind::Interior).then_some(h.crossing == Sign::Negative);
+            breaks.push(Break {
+                t: h.lo.clone(),
+                face: Some(h.face),
+                clean_interior,
+            });
+            i = j;
+        }
+        if breaks.last().expect("non-empty").t.cmp(&one).is_lt() {
+            breaks.push(Break {
+                t: one,
+                face: None,
+                clean_interior: None,
+            });
+        }
+        breaks
+    } else {
+        let mut raw_breaks: Vec<(Param, Option<u32>)> = Vec::with_capacity(2 * hits.len() + 2);
+        raw_breaks.push((Param::zero(), None));
+        raw_breaks.push((Param::one(), None));
+        for h in &hits {
+            raw_breaks.push((h.lo.clone(), Some(h.face)));
+            raw_breaks.push((h.hi.clone(), Some(h.face)));
+        }
+        raw_breaks.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.unwrap_or(u32::MAX).cmp(&b.1.unwrap_or(u32::MAX)))
+        });
+        raw_breaks.dedup_by(|b, a| a.0.cmp(&b.0).is_eq());
+        raw_breaks
+            .into_iter()
+            .map(|(t, face)| Break {
+                t,
+                face,
+                clean_interior: None,
+            })
+            .collect()
+    };
+
     let last = breaks.len() - 1;
     let mut depth = d0;
     let depths: Vec<f64> = breaks
         .iter()
         .enumerate()
-        .map(|(i, (t, _))| {
+        .map(|(i, b)| {
             depth = match i {
                 0 => d0,
                 _ if i == last => d1,
-                _ => (d0 + t.value().clamp(0.0, 1.0) * (d1 - d0)).clamp(depth, d1),
+                _ => (d0 + b.t.value().clamp(0.0, 1.0) * (d1 - d0)).clamp(depth, d1),
             };
             depth
         })
         .collect();
+
+    let mut last_inside = false;
     for i in 0..last {
         let (a, b) = (&breaks[i], &breaks[i + 1]);
-        let in_face = hits.iter().any(|h| {
-            h.kind == HitKind::Coplanar && h.lo.cmp(&a.0).is_le() && b.0.cmp(&h.hi).is_le()
-        });
-        let inside = in_face || index.locate_on_line(&line, &a.0.mid(&b.0)) == Location::Inside;
-        out.push(Interval {
-            from: depths[i],
-            to: depths[i + 1],
-            inside,
-            entry_face: a.1,
-            exit_face: b.1,
-        });
+        let in_face = has_coplanar
+            && hits.iter().any(|h| {
+                h.kind == HitKind::Coplanar && h.lo.cmp(&a.t).is_le() && b.t.cmp(&h.hi).is_le()
+            });
+        let inside = if in_face {
+            true
+        } else if let Some(entering) = a.clean_interior {
+            debug_assert!(b.clean_interior.is_none_or(|eb| eb == !entering));
+            entering
+        } else if let Some(entering) = b.clean_interior {
+            !entering
+        } else if i == 0 && a.face.is_none() {
+            cur_inside.unwrap_or_else(|| index.locate(p) == Location::Inside)
+        } else if i + 1 == last && b.face.is_none() {
+            index.locate(q) == Location::Inside
+        } else {
+            index.locate_on_line(&line, &a.t.mid(&b.t)) == Location::Inside
+        };
+        last_inside = inside;
+        if depths[i + 1] > depths[i] {
+            out.push(Interval {
+                from: depths[i],
+                to: depths[i + 1],
+                inside,
+                entry_face: a.face,
+                exit_face: b.face,
+            });
+        }
     }
+    *cur_inside = if breaks[last].face.is_none() {
+        Some(last_inside)
+    } else {
+        None
+    };
 }
 
 pub(crate) fn intervals(index: &SolidIndex, trace: &Trace) -> Result<Vec<Interval>> {
     check(trace)?;
-    let mut pieces = vec![];
-    for k in 0..trace.xyz.len() - 1 {
+    let n_segs = trace.xyz.len() - 1;
+    let seg_hits: Vec<Vec<RawHit>> = if n_segs >= 4 {
+        (0..n_segs)
+            .into_par_iter()
+            .map(|k| {
+                let (p, q) = (trace.xyz[k], trace.xyz[k + 1]);
+                if p == q {
+                    Vec::new()
+                } else {
+                    index.surface.raw_hits(&Line::Segment(p, q))
+                }
+            })
+            .collect()
+    } else {
+        (0..n_segs)
+            .map(|k| {
+                let (p, q) = (trace.xyz[k], trace.xyz[k + 1]);
+                if p == q {
+                    Vec::new()
+                } else {
+                    index.surface.raw_hits(&Line::Segment(p, q))
+                }
+            })
+            .collect()
+    };
+
+    let mut pieces = Vec::with_capacity(n_segs);
+    let mut cur_inside: Option<bool> = None;
+    for (k, hits) in seg_hits.into_iter().enumerate() {
         let (p, q) = (trace.xyz[k], trace.xyz[k + 1]);
         let (d0, d1) = (trace.depth[k], trace.depth[k + 1]);
         if p == q {
-            pieces.push(Interval {
-                from: d0,
-                to: d1,
-                inside: index.locate(p) != Location::Outside,
-                entry_face: None,
-                exit_face: None,
-            });
+            if d1 > d0 {
+                let inside = match cur_inside {
+                    Some(ins) => ins,
+                    None => {
+                        let loc = index.locate(p);
+                        if loc != Location::Boundary {
+                            cur_inside = Some(loc == Location::Inside);
+                        }
+                        loc != Location::Outside
+                    }
+                };
+                pieces.push(Interval {
+                    from: d0,
+                    to: d1,
+                    inside,
+                    entry_face: None,
+                    exit_face: None,
+                });
+            }
         } else {
-            segment_pieces(index, Line::Segment(p, q), d0, d1, &mut pieces);
+            segment_pieces(index, [p, q], [d0, d1], hits, &mut cur_inside, &mut pieces);
         }
     }
     let mut out: Vec<Interval> = vec![];
