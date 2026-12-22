@@ -1,13 +1,74 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use rayon::prelude::*;
 
 use crate::exact::shell_volume_sign;
-use crate::intersect::{SegTri, TriTri, seg_tri, tri_tri};
-use crate::predicates::{Sign, collinear3, orient3d};
+use crate::intersect::{SegTri, TriTri, seg_tri, tri_tri_with_signs};
+use crate::predicates::{Sign, collinear3, side_of_plane};
 use crate::tolerance::{self, key3};
 use crate::topology::{Radial, Shells, UnionFind, radial_pairs_at, shell_depths};
 use crate::{Aabb, Bvh, EdgeMap, Mesh, Result};
+
+/// Fast non-cryptographic 64-bit hasher for integer/coordinate-key hash maps.
+#[derive(Clone, Default)]
+pub(crate) struct FxBuildHasher;
+
+pub(crate) struct FxHasher(u64);
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 /// Declaration order is the sort order of problems.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -159,16 +220,16 @@ pub struct MeshReport {
 
 /// True for faces with a repeated corner index or exactly collinear corners.
 pub fn degenerate_mask(mesh: &Mesh) -> Vec<bool> {
-    mesh.triangles()
-        .iter()
-        .map(|&[a, b, c]| {
-            if a == b || b == c || a == c {
-                return true;
-            }
-            let v = mesh.vertices();
-            collinear3(v[a as usize], v[b as usize], v[c as usize])
-        })
-        .collect()
+    let tris = mesh.triangles();
+    let v = mesh.vertices();
+    let is_degen = |&[a, b, c]: &[u32; 3]| {
+        a == b || b == c || a == c || collinear3(v[a as usize], v[b as usize], v[c as usize])
+    };
+    if tris.len() >= 4096 {
+        tris.par_iter().map(is_degen).collect()
+    } else {
+        tris.iter().map(is_degen).collect()
+    }
 }
 
 fn sort_dedup<T: Ord>(v: &mut Vec<T>) {
@@ -194,7 +255,8 @@ fn within_tol(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
 pub fn for_each_pair_within(vertices: &[[f64; 3]], tol: f64, mut f: impl FnMut(u32, u32)) {
     debug_assert!(tol > 0.0);
     let cell = |x: f64| (x / tol).floor() as i64;
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let mut grid: FxHashMap<[i64; 3], Vec<u32>> =
+        FxHashMap::with_capacity_and_hasher(vertices.len(), FxBuildHasher);
     for (i, &p) in vertices.iter().enumerate() {
         let c = p.map(cell);
         for dx in -1..=1i64 {
@@ -223,6 +285,15 @@ pub fn for_each_pair_within(vertices: &[[f64; 3]], tol: f64, mut f: impl FnMut(u
 
 /// For each vertex, the earliest vertex within `tolerance` of it (itself if none).
 pub fn earliest_within(vertices: &[[f64; 3]], tolerance: f64) -> Vec<u32> {
+    if tolerance == 0.0 {
+        let mut seen: FxHashMap<[u64; 3], u32> =
+            FxHashMap::with_capacity_and_hasher(vertices.len(), FxBuildHasher);
+        return vertices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| *seen.entry(key3(p)).or_insert(i as u32))
+            .collect();
+    }
     earliest_within_by(vertices, tolerance, |_, _| true)
 }
 
@@ -234,7 +305,8 @@ fn earliest_within_by(
     keep: impl Fn(u32, u32) -> bool,
 ) -> Vec<u32> {
     if tolerance == 0.0 {
-        let mut seen: HashMap<[u64; 3], Vec<u32>> = HashMap::with_capacity(vertices.len());
+        let mut seen: FxHashMap<[u64; 3], Vec<u32>> =
+            FxHashMap::with_capacity_and_hasher(vertices.len(), FxBuildHasher);
         return vertices
             .iter()
             .enumerate()
@@ -275,6 +347,111 @@ fn mp(
     }
 }
 
+#[inline]
+fn find_in_fan(fan: &[u32], target: u32) -> usize {
+    if fan.len() <= 16 {
+        fan.iter()
+            .position(|&g| g == target)
+            .expect("g holds the vertex")
+    } else {
+        fan.binary_search(&target).expect("g holds the vertex")
+    }
+}
+
+#[inline]
+fn small_uf_find(parent: &mut [u8; 32], mut i: u8) -> u8 {
+    while parent[i as usize] != i {
+        let p = parent[i as usize];
+        parent[i as usize] = parent[p as usize];
+        i = p;
+    }
+    i
+}
+
+/// Computes `(umbrella_count, is_non_manifold)` for one vertex without heap
+/// allocation for vertices of degree <= 32.
+#[inline]
+fn vertex_umbrella(
+    vert: u32,
+    used: bool,
+    tris: &[[u32; 3]],
+    edges: &EdgeMap,
+    shells: &Shells,
+    closed_shell: &[bool],
+) -> (usize, bool) {
+    let fan = edges.faces_of_vertex(vert);
+    let n = fan.len();
+    if n < 2 {
+        return (used as usize, false);
+    }
+    if n <= 32 {
+        let mut parent = [0u8; 32];
+        for i in 0..n {
+            parent[i] = i as u8;
+        }
+        for (fi, &f) in fan.iter().enumerate() {
+            let t = tris[f as usize];
+            let fids = edges.face_edges[f as usize];
+            for e in 0..3 {
+                if t[e] == vert || t[(e + 1) % 3] == vert {
+                    let id = fids[e];
+                    let fs = edges.faces_of_edge(id);
+                    if fs.len() >= 2 && fs[0] == f {
+                        shells.for_each_link(edges, id, |[a, b]| {
+                            let ia = if a == f { fi } else { find_in_fan(fan, a) } as u8;
+                            let ib = if b == f { fi } else { find_in_fan(fan, b) } as u8;
+                            let ra = small_uf_find(&mut parent, ia);
+                            let rb = small_uf_find(&mut parent, ib);
+                            parent[ra.max(rb) as usize] = ra.min(rb);
+                        });
+                    }
+                }
+            }
+        }
+        let mut n_fans = 0usize;
+        let mut has_open = false;
+        for i in 0..n {
+            if small_uf_find(&mut parent, i as u8) == i as u8 {
+                n_fans += 1;
+                if !closed_shell[shells.of[fan[i] as usize] as usize] {
+                    has_open = true;
+                }
+            }
+        }
+        return (n_fans, n_fans >= 2 && has_open);
+    }
+
+    let mut uf = UnionFind::new(n);
+    for (fi, &f) in fan.iter().enumerate() {
+        let t = tris[f as usize];
+        let fids = edges.face_edges[f as usize];
+        for e in 0..3 {
+            if t[e] == vert || t[(e + 1) % 3] == vert {
+                let id = fids[e];
+                let fs = edges.faces_of_edge(id);
+                if fs.len() >= 2 && fs[0] == f {
+                    shells.for_each_link(edges, id, |[a, b]| {
+                        let ia = if a == f { fi } else { find_in_fan(fan, a) } as u32;
+                        let ib = if b == f { fi } else { find_in_fan(fan, b) } as u32;
+                        uf.union(ia, ib);
+                    });
+                }
+            }
+        }
+    }
+    let mut n_fans = 0usize;
+    let mut has_open = false;
+    for i in 0..n as u32 {
+        if uf.find(i) == i {
+            n_fans += 1;
+            if !closed_shell[shells.of[fan[i as usize] as usize] as usize] {
+                has_open = true;
+            }
+        }
+    }
+    (n_fans, n_fans >= 2 && has_open)
+}
+
 /// Degenerate, duplicate, edge, vertex, orientation and intersection problems,
 /// and the contacts between closed shells. `tolerance` is the distance within
 /// which a vertex duplicates an earlier one of its own shell.
@@ -285,6 +462,12 @@ fn mp(
 /// counted in `touching_shell_vertices` and `touching_shell_edges` and are not
 /// problems.
 pub fn validate(mesh: &Mesh, tolerance: f64) -> Result<MeshReport> {
+    Ok(validate_with_bvh(mesh, tolerance)?.0)
+}
+
+/// Like [`validate`], also returning the face [`Bvh`] built over non-degenerate
+/// faces so callers such as spatial indices can reuse it without rebuilding.
+pub fn validate_with_bvh(mesh: &Mesh, tolerance: f64) -> Result<(MeshReport, Bvh)> {
     use MeshProblemKind::*;
     let tolerance = tolerance::check("tolerance", tolerance)?;
     let (v, tris) = (mesh.vertices(), mesh.triangles());
@@ -295,7 +478,8 @@ pub fn validate(mesh: &Mesh, tolerance: f64) -> Result<MeshReport> {
         .collect();
     let valid = || (0..tris.len()).filter(|&f| !degenerate[f]);
 
-    let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut seen: FxHashMap<[u32; 3], u32> =
+        FxHashMap::with_capacity_and_hasher(tris.len(), FxBuildHasher);
     for f in valid() {
         let mut s = tris[f];
         s.sort_unstable();
@@ -339,120 +523,195 @@ pub fn validate(mesh: &Mesh, tolerance: f64) -> Result<MeshReport> {
     }
     let closed_shell = shells.closed_oriented(mesh, &edges);
 
-    let mut umbrellas: Vec<usize> = used.iter().map(|&u| u as usize).collect();
-    for vert in 0..v.len() as u32 {
-        let fan = edges.faces_of_vertex(vert);
-        if fan.len() < 2 {
-            continue;
+    let umbrella_res: Vec<(usize, bool)> = if v.len() >= 4096 {
+        (0..v.len() as u32)
+            .into_par_iter()
+            .map(|vert| {
+                vertex_umbrella(
+                    vert,
+                    used[vert as usize],
+                    tris,
+                    &edges,
+                    &shells,
+                    &closed_shell,
+                )
+            })
+            .collect()
+    } else {
+        (0..v.len() as u32)
+            .map(|vert| {
+                vertex_umbrella(
+                    vert,
+                    used[vert as usize],
+                    tris,
+                    &edges,
+                    &shells,
+                    &closed_shell,
+                )
+            })
+            .collect()
+    };
+    let mut umbrellas = Vec::with_capacity(v.len());
+    for (vert, (cnt, bad)) in umbrella_res.into_iter().enumerate() {
+        umbrellas.push(cnt);
+        if bad {
+            problems.push(mp(NonManifoldVertex, None, Some(vert as u32), None, None));
         }
-        let mut ids: Vec<u32> = fan
+    }
+
+    // Bit 0: vertex has at least one non-degenerate face.
+    // Bit 1: vertex belongs to at least one open/inconsistent shell.
+    // Therefore `vert_flags[i] == 1` iff all incident shells are closed (and non-empty).
+    let mut vert_flags = vec![0u8; v.len()];
+    if shells.count == 1 {
+        let flag = 1u8 | (u8::from(!closed_shell[0]) << 1);
+        for i in 0..v.len() {
+            if !edges.faces_of_vertex(i as u32).is_empty() {
+                vert_flags[i] = flag;
+            }
+        }
+    } else if shells.count > 1 {
+        for i in 0..v.len() {
+            let fs = edges.faces_of_vertex(i as u32);
+            if !fs.is_empty() {
+                let open = fs
+                    .iter()
+                    .any(|&f| !closed_shell[shells.of[f as usize] as usize]);
+                vert_flags[i] = 1u8 | (u8::from(open) << 1);
+            }
+        }
+    }
+
+    let mut seen_coords: FxHashMap<[u64; 3], u32> =
+        FxHashMap::with_capacity_and_hasher(v.len(), FxBuildHasher);
+    let mut canon = Vec::with_capacity(v.len());
+    let mut has_dup_coords = false;
+    for (i, &p) in v.iter().enumerate() {
+        let first = *seen_coords.entry(key3(p)).or_insert(i as u32);
+        if first != i as u32 {
+            has_dup_coords = true;
+        }
+        canon.push(first);
+    }
+
+    if tolerance == 0.0 {
+        if has_dup_coords {
+            let mut first_not_closed = vec![u32::MAX; v.len()];
+            for i in 0..v.len() {
+                let c = canon[i];
+                let closed_i = vert_flags[i] == 1;
+                if c != i as u32 {
+                    let dup_of = if closed_i {
+                        first_not_closed[c as usize]
+                    } else {
+                        c
+                    };
+                    if dup_of != u32::MAX {
+                        problems.push(mp(
+                            DuplicateVertex,
+                            None,
+                            Some(i as u32),
+                            None,
+                            Some(dup_of),
+                        ));
+                    }
+                }
+                if !closed_i && first_not_closed[c as usize] == u32::MAX {
+                    first_not_closed[c as usize] = i as u32;
+                }
+            }
+        }
+    } else {
+        let apart = |i: u32, j: u32| {
+            canon[i as usize] == canon[j as usize]
+                && vert_flags[i as usize] == 1
+                && vert_flags[j as usize] == 1
+        };
+        for (i, &w) in earliest_within_by(v, tolerance, |i, j| !apart(i, j))
             .iter()
-            .flat_map(|&f| {
-                let (t, fids) = (tris[f as usize], edges.face_edges[f as usize]);
-                (0..3)
-                    .filter(move |&e| t[e] == vert || t[(e + 1) % 3] == vert)
-                    .map(move |e| fids[e])
+            .enumerate()
+        {
+            if w != i as u32 {
+                problems.push(mp(DuplicateVertex, None, Some(i as u32), None, Some(w)));
+            }
+        }
+    }
+
+    let contact_points: Vec<u32> = if !has_dup_coords {
+        (0..v.len() as u32)
+            .filter(|&i| umbrellas[i as usize] > 1 && vert_flags[i as usize] == 1)
+            .collect()
+    } else {
+        let mut acc = vec![(0usize, 0u8); v.len()];
+        for i in 0..v.len() {
+            let c = canon[i] as usize;
+            acc[c].0 += umbrellas[i];
+            acc[c].1 |= vert_flags[i];
+        }
+        (0..v.len() as u32)
+            .filter(|&c| acc[c as usize].0 > 1 && acc[c as usize].1 == 1)
+            .collect()
+    };
+
+    let mut touching_shell_edges = 0usize;
+    let touching_shell_vertices = if contact_points.is_empty() && shells.contacts.is_empty() {
+        0
+    } else {
+        let mut is_contact_pt = vec![false; v.len()];
+        for &c in &contact_points {
+            is_contact_pt[c as usize] = true;
+        }
+        let mut at_edge: FxHashMap<[u32; 2], Vec<u32>> = FxHashMap::with_hasher(FxBuildHasher);
+        for f in valid() {
+            let t = tris[f];
+            let fids = edges.face_edges[f];
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                let id = fids[e];
+                if is_contact_pt[canon[a as usize] as usize]
+                    || is_contact_pt[canon[b as usize] as usize]
+                    || (!shells.contacts.is_empty() && shells.contacts.binary_search(&id).is_ok())
+                {
+                    let (ca, cb) = (canon[a as usize], canon[b as usize]);
+                    at_edge
+                        .entry([ca.min(cb), ca.max(cb)])
+                        .or_default()
+                        .push(f as u32);
+                }
+            }
+        }
+        let mut contact_edges: Vec<([u32; 2], Vec<u32>)> = at_edge
+            .into_iter()
+            .filter(|(_, fs)| {
+                fs.len() > 2
+                    && fs
+                        .iter()
+                        .all(|&f| closed_shell[shells.of[f as usize] as usize])
             })
             .collect();
-        sort_dedup(&mut ids);
-        let mut uf = UnionFind::new(fan.len());
-        for id in ids {
-            for [a, b] in shells.links(&edges, id) {
-                let [i, j] =
-                    [a, b].map(|g| fan.binary_search(&g).expect("g holds the vertex") as u32);
-                uf.union(i, j);
+        contact_edges.sort_unstable();
+        let mut edge_ends = contact_points;
+        for ([a, b], fs) in &contact_edges {
+            match radial_pairs_at(mesh, fs, v[*a as usize], v[*b as usize]) {
+                Radial::Paired(_) => {
+                    touching_shell_edges += 1;
+                    edge_ends.extend([*a, *b]);
+                }
+                Radial::Coincident => {}
+                Radial::Unbalanced => {
+                    problems.push(mp(
+                        SelfIntersection,
+                        Some(fs[0].max(fs[1])),
+                        None,
+                        None,
+                        Some(fs[0].min(fs[1])),
+                    ));
+                }
             }
         }
-        let fans: Vec<u32> = (0..fan.len() as u32)
-            .filter(|&i| uf.find(i) == i)
-            .map(|i| shells.of[fan[i as usize] as usize])
-            .collect();
-        umbrellas[vert as usize] = fans.len();
-        if fans.len() >= 2 && fans.iter().any(|&s| !closed_shell[s as usize]) {
-            problems.push(mp(NonManifoldVertex, None, Some(vert), None, None));
-        }
-    }
-
-    let unique_shells = |fs: &[u32]| {
-        let mut s: Vec<u32> = fs.iter().map(|&f| shells.of[f as usize]).collect();
-        sort_dedup(&mut s);
-        s
+        sort_dedup(&mut edge_ends);
+        edge_ends.len()
     };
-    let vertex_shells: Vec<Vec<u32>> = (0..v.len())
-        .map(|i| unique_shells(edges.faces_of_vertex(i as u32)))
-        .collect();
-    let all_closed = |s: &[u32]| !s.is_empty() && s.iter().all(|&k| closed_shell[k as usize]);
-    let apart = |i: u32, j: u32| {
-        key3(v[i as usize]) == key3(v[j as usize])
-            && all_closed(&vertex_shells[i as usize])
-            && all_closed(&vertex_shells[j as usize])
-    };
-    for (i, &w) in earliest_within_by(v, tolerance, |i, j| !apart(i, j))
-        .iter()
-        .enumerate()
-    {
-        if w != i as u32 {
-            problems.push(mp(DuplicateVertex, None, Some(i as u32), None, Some(w)));
-        }
-    }
-
-    let canon = earliest_within(v, 0.0);
-    let mut at_point: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
-    for i in 0..v.len() {
-        let e = at_point.entry(canon[i]).or_default();
-        e.0 += umbrellas[i];
-        e.1.extend_from_slice(&vertex_shells[i]);
-    }
-    let mut contact_points: Vec<u32> = at_point
-        .into_iter()
-        .filter_map(|(c, (n, mut s))| {
-            sort_dedup(&mut s);
-            (n > 1 && all_closed(&s)).then_some(c)
-        })
-        .collect();
-    contact_points.sort_unstable();
-    let is_contact = |i: u32| contact_points.binary_search(&canon[i as usize]).is_ok();
-    let mut at_edge: HashMap<[u32; 2], Vec<u32>> = HashMap::new();
-    for f in valid() {
-        let t = tris[f];
-        for e in 0..3 {
-            let (a, b) = (t[e], t[(e + 1) % 3]);
-            let id = edges.face_edges[f][e];
-            if is_contact(a) || is_contact(b) || shells.contacts.binary_search(&id).is_ok() {
-                let (a, b) = (canon[a as usize], canon[b as usize]);
-                at_edge
-                    .entry([a.min(b), a.max(b)])
-                    .or_default()
-                    .push(f as u32);
-            }
-        }
-    }
-    let mut contact_edges: Vec<([u32; 2], Vec<u32>)> = at_edge
-        .into_iter()
-        .filter(|(_, fs)| fs.len() > 2 && all_closed(&unique_shells(fs)))
-        .collect();
-    contact_edges.sort_unstable();
-    let mut touching_shell_edges = 0;
-    let mut edge_ends = contact_points.clone();
-    for ([a, b], fs) in &contact_edges {
-        match radial_pairs_at(mesh, fs, v[*a as usize], v[*b as usize]) {
-            Radial::Paired(_) => {
-                touching_shell_edges += 1;
-                edge_ends.extend([*a, *b]);
-            }
-            Radial::Coincident => {}
-            Radial::Unbalanced => {
-                problems.push(mp(
-                    SelfIntersection,
-                    Some(fs[0].max(fs[1])),
-                    None,
-                    None,
-                    Some(fs[0].min(fs[1])),
-                ));
-            }
-        }
-    }
-    sort_dedup(&mut edge_ends);
 
     let mut members: Vec<Vec<u32>> = vec![vec![]; shells.count];
     for f in valid() {
@@ -470,23 +729,35 @@ pub fn validate(mesh: &Mesh, tolerance: f64) -> Result<MeshReport> {
         }
     }
 
-    let boxes: Vec<Aabb> = (0..tris.len() as u32)
-        .map(|f| {
-            if degenerate[f as usize] {
-                Aabb::empty()
-            } else {
-                Aabb::from_points(&mesh.corners(f))
-            }
-        })
-        .collect();
-    let mut pairs = vec![];
-    Bvh::new(&boxes).self_pairs(|f, g| pairs.push((f, g)));
-    pairs.sort_unstable();
-    let found: Vec<Option<MeshProblem>> = pairs
-        .par_iter()
-        .map(|&(f, g)| pair_problem(mesh, f, g).map(|k| mp(k, Some(g), None, None, Some(f))))
-        .collect();
-    problems.extend(found.into_iter().flatten());
+    let boxes: Vec<Aabb> = if tris.len() >= 4096 {
+        (0..tris.len())
+            .into_par_iter()
+            .map(|f| {
+                if degenerate[f] {
+                    Aabb::empty()
+                } else {
+                    let [a, b, c] = tris[f];
+                    Aabb::from_triangle(v[a as usize], v[b as usize], v[c as usize])
+                }
+            })
+            .collect()
+    } else {
+        (0..tris.len())
+            .map(|f| {
+                if degenerate[f] {
+                    Aabb::empty()
+                } else {
+                    let [a, b, c] = tris[f];
+                    Aabb::from_triangle(v[a as usize], v[b as usize], v[c as usize])
+                }
+            })
+            .collect()
+    };
+    let bvh = Bvh::from_owned(boxes);
+    let found = bvh.par_self_pairs(|f, g| {
+        pair_problem(mesh, f, g, has_dup_coords).map(|k| mp(k, Some(g), None, None, Some(f)))
+    });
+    problems.extend(found);
 
     problems.sort_by_key(|p| (p.kind, p.face, p.vertex, p.other, p.edge));
     problems.dedup();
@@ -505,41 +776,91 @@ pub fn validate(mesh: &Mesh, tolerance: f64) -> Result<MeshReport> {
         coplanar_overlaps: count(CoplanarOverlap),
         unused_vertices: count(UnusedVertex),
         touching_shell_edges,
-        touching_shell_vertices: edge_ends.len(),
+        touching_shell_vertices,
         is_closed: degenerate.contains(&false)
             && count(BoundaryEdge) == 0
             && count(NonManifoldEdge) == 0,
     };
-    Ok(MeshReport { summary, problems })
+    Ok((MeshReport { summary, problems }, bvh))
 }
 
 /// The problem a pair of non-degenerate faces `f < g` forms, if any. Corners
 /// are shared when they have the same index or exactly equal coordinates.
-fn pair_problem(mesh: &Mesh, f: u32, g: u32) -> Option<MeshProblemKind> {
+fn pair_problem(mesh: &Mesh, f: u32, g: u32, has_dup_coords: bool) -> Option<MeshProblemKind> {
     let (a, b) = (mesh.corners(f), mesh.corners(g));
     let (ta, tb) = (mesh.triangles()[f as usize], mesh.triangles()[g as usize]);
-    let same = |i: usize, j: usize| ta[i] == tb[j] || key3(a[i]) == key3(b[j]);
-    let shared: Vec<(usize, usize)> = (0..3)
-        .flat_map(|i| (0..3).map(move |j| (i, j)))
-        .filter(|&(i, j)| same(i, j))
-        .collect();
-    let coplanar = b.iter().all(|&p| orient3d(a[0], a[1], a[2], p) == 0.0);
-    let k = coplanar.then(|| tri_tri(a, b));
-    if k == Some(TriTri::CoplanarOverlap) {
-        let same_corners = ta.iter().all(|i| tb.contains(i));
-        return (!same_corners).then_some(MeshProblemKind::CoplanarOverlap);
-    }
-    let hit = match shared[..] {
-        [] => k.unwrap_or_else(|| tri_tri(a, b)) != TriTri::Disjoint,
-        [(i, j)] => {
-            let opposite = |t: [[f64; 3]; 3], c: usize| (t[(c + 1) % 3], t[(c + 2) % 3]);
-            let (p, q) = opposite(a, i);
-            let (r, s) = opposite(b, j);
-            seg_tri(p, q, b).0 != SegTri::Miss || seg_tri(r, s, a).0 != SegTri::Miss
+    let mut shared = [(0usize, 0usize); 3];
+    let mut n_shared = 0usize;
+    let mut b_shared = [false; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            if ta[i] == tb[j] || (has_dup_coords && key3(a[i]) == key3(b[j])) {
+                if n_shared < 3 {
+                    shared[n_shared] = (i, j);
+                }
+                n_shared += 1;
+                b_shared[j] = true;
+            }
         }
-        _ => false,
-    };
-    hit.then_some(MeshProblemKind::SelfIntersection)
+    }
+
+    match n_shared {
+        0 => {
+            let sb = [
+                side_of_plane(b[0], a[0], a[1], a[2]),
+                side_of_plane(b[1], a[0], a[1], a[2]),
+                side_of_plane(b[2], a[0], a[1], a[2]),
+            ];
+            if sb[0] != Sign::Zero && sb[1] == sb[0] && sb[2] == sb[0] {
+                return None;
+            }
+            match tri_tri_with_signs(a, b, sb) {
+                TriTri::Disjoint => None,
+                TriTri::CoplanarOverlap => Some(MeshProblemKind::CoplanarOverlap),
+                TriTri::Touch | TriTri::Cross => Some(MeshProblemKind::SelfIntersection),
+            }
+        }
+        1 => {
+            let (i, j) = shared[0];
+            let j1 = (j + 1) % 3;
+            let j2 = (j + 2) % 3;
+            let s1 = side_of_plane(b[j1], a[0], a[1], a[2]);
+            let s2 = side_of_plane(b[j2], a[0], a[1], a[2]);
+            if s1 != Sign::Zero && s1 == s2 {
+                // `b` only meets `plane(a)` at the shared vertex `a[i]`, so neither
+                // opposite edge can meet the other triangle.
+                return None;
+            }
+            if s1 == Sign::Zero && s2 == Sign::Zero {
+                let sb = [Sign::Zero; 3];
+                if tri_tri_with_signs(a, b, sb) == TriTri::CoplanarOverlap {
+                    return Some(MeshProblemKind::CoplanarOverlap);
+                }
+            }
+            let (p, q) = (a[(i + 1) % 3], a[(i + 2) % 3]);
+            let (r, s) = (b[j1], b[j2]);
+            (seg_tri(p, q, b).0 != SegTri::Miss || seg_tri(r, s, a).0 != SegTri::Miss)
+                .then_some(MeshProblemKind::SelfIntersection)
+        }
+        2 => {
+            let j_other = if !b_shared[0] {
+                0
+            } else if !b_shared[1] {
+                1
+            } else {
+                2
+            };
+            if side_of_plane(b[j_other], a[0], a[1], a[2]) != Sign::Zero {
+                return None;
+            }
+            (tri_tri_with_signs(a, b, [Sign::Zero; 3]) == TriTri::CoplanarOverlap)
+                .then_some(MeshProblemKind::CoplanarOverlap)
+        }
+        _ => {
+            let same_corners = ta.iter().all(|i| tb.contains(i));
+            (!same_corners).then_some(MeshProblemKind::CoplanarOverlap)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -942,7 +1263,7 @@ mod tests {
             .flat_map(|i| (0..3).map(move |j| (i, j)))
             .filter(|&(i, j)| same(i, j))
             .collect();
-        let k = tri_tri(a, b);
+        let k = crate::intersect::tri_tri(a, b);
         if k == TriTri::CoplanarOverlap {
             return (!ta.iter().all(|i| tb.contains(i)))
                 .then_some(MeshProblemKind::CoplanarOverlap);
@@ -974,7 +1295,7 @@ mod tests {
             if degenerate_mask(&m).contains(&true) {
                 continue;
             }
-            let got = pair_problem(&m, 0, 1);
+            let got = pair_problem(&m, 0, 1, true);
             assert_eq!(got, pair_problem_always_tri_tri(&m, 0, 1), "{:?}", m);
             *kinds.entry(got).or_insert(0) += 1;
         }

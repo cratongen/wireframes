@@ -44,50 +44,105 @@ pub struct EdgeMap {
     pub vertex_faces: Vec<u32>,
 }
 
-fn csr(n: usize, pairs: &mut [(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    pairs.sort_unstable();
-    let mut offsets = vec![0u32; n + 1];
-    for &(k, _) in pairs.iter() {
-        offsets[k as usize + 1] += 1;
-    }
-    for i in 0..n {
-        offsets[i + 1] += offsets[i];
-    }
-    (offsets, pairs.iter().map(|&(_, v)| v).collect())
-}
-
 impl EdgeMap {
     /// `skip` marks faces to leave out, such as degenerate ones.
     pub fn new(mesh: &Mesh, skip: Option<&[bool]>) -> EdgeMap {
         let tris = mesh.triangles();
-        let used = |f: usize| skip.is_none_or(|s| !s[f]);
-        let mut keyed: Vec<([u32; 2], u32, u8)> = vec![];
-        let mut vpairs: Vec<(u32, u32)> = vec![];
-        for (f, t) in tris.iter().enumerate().filter(|(f, _)| used(*f)) {
-            for e in 0..3 {
-                let (a, b) = (t[e], t[(e + 1) % 3]);
-                keyed.push(([a.min(b), a.max(b)], f as u32, e as u8));
-                if !t[..e].contains(&a) {
-                    vpairs.push((a, f as u32));
+        let nv = mesh.n_vertices();
+        let nf = tris.len();
+        let active_faces = match skip {
+            None => nf,
+            Some(s) => s.iter().filter(|&&b| !b).count(),
+        };
+
+        let mut keyed: Vec<(u64, u64)> = Vec::with_capacity(active_faces * 3);
+        let mut vertex_face_offsets = vec![0u32; nv + 1];
+        for (f, t) in tris.iter().enumerate() {
+            if skip.is_some_and(|s| s[f]) {
+                continue;
+            }
+            let f_hi = (f as u64) << 2;
+            let [v0, v1, v2] = *t;
+            let e0 = ((v0.min(v1) as u64) << 32) | (v0.max(v1) as u64);
+            let e1 = ((v1.min(v2) as u64) << 32) | (v1.max(v2) as u64);
+            let e2 = ((v2.min(v0) as u64) << 32) | (v2.max(v0) as u64);
+            keyed.push((e0, f_hi));
+            keyed.push((e1, f_hi | 1));
+            keyed.push((e2, f_hi | 2));
+            vertex_face_offsets[v0 as usize + 1] += 1;
+            if v1 != v0 {
+                vertex_face_offsets[v1 as usize + 1] += 1;
+            }
+            if v2 != v0 && v2 != v1 {
+                vertex_face_offsets[v2 as usize + 1] += 1;
+            }
+        }
+
+        if keyed.len() >= 16384 {
+            keyed.par_sort_unstable();
+        } else {
+            keyed.sort_unstable();
+        }
+
+        let est_edges = active_faces * 3 / 2 + 16;
+        let mut edges: Vec<[u32; 2]> = Vec::with_capacity(est_edges);
+        let mut face_edges = vec![[u32::MAX; 3]; nf];
+        let mut edge_face_offsets: Vec<u32> = Vec::with_capacity(est_edges + 1);
+        edge_face_offsets.push(0);
+        let mut edge_faces: Vec<u32> = Vec::with_capacity(keyed.len());
+
+        let mut prev_key = u64::MAX;
+        let mut cur_id = 0u32;
+        let mut last_f = u32::MAX;
+        for (key, fe) in keyed {
+            let f = (fe >> 2) as u32;
+            let e = (fe & 3) as usize;
+            if key != prev_key {
+                if prev_key != u64::MAX {
+                    edge_face_offsets.push(edge_faces.len() as u32);
                 }
+                cur_id = edges.len() as u32;
+                edges.push([(key >> 32) as u32, key as u32]);
+                prev_key = key;
+                last_f = u32::MAX;
+            }
+            face_edges[f as usize][e] = cur_id;
+            if f != last_f {
+                edge_faces.push(f);
+                last_f = f;
             }
         }
-        keyed.sort_unstable();
-        let mut edges: Vec<[u32; 2]> = vec![];
-        let mut face_edges = vec![[u32::MAX; 3]; tris.len()];
-        let mut pairs = vec![];
-        for (key, f, e) in keyed {
-            if edges.last() != Some(&key) {
-                edges.push(key);
+        if !edges.is_empty() {
+            edge_face_offsets.push(edge_faces.len() as u32);
+        }
+
+        for i in 0..nv {
+            vertex_face_offsets[i + 1] += vertex_face_offsets[i];
+        }
+        let total_vf = vertex_face_offsets[nv] as usize;
+        let mut vertex_faces = vec![0u32; total_vf];
+        let mut cursor = vertex_face_offsets[..nv].to_vec();
+        for (f, t) in tris.iter().enumerate() {
+            if skip.is_some_and(|s| s[f]) {
+                continue;
             }
-            let id = edges.len() as u32 - 1;
-            face_edges[f as usize][e as usize] = id;
-            if pairs.last() != Some(&(id, f)) {
-                pairs.push((id, f));
+            let fu = f as u32;
+            let [v0, v1, v2] = *t;
+            let p0 = cursor[v0 as usize] as usize;
+            vertex_faces[p0] = fu;
+            cursor[v0 as usize] += 1;
+            if v1 != v0 {
+                let p1 = cursor[v1 as usize] as usize;
+                vertex_faces[p1] = fu;
+                cursor[v1 as usize] += 1;
+            }
+            if v2 != v0 && v2 != v1 {
+                let p2 = cursor[v2 as usize] as usize;
+                vertex_faces[p2] = fu;
+                cursor[v2 as usize] += 1;
             }
         }
-        let (edge_face_offsets, edge_faces) = csr(edges.len(), &mut pairs);
-        let (vertex_face_offsets, vertex_faces) = csr(mesh.n_vertices(), &mut vpairs);
+
         EdgeMap {
             edges,
             face_edges,
@@ -201,27 +256,40 @@ impl HalfEdges {
     pub fn new(mesh: &Mesh) -> Result<HalfEdges> {
         let map = EdgeMap::new(mesh, None);
         let mut twin = vec![u32::MAX; 3 * mesh.n_faces()];
-        let mut halves: Vec<Vec<u32>> = vec![vec![]; map.edges.len()];
+        let mut first_half = vec![u32::MAX; map.edges.len()];
+        let mut has_overflow = false;
         for (f, ids) in map.face_edges.iter().enumerate() {
+            let base = 3 * f as u32;
             for e in 0..3 {
-                halves[ids[e] as usize].push(3 * f as u32 + e as u32);
+                let id = ids[e] as usize;
+                let h = base + e as u32;
+                let prev = first_half[id];
+                if prev == u32::MAX {
+                    first_half[id] = h;
+                } else if twin[prev as usize] == u32::MAX {
+                    twin[prev as usize] = h;
+                    twin[h as usize] = prev;
+                } else {
+                    has_overflow = true;
+                }
             }
         }
-        for (id, h) in halves.iter().enumerate() {
-            match h[..] {
-                [_] => {}
-                [a, b] => {
-                    twin[a as usize] = b;
-                    twin[b as usize] = a;
-                }
-                _ => {
-                    let [u, v] = map.edges[id];
-                    return Err(Error::invalid(format!(
-                        "edge {u}-{v} has {} half-edges; half-edges need at most 2",
-                        h.len()
-                    )));
+        if has_overflow {
+            let mut counts = vec![0u32; map.edges.len()];
+            for ids in &map.face_edges {
+                for &id in ids {
+                    counts[id as usize] += 1;
                 }
             }
+            let (id, &cnt) = counts
+                .iter()
+                .enumerate()
+                .find(|&(_, &c)| c > 2)
+                .expect("overflow detected");
+            let [u, v] = map.edges[id];
+            return Err(Error::invalid(format!(
+                "edge {u}-{v} has {cnt} half-edges; half-edges need at most 2"
+            )));
         }
         Ok(HalfEdges { twin })
     }
@@ -417,16 +485,24 @@ impl Shells {
             }
         }
         let mut of = vec![u32::MAX; n];
-        let mut label: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut root_label = vec![u32::MAX; n];
+        let mut count = 0u32;
         for f in 0..n {
             if edges.face_edges[f][0] != u32::MAX {
-                let next = label.len() as u32;
-                of[f] = *label.entry(uf.find(f as u32)).or_insert(next);
+                let r = uf.find(f as u32) as usize;
+                let lbl = root_label[r];
+                if lbl == u32::MAX {
+                    root_label[r] = count;
+                    of[f] = count;
+                    count += 1;
+                } else {
+                    of[f] = lbl;
+                }
             }
         }
         Shells {
             of,
-            count: label.len(),
+            count: count as usize,
             non_manifold,
             contacts,
             paired,
@@ -454,10 +530,33 @@ impl Shells {
         closed
     }
 
+    /// Zero-allocation iterator over face pairs joined across edge `id`.
+    #[inline]
+    pub fn for_each_link(&self, edges: &EdgeMap, id: u32, mut f: impl FnMut([u32; 2])) {
+        if !self.paired.is_empty()
+            && let Some(p) = self.paired.get(&id)
+        {
+            for &pair in p {
+                f(pair);
+            }
+            return;
+        }
+        let fs = edges.faces_of_edge(id);
+        if fs.len() == 2 {
+            f([fs[0], fs[1]]);
+        } else if fs.len() > 2 {
+            for &g in &fs[1..] {
+                f([fs[0], g]);
+            }
+        }
+    }
+
     /// Face pairs joined across edge `id`: both faces of a two-face edge, the
     /// radial pairs of a contact, and every face with the first otherwise.
     pub fn links(&self, edges: &EdgeMap, id: u32) -> Vec<[u32; 2]> {
-        if let Some(p) = self.paired.get(&id) {
+        if !self.paired.is_empty()
+            && let Some(p) = self.paired.get(&id)
+        {
             return p.clone();
         }
         let fs = edges.faces_of_edge(id);
@@ -481,6 +580,39 @@ pub fn perturbed_orient(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> Sign {
     }
 }
 
+#[inline]
+fn tri_aabb_contains(c: [[f64; 3]; 3], p: [f64; 3]) -> bool {
+    let min_x = c[0][0].min(c[1][0]).min(c[2][0]);
+    let max_x = c[0][0].max(c[1][0]).max(c[2][0]);
+    if p[0] < min_x || p[0] > max_x {
+        return false;
+    }
+    let min_y = c[0][1].min(c[1][1]).min(c[2][1]);
+    let max_y = c[0][1].max(c[1][1]).max(c[2][1]);
+    if p[1] < min_y || p[1] > max_y {
+        return false;
+    }
+    let min_z = c[0][2].min(c[1][2]).min(c[2][2]);
+    let max_z = c[0][2].max(c[1][2]).max(c[2][2]);
+    p[2] >= min_z && p[2] <= max_z
+}
+
+#[inline]
+fn tri_aabb_hits_pos_z(c: [[f64; 3]; 3], p: [f64; 3]) -> bool {
+    let min_x = c[0][0].min(c[1][0]).min(c[2][0]);
+    let max_x = c[0][0].max(c[1][0]).max(c[2][0]);
+    if p[0] < min_x || p[0] > max_x {
+        return false;
+    }
+    let min_y = c[0][1].min(c[1][1]).min(c[2][1]);
+    let max_y = c[0][1].max(c[1][1]).max(c[2][1]);
+    if p[1] < min_y || p[1] > max_y {
+        return false;
+    }
+    let max_z = c[0][2].max(c[1][2]).max(c[2][2]);
+    p[2] <= max_z
+}
+
 /// Exact location of `p` against the closed triangle set `faces`: -1 inside,
 /// 0 on a face, 1 outside. Counts crossings of the ray `+z` from `p` with
 /// symbolic perturbation of `p` in plan; meaningful when `faces` bound a closed
@@ -489,11 +621,19 @@ pub fn locate_point(vertices: &[[f64; 3]], faces: &[[u32; 3]], p: [f64; 3]) -> i
     let corners = |t: &[u32; 3]| t.map(|i| vertices[i as usize]);
     if faces.iter().any(|t| {
         let c = corners(t);
-        !crate::predicates::collinear3(c[0], c[1], c[2]) && point_in_triangle(p, c)
+        tri_aabb_contains(c, p)
+            && !crate::predicates::collinear3(c[0], c[1], c[2])
+            && point_in_triangle(p, c)
     }) {
         return 0;
     }
-    let crossings = faces.iter().filter(|t| ray_crosses(corners(t), p)).count();
+    let crossings = faces
+        .iter()
+        .filter(|t| {
+            let c = corners(t);
+            tri_aabb_hits_pos_z(c, p) && ray_crosses(c, p)
+        })
+        .count();
     if crossings % 2 == 1 { -1 } else { 1 }
 }
 
@@ -515,12 +655,51 @@ pub fn ray_crosses(c: [[f64; 3]; 3], p: [f64; 3]) -> bool {
 /// [`ray_crosses`] for the exact homogeneous point `x / w` with `w > 0`, using
 /// the same plan perturbation. The point must not lie on the closed face.
 pub fn ray_crosses_h(c: [[f64; 3]; 3], x: &V3, w: &Expansion) -> bool {
+    let iw = w.interval();
+    let ix = [x[0].interval(), x[1].interval(), x[2].interval()];
+    let iv_ok = iw.lo > 0.0 && iw.hi.is_finite();
+    if iv_ok {
+        let min_x = c[0][0].min(c[1][0]).min(c[2][0]);
+        let max_x = c[0][0].max(c[1][0]).max(c[2][0]);
+        if ix[0].sub(iw.mul(exact::Iv::exact(min_x))).hi < 0.0
+            || ix[0].sub(iw.mul(exact::Iv::exact(max_x))).lo > 0.0
+        {
+            return false;
+        }
+        let min_y = c[0][1].min(c[1][1]).min(c[2][1]);
+        let max_y = c[0][1].max(c[1][1]).max(c[2][1]);
+        if ix[1].sub(iw.mul(exact::Iv::exact(min_y))).hi < 0.0
+            || ix[1].sub(iw.mul(exact::Iv::exact(max_y))).lo > 0.0
+        {
+            return false;
+        }
+        let max_z = c[0][2].max(c[1][2]).max(c[2][2]);
+        if ix[2].sub(iw.mul(exact::Iv::exact(max_z))).lo > 0.0 {
+            return false;
+        }
+    }
+
     let plan = c.map(|v| [v[0], v[1]]);
     let s = Sign::of(orient2d(plan[0], plan[1], plan[2]));
     if s == Sign::Zero {
         return false;
     }
     let side = |a: [f64; 2], b: [f64; 2]| {
+        if iv_ok {
+            let o_iv = exact::Iv::exact(b[0])
+                .sub(exact::Iv::exact(a[0]))
+                .mul(ix[1].sub(iw.mul(exact::Iv::exact(a[1]))))
+                .sub(
+                    exact::Iv::exact(b[1])
+                        .sub(exact::Iv::exact(a[1]))
+                        .mul(ix[0].sub(iw.mul(exact::Iv::exact(a[0])))),
+                );
+            if let Some(t) = o_iv.sign()
+                && t != Sign::Zero
+            {
+                return t;
+            }
+        }
         let o = Expansion::diff_f64(b[0], a[0])
             .product(&x[1].diff(&w.scale(a[1])))
             .diff(&Expansion::diff_f64(b[1], a[1]).product(&x[0].diff(&w.scale(a[0]))));
@@ -531,6 +710,14 @@ pub fn ray_crosses_h(c: [[f64; 3]; 3], x: &V3, w: &Expansion) -> bool {
     };
     if (0..3).any(|i| side(plan[i], plan[(i + 1) % 3]) != s) {
         return false;
+    }
+    if iv_ok {
+        let below_iv = [0, 1, 2].map(|k| iw.mul(exact::Iv::exact(c[0][k])).sub(ix[k]));
+        if let Some(ps) = exact::iv_dot(exact::iv_normal(c[0], c[1], c[2]), below_iv).sign()
+            && ps != Sign::Zero
+        {
+            return ps == s;
+        }
     }
     let below = [0, 1, 2].map(|k| w.scale(c[0][k]).diff(&x[k]));
     exact::dot(&exact::normal(c[0], c[1], c[2]), &below).sign() == s

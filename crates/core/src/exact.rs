@@ -188,6 +188,11 @@ impl Wide {
     }
 }
 
+/// Inline capacity of [`Expansion`] before spilling to heap.
+const INLINE_CAP: usize = 16;
+/// Stack scratch capacity for `compress`, `grow`, `sum`, `scale`.
+const SCRATCH_CAP: usize = 64;
+
 /// An exact real number: a sum of nonoverlapping `f64` components in
 /// increasing magnitude with zeros removed, or, once those would underflow or
 /// overflow, a signed integer times a power of two.
@@ -196,7 +201,8 @@ pub struct Expansion(Repr);
 
 #[derive(Clone, Debug)]
 enum Repr {
-    Fast(Vec<f64>),
+    Fast { len: u16, buf: [f64; INLINE_CAP] },
+    Heap(Vec<f64>),
     Wide(Wide),
 }
 
@@ -212,12 +218,24 @@ impl PartialEq for Expansion {
     }
 }
 
-fn compress(mut e: Vec<f64>) -> Vec<f64> {
+/// Compresses `e` in-place, returning the new length.
+fn compress_in_place(e: &mut [f64]) -> usize {
     let m = e.len();
     if m < 2 {
-        return e;
+        return m;
     }
-    let mut g = vec![0.0; m];
+    if m <= SCRATCH_CAP {
+        let mut g = [0.0f64; SCRATCH_CAP];
+        compress_with_scratch(e, &mut g[..m])
+    } else {
+        let mut g = vec![0.0f64; m];
+        compress_with_scratch(e, &mut g)
+    }
+}
+
+#[inline]
+fn compress_with_scratch(e: &mut [f64], g: &mut [f64]) -> usize {
+    let m = e.len();
     let mut bottom = m - 1;
     let mut q = e[m - 1];
     for i in (0..m - 1).rev() {
@@ -231,21 +249,44 @@ fn compress(mut e: Vec<f64>) -> Vec<f64> {
         }
     }
     g[bottom] = q;
-    e.clear();
+    let mut w = 0usize;
     let mut q = g[bottom];
     for &c in &g[bottom + 1..] {
         let (s, t) = fast_two_sum(c, q);
         if t != 0.0 {
-            e.push(t);
+            e[w] = t;
+            w += 1;
         }
         q = s;
     }
     if q != 0.0 {
-        e.push(q);
+        e[w] = q;
+        w += 1;
     }
-    e
+    w
 }
 
+/// Shewchuk `grow_expansion` in-place on `buf[..len]` (requires `buf.len() > len`).
+#[inline]
+fn grow_in_place(buf: &mut [f64], len: usize, b: f64) -> usize {
+    let mut q = b;
+    let mut w = 0usize;
+    for r in 0..len {
+        let (s, h) = two_sum(q, buf[r]);
+        if h != 0.0 {
+            buf[w] = h;
+            w += 1;
+        }
+        q = s;
+    }
+    if q != 0.0 {
+        buf[w] = q;
+        w += 1;
+    }
+    w
+}
+
+#[inline]
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let x = a + b;
     let bv = x - a;
@@ -253,6 +294,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (x, (a - av) + (b - bv))
 }
 
+#[inline]
 fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
     let x = a + b;
     (x, b - (x - a))
@@ -260,6 +302,7 @@ fn fast_two_sum(a: f64, b: f64) -> (f64, f64) {
 
 /// A NaN error term marks a product too small for an exact error term; the
 /// caller then redoes the operation in [`Wide`].
+#[inline]
 fn two_product(a: f64, b: f64) -> (f64, f64) {
     let x = a * b;
     if x.abs() < TINY && a != 0.0 && b != 0.0 {
@@ -269,46 +312,102 @@ fn two_product(a: f64, b: f64) -> (f64, f64) {
 }
 
 impl Expansion {
-    fn checked(v: Vec<f64>, slow: impl FnOnce() -> Wide) -> Self {
-        if v.iter().all(|c| c.is_finite()) {
-            Expansion(Repr::Fast(v))
+    #[inline]
+    fn from_slice_checked(v: &[f64], slow: impl FnOnce() -> Wide) -> Self {
+        if !v.iter().all(|c| c.is_finite()) {
+            return Expansion(Repr::Wide(slow()));
+        }
+        if v.len() <= INLINE_CAP {
+            let mut buf = [0.0f64; INLINE_CAP];
+            buf[..v.len()].copy_from_slice(v);
+            Expansion(Repr::Fast {
+                len: v.len() as u16,
+                buf,
+            })
         } else {
-            Expansion(Repr::Wide(slow()))
+            Expansion(Repr::Heap(v.to_vec()))
+        }
+    }
+
+    #[inline]
+    fn from_vec_checked(v: Vec<f64>, slow: impl FnOnce() -> Wide) -> Self {
+        if !v.iter().all(|c| c.is_finite()) {
+            return Expansion(Repr::Wide(slow()));
+        }
+        if v.len() <= INLINE_CAP {
+            let mut buf = [0.0f64; INLINE_CAP];
+            buf[..v.len()].copy_from_slice(&v);
+            Expansion(Repr::Fast {
+                len: v.len() as u16,
+                buf,
+            })
+        } else {
+            Expansion(Repr::Heap(v))
         }
     }
 
     fn wide(&self) -> Wide {
         match &self.0 {
-            Repr::Fast(v) => v
+            Repr::Fast { len, buf } => buf[..*len as usize]
+                .iter()
+                .fold(Wide::default(), |acc, &c| acc.add(&Wide::of(c))),
+            Repr::Heap(v) => v
                 .iter()
                 .fold(Wide::default(), |acc, &c| acc.add(&Wide::of(c))),
             Repr::Wide(w) => w.clone(),
         }
     }
 
+    #[inline]
     pub fn zero() -> Self {
-        Expansion(Repr::Fast(vec![]))
+        Expansion(Repr::Fast {
+            len: 0,
+            buf: [0.0; INLINE_CAP],
+        })
     }
 
     /// `x` must be finite.
+    #[inline]
     pub fn from_f64(x: f64) -> Self {
         debug_assert!(x.is_finite());
-        Expansion(Repr::Fast(if x == 0.0 { vec![] } else { vec![x] }))
+        let mut buf = [0.0; INLINE_CAP];
+        let len = if x == 0.0 {
+            0
+        } else {
+            buf[0] = x;
+            1
+        };
+        Expansion(Repr::Fast { len, buf })
     }
 
     /// `a - b` exactly.
+    #[inline]
     pub fn diff_f64(a: f64, b: f64) -> Self {
         let (x, y) = two_sum(a, -b);
-        Self::checked([y, x].into_iter().filter(|&c| c != 0.0).collect(), || {
-            Wide::of(a).add(&Wide::of(-b))
-        })
+        if x.is_finite() && y.is_finite() {
+            let mut buf = [0.0; INLINE_CAP];
+            let mut len = 0u16;
+            if y != 0.0 {
+                buf[len as usize] = y;
+                len += 1;
+            }
+            if x != 0.0 {
+                buf[len as usize] = x;
+                len += 1;
+            }
+            Expansion(Repr::Fast { len, buf })
+        } else {
+            Expansion(Repr::Wide(Wide::of(a).add(&Wide::of(-b))))
+        }
     }
 
     /// The floating-point components, or `None` for a value held as an
     /// integer times a power of two.
+    #[inline]
     pub fn components(&self) -> Option<&[f64]> {
         match &self.0 {
-            Repr::Fast(v) => Some(v),
+            Repr::Fast { len, buf } => Some(&buf[..*len as usize]),
+            Repr::Heap(v) => Some(v.as_slice()),
             Repr::Wide(_) => None,
         }
     }
@@ -320,91 +419,187 @@ impl Expansion {
         (w.neg, w.mag, w.exp)
     }
 
-    fn grow(mut e: Vec<f64>, b: f64) -> Vec<f64> {
-        let mut q = b;
-        let mut out = Vec::with_capacity(e.len() + 1);
-        for c in e.drain(..) {
-            let (s, h) = two_sum(q, c);
-            if h != 0.0 {
-                out.push(h);
+    fn sum_signed(&self, o: &Self, neg_o: bool) -> Self {
+        let (Some(a), Some(b)) = (self.components(), o.components()) else {
+            let ow = if neg_o { o.wide().neg() } else { o.wide() };
+            return Expansion(Repr::Wide(self.wide().add(&ow)));
+        };
+        if b.is_empty() {
+            return self.clone();
+        }
+        if a.is_empty() {
+            return if neg_o { o.neg() } else { o.clone() };
+        }
+        let max_len = a.len() + b.len();
+        let (big, small, neg_big, neg_small) = if a.len() >= b.len() {
+            (a, b, false, neg_o)
+        } else {
+            (b, a, neg_o, false)
+        };
+        if max_len <= SCRATCH_CAP {
+            let mut scratch = [0.0f64; SCRATCH_CAP];
+            let mut len = big.len();
+            if neg_big {
+                for i in 0..len {
+                    scratch[i] = -big[i];
+                }
+            } else {
+                scratch[..len].copy_from_slice(big);
             }
-            q = s;
+            for &c in small {
+                let c = if neg_small { -c } else { c };
+                len = grow_in_place(&mut scratch, len, c);
+            }
+            let len = compress_in_place(&mut scratch[..len]);
+            Self::from_slice_checked(&scratch[..len], || {
+                let ow = if neg_o { o.wide().neg() } else { o.wide() };
+                self.wide().add(&ow)
+            })
+        } else {
+            let mut scratch = vec![0.0f64; max_len];
+            let mut len = big.len();
+            if neg_big {
+                for i in 0..len {
+                    scratch[i] = -big[i];
+                }
+            } else {
+                scratch[..len].copy_from_slice(big);
+            }
+            for &c in small {
+                let c = if neg_small { -c } else { c };
+                len = grow_in_place(&mut scratch, len, c);
+            }
+            let len = compress_in_place(&mut scratch[..len]);
+            scratch.truncate(len);
+            Self::from_vec_checked(scratch, || {
+                let ow = if neg_o { o.wide().neg() } else { o.wide() };
+                self.wide().add(&ow)
+            })
         }
-        if q != 0.0 {
-            out.push(q);
-        }
-        out
     }
 
     pub fn sum(&self, o: &Self) -> Self {
-        let (Repr::Fast(a), Repr::Fast(b)) = (&self.0, &o.0) else {
-            return Expansion(Repr::Wide(self.wide().add(&o.wide())));
-        };
-        let (big, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-        let mut e = big.clone();
-        for &c in small {
-            e = Self::grow(e, c);
-        }
-        Self::checked(compress(e), || self.wide().add(&o.wide()))
+        self.sum_signed(o, false)
     }
 
     pub fn neg(&self) -> Self {
         Expansion(match &self.0 {
-            Repr::Fast(v) => Repr::Fast(v.iter().map(|c| -c).collect()),
+            Repr::Fast { len, buf } => {
+                let mut out = [0.0; INLINE_CAP];
+                for i in 0..*len as usize {
+                    out[i] = -buf[i];
+                }
+                Repr::Fast {
+                    len: *len,
+                    buf: out,
+                }
+            }
+            Repr::Heap(v) => Repr::Heap(v.iter().map(|c| -c).collect()),
             Repr::Wide(w) => Repr::Wide(w.neg()),
         })
     }
 
     pub fn diff(&self, o: &Self) -> Self {
-        self.sum(&o.neg())
+        self.sum_signed(o, true)
     }
 
     /// `b` must be finite.
     pub fn scale(&self, b: f64) -> Self {
-        let v = match &self.0 {
-            Repr::Wide(w) => return Expansion(Repr::Wide(w.mul(&Wide::of(b)))),
-            Repr::Fast(v) => v,
+        let Some(v) = self.components() else {
+            return Expansion(Repr::Wide(self.wide().mul(&Wide::of(b))));
         };
         if b == 0.0 || v.is_empty() {
             return Expansion::zero();
         }
-        let mut out = Vec::with_capacity(2 * v.len());
-        let mut push = |x: f64| {
-            if x != 0.0 {
-                out.push(x);
+        let cap = 2 * v.len();
+        if cap <= SCRATCH_CAP {
+            let mut out = [0.0f64; SCRATCH_CAP];
+            let mut w = 0usize;
+            let (mut q, h) = two_product(v[0], b);
+            if h != 0.0 {
+                out[w] = h;
+                w += 1;
             }
-        };
-        let (mut q, h) = two_product(v[0], b);
-        push(h);
-        for &c in &v[1..] {
-            let (t1, t0) = two_product(c, b);
-            let (s, h) = two_sum(q, t0);
+            for &c in &v[1..] {
+                let (t1, t0) = two_product(c, b);
+                let (s, h) = two_sum(q, t0);
+                if h != 0.0 {
+                    out[w] = h;
+                    w += 1;
+                }
+                let (s2, h) = fast_two_sum(t1, s);
+                if h != 0.0 {
+                    out[w] = h;
+                    w += 1;
+                }
+                q = s2;
+            }
+            if q != 0.0 {
+                out[w] = q;
+                w += 1;
+            }
+            let w = compress_in_place(&mut out[..w]);
+            Self::from_slice_checked(&out[..w], || self.wide().mul(&Wide::of(b)))
+        } else {
+            let mut out = Vec::with_capacity(cap);
+            let mut push = |x: f64| {
+                if x != 0.0 {
+                    out.push(x);
+                }
+            };
+            let (mut q, h) = two_product(v[0], b);
             push(h);
-            let (s2, h) = fast_two_sum(t1, s);
-            push(h);
-            q = s2;
+            for &c in &v[1..] {
+                let (t1, t0) = two_product(c, b);
+                let (s, h) = two_sum(q, t0);
+                push(h);
+                let (s2, h) = fast_two_sum(t1, s);
+                push(h);
+                q = s2;
+            }
+            push(q);
+            let w = compress_in_place(&mut out);
+            out.truncate(w);
+            Self::from_vec_checked(out, || self.wide().mul(&Wide::of(b)))
         }
-        push(q);
-        Self::checked(compress(out), || self.wide().mul(&Wide::of(b)))
     }
 
     pub fn product(&self, o: &Self) -> Self {
-        let (Repr::Fast(a), Repr::Fast(b)) = (&self.0, &o.0) else {
+        let (Some(a), Some(b)) = (self.components(), o.components()) else {
             return Expansion(Repr::Wide(self.wide().mul(&o.wide())));
         };
+        if a.is_empty() || b.is_empty() {
+            return Expansion::zero();
+        }
+        if b.len() == 1 {
+            return self.scale(b[0]);
+        }
+        if a.len() == 1 {
+            return o.scale(a[0]);
+        }
         let (big, small) = if a.len() >= b.len() {
             (self, b)
         } else {
             (o, a)
         };
-        small
-            .iter()
-            .fold(Expansion::zero(), |acc, &c| acc.sum(&big.scale(c)))
+        let mut acc = big.scale(small[0]);
+        for &c in &small[1..] {
+            acc = acc.sum(&big.scale(c));
+        }
+        acc
     }
 
+    #[inline]
     pub fn sign(&self) -> Sign {
         match &self.0 {
-            Repr::Fast(v) => v.last().map_or(Sign::Zero, |&c| Sign::of(c)),
+            Repr::Fast { len, buf } => {
+                if *len == 0 {
+                    Sign::Zero
+                } else {
+                    Sign::of(buf[*len as usize - 1])
+                }
+            }
+            Repr::Heap(v) => v.last().map_or(Sign::Zero, |&c| Sign::of(c)),
             Repr::Wide(w) => w.sign(),
         }
     }
@@ -414,7 +609,8 @@ impl Expansion {
     /// `f64::MAX` gives `f64::MAX`.
     pub fn estimate(&self) -> f64 {
         match &self.0 {
-            Repr::Fast(v) => v.iter().fold(0.0, |a, b| a + b),
+            Repr::Fast { len, buf } => buf[..*len as usize].iter().fold(0.0, |a, &b| a + b),
+            Repr::Heap(v) => v.iter().fold(0.0, |a, &b| a + b),
             Repr::Wide(w) => {
                 let (m, e) = w.approx();
                 let x = ldexp(m, e);
@@ -428,11 +624,133 @@ impl Expansion {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn interval(&self) -> Iv {
+        let Some(v) = self.components() else {
+            return Iv::INVALID;
+        };
+        if v.is_empty() {
+            return Iv::exact(0.0);
+        }
+        let mut acc = Iv::exact(v[0]);
+        for &c in &v[1..] {
+            acc = acc.add(Iv::exact(c));
+        }
+        acc
+    }
+}
+
+/// Conservative outward-rounded `f64` interval `[lo, hi]`.
+/// When `lo.is_finite() && hi.is_finite()`, the exact real result is provably
+/// contained in `[lo, hi]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Iv {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+const IV_EPS: f64 = 2.0 * f64::EPSILON;
+
+#[inline]
+fn widen_lo(x: f64) -> f64 {
+    x - (x.abs() * IV_EPS + f64::MIN_POSITIVE)
+}
+
+#[inline]
+fn widen_hi(x: f64) -> f64 {
+    x + (x.abs() * IV_EPS + f64::MIN_POSITIVE)
+}
+
+impl Iv {
+    pub const INVALID: Iv = Iv {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+    };
+
+    #[inline]
+    pub fn exact(x: f64) -> Self {
+        Iv { lo: x, hi: x }
+    }
+
+    #[inline]
+    pub fn add(self, o: Self) -> Self {
+        Iv {
+            lo: widen_lo(self.lo + o.lo),
+            hi: widen_hi(self.hi + o.hi),
+        }
+    }
+
+    #[inline]
+    pub fn sub(self, o: Self) -> Self {
+        Iv {
+            lo: widen_lo(self.lo - o.hi),
+            hi: widen_hi(self.hi - o.lo),
+        }
+    }
+
+    #[inline]
+    pub fn mul(self, o: Self) -> Self {
+        let p1 = self.lo * o.lo;
+        let p2 = self.lo * o.hi;
+        let p3 = self.hi * o.lo;
+        let p4 = self.hi * o.hi;
+        if !(p1.is_finite() && p2.is_finite() && p3.is_finite() && p4.is_finite()) {
+            return Iv::INVALID;
+        }
+        let lo = p1.min(p2).min(p3).min(p4);
+        let hi = p1.max(p2).max(p3).max(p4);
+        Iv {
+            lo: widen_lo(lo),
+            hi: widen_hi(hi),
+        }
+    }
+
+    #[inline]
+    pub fn sign(self) -> Option<Sign> {
+        if self.lo > 0.0 && self.hi.is_finite() {
+            Some(Sign::Positive)
+        } else if self.hi < 0.0 && self.lo.is_finite() {
+            Some(Sign::Negative)
+        } else if self.lo == 0.0 && self.hi == 0.0 {
+            Some(Sign::Zero)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn iv_sub_f(a: [f64; 3], b: [f64; 3]) -> [Iv; 3] {
+    [
+        Iv::exact(a[0]).sub(Iv::exact(b[0])),
+        Iv::exact(a[1]).sub(Iv::exact(b[1])),
+        Iv::exact(a[2]).sub(Iv::exact(b[2])),
+    ]
+}
+
+#[inline]
+pub(crate) fn iv_cross(u: [Iv; 3], v: [Iv; 3]) -> [Iv; 3] {
+    [
+        u[1].mul(v[2]).sub(u[2].mul(v[1])),
+        u[2].mul(v[0]).sub(u[0].mul(v[2])),
+        u[0].mul(v[1]).sub(u[1].mul(v[0])),
+    ]
+}
+
+#[inline]
+pub(crate) fn iv_dot(u: [Iv; 3], v: [Iv; 3]) -> Iv {
+    u[0].mul(v[0]).add(u[1].mul(v[1])).add(u[2].mul(v[2]))
+}
+
+#[inline]
+pub(crate) fn iv_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [Iv; 3] {
+    iv_cross(iv_sub_f(b, a), iv_sub_f(c, a))
 }
 
 /// `n / d` within a few ulps for `d` nonzero, at any magnitude.
 pub fn quotient_estimate(n: &Expansion, d: &Expansion) -> f64 {
-    if let (Repr::Fast(_), Repr::Fast(_)) = (&n.0, &d.0) {
+    if n.components().is_some() && d.components().is_some() {
         let (a, b) = (n.estimate(), d.estimate());
         let q = a / b;
         if (a == 0.0 || a.is_normal()) && b.is_normal() && (q == 0.0 || q.is_normal()) {
@@ -541,6 +859,32 @@ pub enum ImplicitPoint {
 }
 
 impl ImplicitPoint {
+    fn interval_homogeneous(&self) -> ([Iv; 3], Iv) {
+        match self {
+            ImplicitPoint::Explicit(p) => (p.map(Iv::exact), Iv::exact(1.0)),
+            ImplicitPoint::Lpi { p, q, r, s, t } => {
+                let n = iv_normal(*r, *s, *t);
+                let d = iv_sub_f(*q, *p);
+                let w = iv_dot(n, d);
+                let lam = iv_dot(n, iv_sub_f(*r, *p));
+                let x = [0, 1, 2].map(|k| w.mul(Iv::exact(p[k])).add(d[k].mul(lam)));
+                (x, w)
+            }
+            ImplicitPoint::Tpi { planes } => {
+                let n = planes.map(|p| iv_normal(p[0], p[1], p[2]));
+                let d = [0, 1, 2].map(|i| iv_dot(n[i], planes[i][0].map(Iv::exact)));
+                let c = [0, 1, 2].map(|i| iv_cross(n[(i + 1) % 3], n[(i + 2) % 3]));
+                let w = iv_dot(n[0], c[0]);
+                let x = [0, 1, 2].map(|k| {
+                    d[0].mul(c[0][k])
+                        .add(d[1].mul(c[1][k]))
+                        .add(d[2].mul(c[2][k]))
+                });
+                (x, w)
+            }
+        }
+    }
+
     /// Homogeneous coordinates `(X, Y, Z, W)` with the point at `X / W`.
     pub fn homogeneous(&self) -> (V3, Expansion) {
         match self {
@@ -579,7 +923,14 @@ impl ImplicitPoint {
     pub fn is_valid(&self) -> bool {
         match self {
             ImplicitPoint::Explicit(_) => true,
-            _ => self.homogeneous().1.sign() != Sign::Zero,
+            _ => {
+                if let Some(s) = self.interval_homogeneous().1.sign()
+                    && s != Sign::Zero
+                {
+                    return true;
+                }
+                self.homogeneous().1.sign() != Sign::Zero
+            }
         }
     }
 
@@ -643,9 +994,39 @@ pub fn round_quotient(n: &Expansion, d: &Expansion) -> f64 {
     }
 }
 
+const LO300_BITS: u64 = (1023 - 300) << 52;
+const HI300_BITS: u64 = (1023 + 300) << 52;
+const RANGE300_BITS: u64 = HI300_BITS - LO300_BITS;
+
+#[inline]
+fn in_300_range(x: f64) -> bool {
+    let ax = x.to_bits() & 0x7fff_ffff_ffff_ffff;
+    (ax == 0) | (ax.wrapping_sub(LO300_BITS) <= RANGE300_BITS)
+}
+
+#[inline]
+fn point_in_300_range(p: [f64; 3]) -> bool {
+    in_300_range(p[0]) & in_300_range(p[1]) & in_300_range(p[2])
+}
+
 /// Same convention as [`crate::predicates::orient3d`] with `a` implicit:
 /// the sign of `det[a - d; b - d; c - d]`. `a` must be valid.
 pub fn orient3d_i(a: &ImplicitPoint, b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Sign {
+    if let ImplicitPoint::Explicit(p) = a {
+        return Sign::of(crate::predicates::orient3d(*p, b, c, d));
+    }
+    let (ix, iw) = a.interval_homogeneous();
+    if let Some(ws) = iw.sign()
+        && ws != Sign::Zero
+    {
+        let im = iv_cross(iv_sub_f(b, d), iv_sub_f(c, d));
+        let irel = [0, 1, 2].map(|k| ix[k].sub(iw.mul(Iv::exact(d[k]))));
+        if let Some(ds) = iv_dot(irel, im).sign()
+            && ds != Sign::Zero
+        {
+            return ds.times(ws);
+        }
+    }
     let (x, w) = a.homogeneous();
     let m = cross(&sub_f(b, d), &sub_f(c, d));
     let rel = [0, 1, 2].map(|k| x[k].diff(&w.scale(d[k])));
@@ -655,7 +1036,30 @@ pub fn orient3d_i(a: &ImplicitPoint, b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> S
 /// Counter-clockwise orientation of the three points projected by dropping axis
 /// `drop` (axes kept in cyclic order, see [`crate::predicates::kept_axes`]).
 pub fn orient2d_i(a: &ImplicitPoint, b: &ImplicitPoint, c: &ImplicitPoint, drop: usize) -> Sign {
+    if let (ImplicitPoint::Explicit(pa), ImplicitPoint::Explicit(pb), ImplicitPoint::Explicit(pc)) =
+        (a, b, c)
+    {
+        return Sign::of(crate::predicates::orient2d_axis(*pa, *pb, *pc, drop));
+    }
     let (i, j) = kept_axes(drop);
+    let (ipa, iwa) = a.interval_homogeneous();
+    let (ipb, iwb) = b.interval_homogeneous();
+    let (ipc, iwc) = c.interval_homogeneous();
+    if let (Some(sa), Some(sb), Some(sc)) = (iwa.sign(), iwb.sign(), iwc.sign())
+        && sa != Sign::Zero
+        && sb != Sign::Zero
+        && sc != Sign::Zero
+    {
+        let m1 = ipb[i].mul(iwc).sub(iwb.mul(ipc[i]));
+        let m2 = ipb[j].mul(iwc).sub(iwb.mul(ipc[j]));
+        let m3 = ipb[i].mul(ipc[j]).sub(ipb[j].mul(ipc[i]));
+        let det = ipa[i].mul(m2).sub(ipa[j].mul(m1)).add(iwa.mul(m3));
+        if let Some(ds) = det.sign()
+            && ds != Sign::Zero
+        {
+            return ds.times(sa).times(sb).times(sc);
+        }
+    }
     let [(pa, wa), (pb, wb), (pc, wc)] = [a, b, c].map(ImplicitPoint::homogeneous);
     let m1 = pb[i].product(&wc).diff(&wb.product(&pc[i]));
     let m2 = pb[j].product(&wc).diff(&wb.product(&pc[j]));
@@ -674,6 +1078,19 @@ pub fn orient2d_i(a: &ImplicitPoint, b: &ImplicitPoint, c: &ImplicitPoint, drop:
 pub fn cmp_axis(a: &ImplicitPoint, b: &ImplicitPoint, axis: usize) -> Ordering {
     if let (ImplicitPoint::Explicit(p), ImplicitPoint::Explicit(q)) = (a, b) {
         return p[axis].partial_cmp(&q[axis]).unwrap_or(Ordering::Equal);
+    }
+    let (ipa, iwa) = a.interval_homogeneous();
+    let (ipb, iwb) = b.interval_homogeneous();
+    if let (Some(sa), Some(sb)) = (iwa.sign(), iwb.sign())
+        && sa != Sign::Zero
+        && sb != Sign::Zero
+    {
+        let diff = ipa[axis].mul(iwb).sub(ipb[axis].mul(iwa));
+        if let Some(ds) = diff.sign()
+            && ds != Sign::Zero
+        {
+            return ds.times(sa).times(sb).to_ordering();
+        }
     }
     let (pa, wa) = a.homogeneous();
     let (pb, wb) = b.homogeneous();
@@ -699,7 +1116,21 @@ pub fn same_point(a: &ImplicitPoint, b: &ImplicitPoint) -> bool {
 }
 
 /// Exact sign of `(p - origin) . normal`.
+#[inline]
 pub fn plane_side(p: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> Sign {
+    if point_in_300_range(p) & point_in_300_range(origin) & point_in_300_range(normal) {
+        let t0 = (p[0] - origin[0]) * normal[0];
+        let t1 = (p[1] - origin[1]) * normal[1];
+        let t2 = (p[2] - origin[2]) * normal[2];
+        let abs_sum = (t0.abs() + t1.abs()) + t2.abs();
+        if abs_sum == 0.0 {
+            return Sign::Zero;
+        }
+        let s = (t0 + t1) + t2;
+        if s.abs() > (4.0 * f64::EPSILON) * abs_sum {
+            return Sign::of(s);
+        }
+    }
     dot_f(&sub_f(p, origin), normal).sign()
 }
 

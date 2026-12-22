@@ -27,4 +27,6 @@ pub use points::PointSet;
 pub use polylines::Polylines;
 pub use table::{Column, ColumnData, Table};
 pub use topology::{EdgeMap, HalfEdges};
-pub use validate::{MeshProblem, MeshProblemKind, MeshReport, MeshSummary, validate};
+pub use validate::{
+    MeshProblem, MeshProblemKind, MeshReport, MeshSummary, validate, validate_with_bvh,
+};

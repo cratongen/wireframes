@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use crate::{Aabb, Column, Error, MeshReport, Result, Table, tolerance, units};
 
 /// Triangle mesh: an open surface or a closed solid, with per-vertex and
@@ -165,9 +167,22 @@ impl Mesh {
     }
 
     pub fn face_aabbs(&self) -> Vec<Aabb> {
-        (0..self.triangles.len() as u32)
-            .map(|f| Aabb::from_points(&self.corners(f)))
-            .collect()
+        let verts = &self.vertices;
+        if self.triangles.len() >= 4096 {
+            self.triangles
+                .par_iter()
+                .map(|&[a, b, c]| {
+                    Aabb::from_triangle(verts[a as usize], verts[b as usize], verts[c as usize])
+                })
+                .collect()
+        } else {
+            self.triangles
+                .iter()
+                .map(|&[a, b, c]| {
+                    Aabb::from_triangle(verts[a as usize], verts[b as usize], verts[c as usize])
+                })
+                .collect()
+        }
     }
 
     /// The faces where `keep` is true with their attributes, and the vertices

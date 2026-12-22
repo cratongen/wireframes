@@ -6,6 +6,7 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    #[inline]
     pub fn empty() -> Aabb {
         Aabb {
             min: [f64::INFINITY; 3],
@@ -13,54 +14,132 @@ impl Aabb {
         }
     }
 
-    pub fn from_points(points: &[[f64; 3]]) -> Aabb {
-        points
-            .iter()
-            .fold(Aabb::empty(), |b, &p| b.union(&Aabb { min: p, max: p }))
-    }
-
-    pub fn union(&self, o: &Aabb) -> Aabb {
+    #[inline]
+    pub fn from_triangle(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Aabb {
         Aabb {
-            min: [0, 1, 2].map(|k| self.min[k].min(o.min[k])),
-            max: [0, 1, 2].map(|k| self.max[k].max(o.max[k])),
+            min: [
+                a[0].min(b[0]).min(c[0]),
+                a[1].min(b[1]).min(c[1]),
+                a[2].min(b[2]).min(c[2]),
+            ],
+            max: [
+                a[0].max(b[0]).max(c[0]),
+                a[1].max(b[1]).max(c[1]),
+                a[2].max(b[2]).max(c[2]),
+            ],
         }
     }
 
+    #[inline]
+    pub fn from_points(points: &[[f64; 3]]) -> Aabb {
+        let Some((&first, rest)) = points.split_first() else {
+            return Aabb::empty();
+        };
+        let mut min = first;
+        let mut max = first;
+        for &p in rest {
+            min[0] = min[0].min(p[0]);
+            min[1] = min[1].min(p[1]);
+            min[2] = min[2].min(p[2]);
+            max[0] = max[0].max(p[0]);
+            max[1] = max[1].max(p[1]);
+            max[2] = max[2].max(p[2]);
+        }
+        Aabb { min, max }
+    }
+
+    #[inline]
+    pub fn union(&self, o: &Aabb) -> Aabb {
+        Aabb {
+            min: [
+                self.min[0].min(o.min[0]),
+                self.min[1].min(o.min[1]),
+                self.min[2].min(o.min[2]),
+            ],
+            max: [
+                self.max[0].max(o.max[0]),
+                self.max[1].max(o.max[1]),
+                self.max[2].max(o.max[2]),
+            ],
+        }
+    }
+
+    #[inline]
     pub fn intersects(&self, o: &Aabb) -> bool {
-        (0..3).all(|k| self.min[k] <= o.max[k] && o.min[k] <= self.max[k])
+        self.min[0] <= o.max[0]
+            && o.min[0] <= self.max[0]
+            && self.min[1] <= o.max[1]
+            && o.min[1] <= self.max[1]
+            && self.min[2] <= o.max[2]
+            && o.min[2] <= self.max[2]
     }
 
+    #[inline]
     pub fn contains(&self, p: [f64; 3]) -> bool {
-        (0..3).all(|k| self.min[k] <= p[k] && p[k] <= self.max[k])
+        self.min[0] <= p[0]
+            && p[0] <= self.max[0]
+            && self.min[1] <= p[1]
+            && p[1] <= self.max[1]
+            && self.min[2] <= p[2]
+            && p[2] <= self.max[2]
     }
 
+    #[inline]
     pub fn contains_box(&self, inner: &Aabb) -> bool {
-        (0..3).all(|k| self.min[k] <= inner.min[k] && inner.max[k] <= self.max[k])
+        self.min[0] <= inner.min[0]
+            && inner.max[0] <= self.max[0]
+            && self.min[1] <= inner.min[1]
+            && inner.max[1] <= self.max[1]
+            && self.min[2] <= inner.min[2]
+            && inner.max[2] <= self.max[2]
     }
 
+    #[inline]
     pub fn center(&self) -> [f64; 3] {
-        [0, 1, 2].map(|k| 0.5 * self.min[k] + 0.5 * self.max[k])
+        [
+            0.5 * self.min[0] + 0.5 * self.max[0],
+            0.5 * self.min[1] + 0.5 * self.max[1],
+            0.5 * self.min[2] + 0.5 * self.max[2],
+        ]
     }
 
     /// Squared distance from `p` to the box, 0 inside.
+    #[inline]
     pub fn distance2(&self, p: [f64; 3]) -> f64 {
-        (0..3)
-            .map(|k| {
-                let d = (self.min[k] - p[k]).max(p[k] - self.max[k]).max(0.0);
-                d * d
-            })
-            .sum()
+        let dx = (self.min[0] - p[0]).max(p[0] - self.max[0]).max(0.0);
+        let dy = (self.min[1] - p[1]).max(p[1] - self.max[1]).max(0.0);
+        let dz = (self.min[2] - p[2]).max(p[2] - self.max[2]).max(0.0);
+        (dx * dx + dy * dy) + dz * dz
     }
 
+    #[inline]
     pub fn expand(&self, d: f64) -> Aabb {
         Aabb {
-            min: self.min.map(|x| x - d),
-            max: self.max.map(|x| x + d),
+            min: [self.min[0] - d, self.min[1] - d, self.min[2] - d],
+            max: [self.max[0] + d, self.max[1] + d, self.max[2] + d],
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        (0..3).any(|k| self.min[k] > self.max[k])
+        self.min[0] > self.max[0] || self.min[1] > self.max[1] || self.min[2] > self.max[2]
+    }
+
+    #[inline]
+    pub(crate) fn half_area(&self) -> f64 {
+        let dx = self.max[0] - self.min[0];
+        let dy = self.max[1] - self.min[1];
+        let dz = self.max[2] - self.min[2];
+        dx * dy + dy * dz + dz * dx
+    }
+
+    #[inline]
+    pub(crate) fn hit_pos_z(&self, p: [f64; 3]) -> bool {
+        self.min[0] <= p[0]
+            && p[0] <= self.max[0]
+            && self.min[1] <= p[1]
+            && p[1] <= self.max[1]
+            && p[2] <= self.max[2]
     }
 }
 

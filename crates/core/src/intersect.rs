@@ -1,10 +1,8 @@
 //! Exact triangle-triangle and segment-triangle intersection tests. Triangles
 //! must be non-degenerate (corners not collinear).
 
-use std::cmp::Ordering;
-
-use crate::exact::{ImplicitPoint, cmp_lex};
-use crate::predicates::{Sign, orient2d_axis, projection_axis, side_of_plane};
+use crate::exact::ImplicitPoint;
+use crate::predicates::{Sign, orient2d_axis, orient3d, projection_axis, side_of_plane};
 use crate::vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,18 +114,18 @@ pub fn seg_tri(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> (SegTri, Option<Im
     if sp == sq && sp != Sign::Zero {
         return (SegTri::Miss, None);
     }
-    let axis = projection_axis(t).expect("triangle must be non-degenerate");
-    if sp == Sign::Zero && sq == Sign::Zero {
-        let hit = locate_2d(p, t, axis).is_some()
-            || locate_2d(q, t, axis).is_some()
-            || (0..3).any(|e| segments_meet_2d(p, q, t[e], t[(e + 1) % 3], axis));
-        return if hit {
-            (SegTri::Coplanar, None)
-        } else {
-            (SegTri::Miss, None)
-        };
-    }
     if sp == Sign::Zero || sq == Sign::Zero {
+        let axis = projection_axis(t).expect("triangle must be non-degenerate");
+        if sp == Sign::Zero && sq == Sign::Zero {
+            let hit = locate_2d(p, t, axis).is_some()
+                || locate_2d(q, t, axis).is_some()
+                || (0..3).any(|e| segments_meet_2d(p, q, t[e], t[(e + 1) % 3], axis));
+            return if hit {
+                (SegTri::Coplanar, None)
+            } else {
+                (SegTri::Miss, None)
+            };
+        }
         let x = if sp == Sign::Zero { p } else { q };
         return match locate_2d(x, t, axis) {
             None => (SegTri::Miss, None),
@@ -138,7 +136,9 @@ pub fn seg_tri(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> (SegTri, Option<Im
             Some(k) => (k, Some(ImplicitPoint::Explicit(x))),
         };
     }
-    let o = side_of_plane(t[2], p, t[0], t[1]);
+    // `orient3d(p, t[0], t[1], t[2]) == -orient3d(t[0], t[1], t[2], p)` (3 swaps),
+    // so `side_of_plane(t[2], p, t[0], t[1]) == sp.flip()`.
+    let o = sp.flip();
     let s = [0, 1, 2].map(|i| side_of_plane(q, p, t[i], t[(i + 1) % 3]));
     match classify_tri_signs(s, o) {
         None => (SegTri::Miss, None),
@@ -160,84 +160,143 @@ pub fn seg_tri(p: [f64; 3], q: [f64; 3], t: [[f64; 3]; 3]) -> (SegTri, Option<Im
     }
 }
 
-/// Points of triangle `a` on the plane of `b`: corners on it and edge crossings.
-/// `sa` are the sides of `a`'s corners against `b`'s plane.
-fn plane_section(a: [[f64; 3]; 3], b: [[f64; 3]; 3], sa: [Sign; 3]) -> Vec<ImplicitPoint> {
-    let mut pts = vec![];
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        if sa[i] == Sign::Zero {
-            pts.push(ImplicitPoint::Explicit(a[i]));
-        }
-        if sa[i] != Sign::Zero && sa[j] == sa[i].flip() {
-            pts.push(ImplicitPoint::Lpi {
-                p: a[i],
-                q: a[j],
-                r: b[0],
-                s: b[1],
-                t: b[2],
-            });
-        }
-    }
-    pts
+enum TriSection {
+    /// Only corner `p0` lies on the other triangle's plane; the other two
+    /// corners lie strictly on the same side.
+    SingleVertex([f64; 3]),
+    /// Cyclically rotated triangle with corner 0 strictly off the other plane
+    /// (on the positive side after optionally flipping the other triangle).
+    Segment {
+        tri: [[f64; 3]; 3],
+        flip_other: bool,
+        straddles: bool,
+    },
 }
 
-fn extent(pts: Vec<ImplicitPoint>) -> (ImplicitPoint, ImplicitPoint) {
-    let lo = pts
-        .iter()
-        .min_by(|x, y| cmp_lex(x, y))
-        .expect("non-empty")
-        .clone();
-    let hi = pts
-        .iter()
-        .max_by(|x, y| cmp_lex(x, y))
-        .expect("non-empty")
-        .clone();
-    (lo, hi)
+#[inline]
+fn classify_section(t: [[f64; 3]; 3], s: [Sign; 3]) -> TriSection {
+    let mut n_pos = 0u8;
+    let mut n_neg = 0u8;
+    let mut i_pos = 0usize;
+    let mut i_neg = 0usize;
+    let mut i_zero = 0usize;
+    for k in 0..3 {
+        match s[k] {
+            Sign::Positive => {
+                n_pos += 1;
+                i_pos = k;
+            }
+            Sign::Negative => {
+                n_neg += 1;
+                i_neg = k;
+            }
+            Sign::Zero => {
+                i_zero = k;
+            }
+        }
+    }
+    let n_zero = 3 - n_pos - n_neg;
+    if n_zero == 1 && (n_pos == 2 || n_neg == 2) {
+        return TriSection::SingleVertex(t[i_zero]);
+    }
+    let (lone, flip_other, straddles) = if n_pos == 1 {
+        (i_pos, false, n_neg > 0)
+    } else {
+        // Either (n_pos == 2, n_neg == 1) or (n_pos == 0, n_neg == 1, n_zero == 2).
+        (i_neg, true, n_pos > 0)
+    };
+    let tri = [t[lone], t[(lone + 1) % 3], t[(lone + 2) % 3]];
+    TriSection::Segment {
+        tri,
+        flip_other,
+        straddles,
+    }
 }
 
-/// Classifies the intersection of two closed, non-degenerate triangles exactly.
-pub fn tri_tri(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> TriTri {
-    let sb = b.map(|p| side_of_plane(p, a[0], a[1], a[2]));
-    if sb[0] != Sign::Zero && sb.iter().all(|&s| s == sb[0]) {
+/// Exact Guigue–Devillers (2003) predicate-only triangle-triangle intersection
+/// given precomputed `sb = b.map(|p| side_of_plane(p, a[0], a[1], a[2]))`.
+pub fn tri_tri_with_signs(a: [[f64; 3]; 3], b: [[f64; 3]; 3], sb: [Sign; 3]) -> TriTri {
+    if sb[0] != Sign::Zero && sb[1] == sb[0] && sb[2] == sb[0] {
         return TriTri::Disjoint;
     }
-    let sa = a.map(|p| side_of_plane(p, b[0], b[1], b[2]));
-    if sa[0] != Sign::Zero && sa.iter().all(|&s| s == sa[0]) {
-        return TriTri::Disjoint;
-    }
-    if sb.iter().all(|&s| s == Sign::Zero) {
+    if sb[0] == Sign::Zero && sb[1] == Sign::Zero && sb[2] == Sign::Zero {
         return coplanar(a, b);
     }
-    let a_straddles = sa.contains(&Sign::Positive) && sa.contains(&Sign::Negative);
-    let b_straddles = sb.contains(&Sign::Positive) && sb.contains(&Sign::Negative);
-    let (a0, a1) = extent(plane_section(a, b, sa));
-    let (b0, b1) = extent(plane_section(b, a, sb));
-    let lo = if cmp_lex(&a0, &b0) == Ordering::Less {
-        &b0
-    } else {
-        &a0
-    };
-    let hi = if cmp_lex(&a1, &b1) == Ordering::Less {
-        &a1
-    } else {
-        &b1
-    };
-    match cmp_lex(lo, hi) {
-        Ordering::Greater => TriTri::Disjoint,
-        Ordering::Less if a_straddles || b_straddles => TriTri::Cross,
-        Ordering::Less => TriTri::Touch,
-        Ordering::Equal => {
-            let inside = |p: &ImplicitPoint, x0: &ImplicitPoint, x1: &ImplicitPoint| {
-                cmp_lex(x0, p) == Ordering::Less && cmp_lex(p, x1) == Ordering::Less
-            };
-            if (a_straddles && inside(lo, &a0, &a1)) || (b_straddles && inside(lo, &b0, &b1)) {
-                TriTri::Cross
+    let sa = a.map(|p| side_of_plane(p, b[0], b[1], b[2]));
+    if sa[0] != Sign::Zero && sa[1] == sa[0] && sa[2] == sa[0] {
+        return TriTri::Disjoint;
+    }
+
+    match (classify_section(a, sa), classify_section(b, sb)) {
+        (TriSection::SingleVertex(p0), TriSection::SingleVertex(q0)) => {
+            if p0 == q0 {
+                TriTri::Touch
+            } else {
+                TriTri::Disjoint
+            }
+        }
+        (TriSection::SingleVertex(p0), _) => {
+            let axis = projection_axis(b).expect("triangle must be non-degenerate");
+            match locate_2d(p0, b, axis) {
+                None => TriTri::Disjoint,
+                Some(SegTri::Interior) => TriTri::Cross,
+                Some(_) => TriTri::Touch,
+            }
+        }
+        (_, TriSection::SingleVertex(q0)) => {
+            let axis = projection_axis(a).expect("triangle must be non-degenerate");
+            match locate_2d(q0, a, axis) {
+                None => TriTri::Disjoint,
+                Some(SegTri::Interior) => TriTri::Cross,
+                Some(_) => TriTri::Touch,
+            }
+        }
+        (
+            TriSection::Segment {
+                tri: mut p,
+                flip_other: flip_q,
+                straddles: p_straddles,
+            },
+            TriSection::Segment {
+                tri: mut q,
+                flip_other: flip_p,
+                straddles: q_straddles,
+            },
+        ) => {
+            if flip_q {
+                q.swap(1, 2);
+            }
+            if flip_p {
+                p.swap(1, 2);
+            }
+            // Along L = n_q x n_p: P meets L in [i1, i2] (i1 < i2), Q meets L in [j2, j1] (j2 < j1).
+            // sign(orient3d(p0, p1, q0, q1)) == sign(j1 - i1)
+            // sign(orient3d(p0, p2, q0, q2)) == sign(j2 - i2)
+            let s1 = Sign::of(orient3d(p[0], p[1], q[0], q[1]));
+            if s1 == Sign::Negative {
+                return TriTri::Disjoint;
+            }
+            let s2 = Sign::of(orient3d(p[0], p[2], q[0], q[2]));
+            if s2 == Sign::Positive {
+                return TriTri::Disjoint;
+            }
+            if s1 == Sign::Positive && s2 == Sign::Negative {
+                if p_straddles || q_straddles {
+                    TriTri::Cross
+                } else {
+                    TriTri::Touch
+                }
             } else {
                 TriTri::Touch
             }
         }
     }
+}
+
+/// Classifies the intersection of two closed, non-degenerate triangles exactly.
+pub fn tri_tri(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> TriTri {
+    let sb = b.map(|p| side_of_plane(p, a[0], a[1], a[2]));
+    tri_tri_with_signs(a, b, sb)
 }
 
 fn coplanar(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> TriTri {
@@ -444,6 +503,72 @@ mod tests {
         assert!(!point_in_triangle([0.5, 0.5, 1e-300], T));
     }
 
+    fn tri_tri_reference(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> TriTri {
+        use crate::exact::cmp_lex;
+        use std::cmp::Ordering;
+        let sb = b.map(|p| side_of_plane(p, a[0], a[1], a[2]));
+        if sb[0] != Sign::Zero && sb.iter().all(|&s| s == sb[0]) {
+            return TriTri::Disjoint;
+        }
+        let sa = a.map(|p| side_of_plane(p, b[0], b[1], b[2]));
+        if sa[0] != Sign::Zero && sa.iter().all(|&s| s == sa[0]) {
+            return TriTri::Disjoint;
+        }
+        if sb.iter().all(|&s| s == Sign::Zero) {
+            return coplanar(a, b);
+        }
+        let section = |x: [[f64; 3]; 3], y: [[f64; 3]; 3], sx: [Sign; 3]| {
+            let mut pts = vec![];
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                if sx[i] == Sign::Zero {
+                    pts.push(ImplicitPoint::Explicit(x[i]));
+                }
+                if sx[i] != Sign::Zero && sx[j] == sx[i].flip() {
+                    pts.push(ImplicitPoint::Lpi {
+                        p: x[i],
+                        q: x[j],
+                        r: y[0],
+                        s: y[1],
+                        t: y[2],
+                    });
+                }
+            }
+            let lo = pts.iter().min_by(|u, v| cmp_lex(u, v)).unwrap().clone();
+            let hi = pts.iter().max_by(|u, v| cmp_lex(u, v)).unwrap().clone();
+            (lo, hi)
+        };
+        let a_straddles = sa.contains(&Sign::Positive) && sa.contains(&Sign::Negative);
+        let b_straddles = sb.contains(&Sign::Positive) && sb.contains(&Sign::Negative);
+        let (a0, a1) = section(a, b, sa);
+        let (b0, b1) = section(b, a, sb);
+        let lo = if cmp_lex(&a0, &b0) == Ordering::Less {
+            &b0
+        } else {
+            &a0
+        };
+        let hi = if cmp_lex(&a1, &b1) == Ordering::Less {
+            &a1
+        } else {
+            &b1
+        };
+        match cmp_lex(lo, hi) {
+            Ordering::Greater => TriTri::Disjoint,
+            Ordering::Less if a_straddles || b_straddles => TriTri::Cross,
+            Ordering::Less => TriTri::Touch,
+            Ordering::Equal => {
+                let inside = |p: &ImplicitPoint, x0: &ImplicitPoint, x1: &ImplicitPoint| {
+                    cmp_lex(x0, p) == Ordering::Less && cmp_lex(p, x1) == Ordering::Less
+                };
+                if (a_straddles && inside(lo, &a0, &a1)) || (b_straddles && inside(lo, &b0, &b1)) {
+                    TriTri::Cross
+                } else {
+                    TriTri::Touch
+                }
+            }
+        }
+    }
+
     fn tri() -> impl Strategy<Value = [[f64; 3]; 3]> {
         proptest::array::uniform3(proptest::array::uniform3(-2i8..=2))
             .prop_map(|t| t.map(|p| p.map(|x| x as f64 * 0.5)))
@@ -451,6 +576,11 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn tri_tri_matches_reference(a in tri(), b in tri()) {
+            prop_assert_eq!(tri_tri(a, b), tri_tri_reference(a, b));
+        }
+
         #[test]
         fn tri_tri_is_symmetric_and_rotation_invariant(a in tri(), b in tri(), r in 0usize..3, flip in proptest::bool::ANY) {
             let k = tri_tri(a, b);
