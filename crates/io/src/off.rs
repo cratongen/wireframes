@@ -1,12 +1,11 @@
-use std::io::Write;
-
 use wireframes_core::{Error, Result, Table};
 
 use crate::common::{
-    PolygonFan, Scanner, check_allowed_columns, fmt_at, lossy, mesh_only, parse_coord, parse_i64,
-    polygon_corners, polygon_groups, push_xyz, tokens, unsup,
+    PolygonFan, Scanner, check_allowed_columns, fmt_at, has_polygon_column, lossy, mesh_only_ref,
+    par_format_into, parse_coord, parse_i64, polygon_corners, polygon_groups, push_u32, push_usize,
+    push_xyz, tokens, unsup,
 };
-use crate::{Data, WriteOptions};
+use crate::{Data, DataRef, WriteOptions};
 
 fn keyword(tok: &[u8], line: u64) -> Result<(bool, bool)> {
     let Some(mut p) = tok.strip_suffix(b"OFF") else {
@@ -30,6 +29,7 @@ fn keyword(tok: &[u8], line: u64) -> Result<(bool, bool)> {
     Ok((homogeneous, ndim))
 }
 
+#[inline]
 fn count(tok: &[u8], line: u64, what: &str) -> Result<usize> {
     let n = parse_i64(tok, line)?;
     usize::try_from(n).map_err(|_| fmt_at!(line, "{what} count {n} is negative"))
@@ -51,7 +51,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
     }
     while header.len() < if ndim { 4 } else { 3 } {
         let (no, line) = lines.next_content_line().ok_or_else(|| {
-            Error::format_at(lines.line, "off header ends before the element counts")
+            Error::format_at(lines.line(), "off header ends before the element counts")
         })?;
         if line.eq_ignore_ascii_case(b"BINARY") {
             return Err(Error::Unsupported("binary off is not supported".into()));
@@ -77,7 +77,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
     for _ in 0..nv {
         let (no, line) = lines.next_content_line().ok_or_else(|| {
             fmt_at!(
-                lines.line,
+                lines.line(),
                 "file ends after {} of {nv} vertices",
                 verts.len()
             )
@@ -103,11 +103,12 @@ pub fn read(r: &[u8]) -> Result<Data> {
         }
     }
 
-    let (mut polys, mut corners) = (PolygonFan::default(), Vec::new());
+    let mut polys = PolygonFan::with_capacity(nf.min(r.len() / 6));
+    let mut corners = Vec::with_capacity(4);
     for f in 0..nf {
         let (no, line) = lines
             .next_content_line()
-            .ok_or_else(|| fmt_at!(lines.line, "file ends after {f} of {nf} faces"))?;
+            .ok_or_else(|| fmt_at!(lines.line(), "file ends after {f} of {nf} faces"))?;
         let mut it = tokens(line);
         let n = count(it.next().unwrap_or_default(), no, "corner")?;
         corners.clear();
@@ -135,22 +136,64 @@ pub fn read(r: &[u8]) -> Result<Data> {
 }
 
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    let m = mesh_only(data, "off")?;
+    write_ref(data.as_ref(), opts)
+}
+
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let m = mesh_only_ref(data, "off")?;
     check_allowed_columns("off", "vertex", m.vertex_attributes(), &[], opts)?;
     check_allowed_columns("off", "face", m.face_attributes(), &["polygon"], opts)?;
-    let groups = polygon_groups(&m)?;
-    let mut out = Vec::with_capacity(m.n_vertices() * 40 + m.n_faces() * 20 + 32);
-    writeln!(out, "OFF\n{} {} 0", m.n_vertices(), groups.len())?;
-    for p in m.vertices() {
-        push_xyz(&mut out, p)?;
-        out.push(b'\n');
+    let verts = m.vertices();
+    let tris = m.triangles();
+    let has_poly = has_polygon_column(&m)?;
+
+    if !has_poly {
+        let mut out = Vec::with_capacity(verts.len() * 44 + tris.len() * 24 + 32);
+        out.extend_from_slice(b"OFF\n");
+        push_usize(&mut out, verts.len());
+        out.push(b' ');
+        push_usize(&mut out, tris.len());
+        out.extend_from_slice(b" 0\n");
+        par_format_into(&mut out, verts.len(), 2048, 44, |buf, range| {
+            for p in &verts[range] {
+                push_xyz(buf, p);
+                buf.push(b'\n');
+            }
+        });
+        par_format_into(&mut out, tris.len(), 4096, 24, |buf, range| {
+            for &[a, b, c] in &tris[range] {
+                buf.extend_from_slice(b"3 ");
+                push_u32(buf, a);
+                buf.push(b' ');
+                push_u32(buf, b);
+                buf.push(b' ');
+                push_u32(buf, c);
+                buf.push(b'\n');
+            }
+        });
+        return Ok(out);
     }
-    let mut corners = Vec::new();
+
+    let groups = polygon_groups(&m)?;
+    let mut out = Vec::with_capacity(verts.len() * 44 + tris.len() * 24 + 32);
+    out.extend_from_slice(b"OFF\n");
+    push_usize(&mut out, verts.len());
+    out.push(b' ');
+    push_usize(&mut out, groups.len());
+    out.extend_from_slice(b" 0\n");
+    par_format_into(&mut out, verts.len(), 2048, 44, |buf, range| {
+        for p in &verts[range] {
+            push_xyz(buf, p);
+            buf.push(b'\n');
+        }
+    });
+    let mut corners = Vec::with_capacity(4);
     for g in &groups {
-        polygon_corners(m.triangles(), g, &mut corners);
-        write!(out, "{}", corners.len())?;
+        polygon_corners(tris, g, &mut corners);
+        push_usize(&mut out, corners.len());
         for &i in &corners {
-            write!(out, " {i}")?;
+            out.push(b' ');
+            push_u32(&mut out, i);
         }
         out.push(b'\n');
     }

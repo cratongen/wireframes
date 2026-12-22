@@ -30,16 +30,23 @@ impl UnstructuredGrid {
                 self.offsets.len()
             ));
         }
-        let mut fan = PolygonFan::default();
+        let track_source = self.cell_data.num_columns() > 0;
+        let mut fan = if track_source {
+            PolygonFan::with_source(n)
+        } else {
+            PolygonFan::with_capacity(n)
+        };
+        let mut ids = Vec::with_capacity(8);
         for c in 0..n {
             let (a, b) = (self.offsets[c], self.offsets[c + 1]);
             if a < 0 || b < a || b as usize > self.connectivity.len() {
                 return Err(invalid!("cell {c} has offsets {a}..{b}"));
             }
-            let ids: Vec<u32> = self.connectivity[a as usize..b as usize]
-                .iter()
-                .map(|&i| u32::try_from(i).map_err(|_| invalid!("cell {c} uses point {i}")))
-                .collect::<Result<_>>()?;
+            let raw = &self.connectivity[a as usize..b as usize];
+            ids.clear();
+            for &i in raw {
+                ids.push(u32::try_from(i).map_err(|_| invalid!("cell {c} uses point {i}"))?);
+            }
             match self.cell_types[c] {
                 5 | 7 | 9 if ids.len() >= 3 => {
                     fan.push(&ids, c as u32);
@@ -60,7 +67,11 @@ impl UnstructuredGrid {
                 _ => {}
             }
         }
-        let faces = self.cell_data.take(&fan.source);
+        let faces = if track_source {
+            self.cell_data.take(&fan.source)
+        } else {
+            Table::new(fan.tris.len())
+        };
         fan.into_mesh(self.points.clone(), self.point_data.clone(), faces)
     }
 

@@ -1,17 +1,22 @@
 //! VTK XML: `.vtu` unstructured grids and `.vtp` poly data.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{Read, Write as _};
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use rayon::prelude::*;
 use wireframes_core::{Error, Mesh, Result, Table};
 
-use crate::common::{FromBytes, Scanner, Ty, find, fmt_err, lossy, unsup};
-use crate::vtk::{
-    Array, Cells, PolyData, Values, concat_tables, data_to_poly, flatten, grid_problem,
-    grid_to_data, mesh_to_grid, parse_cell_types, poly_to_data, to_points, unflatten,
+use crate::common::{
+    FromBytes, Scanner, Ty, find, find_byte, fmt_err, has_polygon_column, lossy, unsup,
 };
-use crate::{Data, UnstructuredGrid, WriteOptions};
+use crate::vtk::{
+    Array, ArrayRef, Cells, PolyData, Values, ValuesRef, concat_tables, data_to_poly_ref,
+    flatten_ref, grid_problem, grid_to_data, mesh_polys_and_table, parse_cell_types, poly_to_data,
+    to_points, unflatten,
+};
+use crate::{Data, DataRef, UnstructuredGrid, WriteOptions};
 
 #[derive(Clone)]
 struct Tag {
@@ -49,6 +54,9 @@ fn replace_all(s: &str, pairs: &[(&str, &str)]) -> String {
 }
 
 fn unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
     replace_all(
         s,
         &[
@@ -61,8 +69,11 @@ fn unescape(s: &str) -> String {
     )
 }
 
-fn escape(s: &str) -> String {
-    replace_all(
+fn escape(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(replace_all(
         s,
         &[
             ("&", "&amp;"),
@@ -70,7 +81,7 @@ fn escape(s: &str) -> String {
             (">", "&gt;"),
             ("\"", "&quot;"),
         ],
-    )
+    ))
 }
 
 /// One tag starting at `b[start] == b'<'`.
@@ -117,11 +128,7 @@ fn scan_tag(b: &[u8], start: usize) -> Result<Tag> {
             return Err(bad("unquoted attribute"));
         }
         let vs = s.pos + 1;
-        let ve = vs
-            + b[vs..]
-                .iter()
-                .position(|&c| c == q)
-                .ok_or_else(|| bad("unterminated attribute"))?;
+        let ve = vs + find_byte(&b[vs..], q).ok_or_else(|| bad("unterminated attribute"))?;
         attrs.push((key, unescape(&lossy(&b[vs..ve]))));
         s.pos = ve + 1;
     }
@@ -138,7 +145,7 @@ fn scan_tag(b: &[u8], start: usize) -> Result<Tag> {
 fn scan(b: &[u8]) -> Result<Vec<Tag>> {
     let mut tags = Vec::new();
     let mut i = 0;
-    while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
+    while let Some(off) = find_byte(&b[i..], b'<') {
         let start = i + off;
         let rest = &b[start..];
         let end_marker: Option<&[u8]> = if rest.starts_with(b"<?") {
@@ -163,37 +170,80 @@ fn scan(b: &[u8]) -> Result<Vec<Tag>> {
     Ok(tags)
 }
 
-/// Decodes four characters at a time, so separately encoded chunks
-/// (header, then data, each with its own padding) decode to their concatenation.
-fn b64_decode(text: &[u8]) -> Result<Vec<u8>> {
-    let s: Vec<u8> = text
-        .iter()
-        .copied()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if !s.len().is_multiple_of(4) {
-        return Err(Error::format("base64 data length is not a multiple of 4"));
+const B64_PAD: u8 = 64;
+const B64_WS: u8 = 65;
+const B64_BAD: u8 = 255;
+
+const B64_LUT: [u8; 256] = {
+    let mut t = [B64_BAD; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        t[(b'A' as usize) + i] = i as u8;
+        t[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
     }
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    for g in s.chunks_exact(4) {
-        let (mut n, mut pad) = (0u32, 0);
-        for (i, &c) in g.iter().enumerate() {
-            let v = match c {
-                b'=' if i >= 2 => {
-                    pad += 1;
-                    0
-                }
-                _ if pad > 0 => return Err(Error::format("bad base64 padding")),
-                b'A'..=b'Z' => (c - b'A') as u32,
-                b'a'..=b'z' => (c - b'a' + 26) as u32,
-                b'0'..=b'9' => (c - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                _ => return Err(fmt_err!("bad base64 byte {c:#x}")),
-            };
-            n = n << 6 | v;
+    let mut d = 0usize;
+    while d < 10 {
+        t[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t[b'=' as usize] = B64_PAD;
+    t[b' ' as usize] = B64_WS;
+    t[b'\t' as usize] = B64_WS;
+    t[b'\n' as usize] = B64_WS;
+    t[b'\r' as usize] = B64_WS;
+    t[0x0C] = B64_WS;
+    t
+};
+
+/// Single-pass 256-byte LUT base64 decoder; handles concatenated separately-padded
+/// chunks without allocating a whitespace-stripped copy.
+fn b64_decode(text: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut g_val = [0u8; 4];
+    let mut g_raw = [0u8; 4];
+    let mut k = 0usize;
+    for &c in text {
+        let v = B64_LUT[c as usize];
+        if v == B64_WS {
+            continue;
         }
-        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+        g_val[k] = v;
+        g_raw[k] = c;
+        k += 1;
+        if k == 4 {
+            k = 0;
+            let or_all = g_val[0] | g_val[1] | g_val[2] | g_val[3];
+            if or_all < 64 {
+                let n = ((g_val[0] as u32) << 18)
+                    | ((g_val[1] as u32) << 12)
+                    | ((g_val[2] as u32) << 6)
+                    | (g_val[3] as u32);
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            } else {
+                let (mut n, mut pad) = (0u32, 0usize);
+                for i in 0..4 {
+                    let v = match g_val[i] {
+                        B64_PAD if i >= 2 => {
+                            pad += 1;
+                            0
+                        }
+                        _ if pad > 0 => return Err(Error::format("bad base64 padding")),
+                        x if x < 64 => x as u32,
+                        _ => return Err(fmt_err!("bad base64 byte {:#x}", g_raw[i])),
+                    };
+                    n = (n << 6) | v;
+                }
+                out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+            }
+        }
+    }
+    if k != 0 {
+        return Err(Error::format("base64 data length is not a multiple of 4"));
     }
     Ok(out)
 }
@@ -221,21 +271,19 @@ impl Ctx<'_> {
         })
     }
 
-    /// The array bytes after its size header, decompressed.
-    fn payload(&self, b: &[u8]) -> Result<Vec<u8>> {
+    /// The array bytes after its size header, zero-copy when uncompressed and
+    /// parallel-decompressed when multi-block zlib.
+    fn payload<'b>(&self, b: &'b [u8]) -> Result<Cow<'b, [u8]>> {
         let short = || Error::format("binary array data ends early");
         let size = |x: u64| usize::try_from(x).map_err(|_| short());
         if !self.zlib {
             let n = size(self.header(b, 0)?)?;
             let end = self.header.checked_add(n).ok_or_else(short)?;
-            return b
-                .get(self.header..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(short);
+            return b.get(self.header..end).map(Cow::Borrowed).ok_or_else(short);
         }
         let nb = size(self.header(b, 0)?)?;
         if nb == 0 {
-            return Ok(Vec::new());
+            return Ok(Cow::Owned(Vec::new()));
         }
         let (bs, lbs) = (self.header(b, 1)?, self.header(b, 2)?);
         let mut pos = nb
@@ -243,14 +291,17 @@ impl Ctx<'_> {
             .and_then(|n| n.checked_mul(self.header))
             .filter(|&n| n <= b.len())
             .ok_or_else(short)?;
-        let mut out = Vec::new();
+        let mut blocks = Vec::with_capacity(nb);
         for k in 0..nb {
             let cs = size(self.header(b, 3 + k)?)?;
             let end = pos.checked_add(cs).ok_or_else(short)?;
             let block = b.get(pos..end).ok_or_else(short)?;
             pos = end;
             let expect = if k == nb - 1 && lbs != 0 { lbs } else { bs };
-            let mut d = Vec::new();
+            blocks.push((k, block, expect));
+        }
+        let decompress_one = |(k, block, expect): (usize, &[u8], u64)| -> Result<Vec<u8>> {
+            let mut d = Vec::with_capacity((expect as usize).min(1 << 22));
             ZlibDecoder::new(block)
                 .take(expect.saturating_add(1))
                 .read_to_end(&mut d)
@@ -261,9 +312,21 @@ impl Ctx<'_> {
                     d.len()
                 ));
             }
-            out.extend(d);
+            Ok(d)
+        };
+        if nb == 1 {
+            return decompress_one(blocks[0]).map(Cow::Owned);
         }
-        Ok(out)
+        let parts: Vec<Vec<u8>> = blocks
+            .into_par_iter()
+            .map(decompress_one)
+            .collect::<Result<Vec<_>>>()?;
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for p in parts {
+            out.extend_from_slice(&p);
+        }
+        Ok(Cow::Owned(out))
     }
 }
 
@@ -304,14 +367,15 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
     };
     let values = match format {
         "ascii" => {
-            let s =
-                std::str::from_utf8(content).map_err(|_| Error::format("non-text ascii array"))?;
-            let toks: Vec<&str> = s.split_whitespace().collect();
-            Values::parse_text(ty, &toks).map_err(what)?
+            if std::str::from_utf8(content).is_err() {
+                return Err(Error::format("non-text ascii array"));
+            }
+            Values::parse_ascii_bytes(ty, content).map_err(what)?
         }
         "binary" => {
             let bytes = b64_decode(content).map_err(what)?;
-            Values::decode(ty, &ctx.payload(&bytes).map_err(what)?, ctx.big).map_err(what)?
+            let payload = ctx.payload(&bytes).map_err(what)?;
+            Values::decode(ty, &payload, ctx.big).map_err(what)?
         }
         "appended" => {
             let off = t.count("offset")?;
@@ -324,22 +388,23 @@ fn decode_array(t: &Tag, content: &[u8], ctx: &Ctx, coords: bool) -> Result<Arra
                     ctx.app_start + app.len()
                 ))
             })?;
-            let bytes = if raw {
-                ctx.payload(rest).map_err(what)?
+            if raw {
+                let payload = ctx.payload(rest).map_err(what)?;
+                Values::decode(ty, &payload, ctx.big).map_err(what)?
             } else {
                 let end = ctx
                     .offsets
                     .iter()
                     .find(|&&o| o > off)
                     .map_or(app.len(), |&o| o);
-                ctx.payload(&b64_decode(&app[off..end]).map_err(what)?)
-                    .map_err(what)?
-            };
-            Values::decode(ty, &bytes, ctx.big).map_err(what)?
+                let b64 = b64_decode(&app[off..end]).map_err(what)?;
+                let payload = ctx.payload(&b64).map_err(what)?;
+                Values::decode(ty, &payload, ctx.big).map_err(what)?
+            }
         }
         other => return Err(fmt_err!("unknown DataArray format {other:?}")),
     };
-    if coords && let Some(k) = values.to_f64().iter().position(|x| !x.is_finite()) {
+    if coords && let Some(k) = values.first_non_finite() {
         return Err(what(fmt_err!(
             "point {} coordinate {} is not finite",
             k / 3,
@@ -390,15 +455,15 @@ impl Piece {
                 a.values.len()
             ));
         }
-        Ok(to_points(a.values.to_f64()))
+        Ok(to_points(a.values.into_f64()))
     }
 
     fn cells(&mut self, sec: &str, n: usize) -> Result<Cells> {
         match (self.take(sec, "connectivity"), self.take(sec, "offsets")) {
             (Some(c), Some(e)) => Ok(full_offsets(
-                e.to_i64("offsets")?,
+                e.into_i64("offsets")?,
                 Some(n),
-                c.to_i64("connectivity")?,
+                c.into_i64("connectivity")?,
             )),
             (None, None) if n == 0 => Ok(Cells::new()),
             _ => Err(fmt_err!("{sec} needs connectivity and offsets")),
@@ -428,7 +493,7 @@ fn full_offsets(o: Vec<i64>, count: Option<usize>, conn: Vec<i64>) -> Cells {
 
 fn polyhedra(p: &mut Piece, n: usize) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
     if let (Some(f), Some(o)) = (p.take("Cells", "faces"), p.take("Cells", "faceoffsets")) {
-        return Ok(Some((o.to_i64("faceoffsets")?, f.to_i64("faces")?)));
+        return Ok(Some((o.into_i64("faceoffsets")?, f.into_i64("faces")?)));
     }
     let (Some(fc), Some(fo), Some(pf), Some(po)) = (
         p.take("Cells", "face_connectivity"),
@@ -439,14 +504,14 @@ fn polyhedra(p: &mut Piece, n: usize) -> Result<Option<(Vec<i64>, Vec<i64>)>> {
         return Ok(None);
     };
     let faces = full_offsets(
-        fo.to_i64("face_offsets")?,
+        fo.into_i64("face_offsets")?,
         None,
-        fc.to_i64("face_connectivity")?,
+        fc.into_i64("face_connectivity")?,
     );
     let cells = full_offsets(
-        po.to_i64("polyhedron_offsets")?,
+        po.into_i64("polyhedron_offsets")?,
         Some(n),
-        pf.to_i64("polyhedron_to_faces")?,
+        pf.into_i64("polyhedron_to_faces")?,
     );
     fn range(c: &Cells, i: i64) -> Result<&[i64]> {
         let bad = || Error::format("polyhedron face arrays are inconsistent");
@@ -478,7 +543,7 @@ fn grid_piece(mut p: Piece) -> Result<UnstructuredGrid> {
     let points = p.points()?;
     let cells = p.cells("Cells", nc)?;
     let types = match p.take("Cells", "types") {
-        Some(t) => t.to_i64("types")?,
+        Some(t) => t.into_i64("types")?,
         None if nc == 0 => Vec::new(),
         None => return Err(Error::format("Cells has no types array")),
     };
@@ -785,67 +850,129 @@ pub fn read(r: &[u8]) -> Result<Data> {
     }
 }
 
-struct XmlOut {
+const ZLIB_BLOCK_SIZE: usize = 256 * 1024;
+
+struct ZlibPayload {
+    bs: u64,
+    lbs: u64,
+    blocks: Vec<Vec<u8>>,
+}
+
+impl ZlibPayload {
+    fn byte_len(&self) -> usize {
+        if self.blocks.is_empty() {
+            3 * 8
+        } else {
+            (3 + self.blocks.len()) * 8 + self.blocks.iter().map(Vec::len).sum::<usize>()
+        }
+    }
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        if self.blocks.is_empty() {
+            [0u64, 0, 0].iter().for_each(|h| h.push_le(out));
+            return;
+        }
+        (self.blocks.len() as u64).push_le(out);
+        self.bs.push_le(out);
+        self.lbs.push_le(out);
+        for b in &self.blocks {
+            (b.len() as u64).push_le(out);
+        }
+        for b in &self.blocks {
+            out.extend_from_slice(b);
+        }
+    }
+}
+
+fn compress_zlib_blocks(raw: &[u8]) -> Result<ZlibPayload> {
+    if raw.is_empty() {
+        return Ok(ZlibPayload {
+            bs: 0,
+            lbs: 0,
+            blocks: Vec::new(),
+        });
+    }
+    if raw.len() <= ZLIB_BLOCK_SIZE {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw)?;
+        let c = enc.finish()?;
+        let n = raw.len() as u64;
+        return Ok(ZlibPayload {
+            bs: n,
+            lbs: n,
+            blocks: vec![c],
+        });
+    }
+    let chunks: Vec<&[u8]> = raw.chunks(ZLIB_BLOCK_SIZE).collect();
+    let lbs = chunks.last().unwrap().len() as u64;
+    let blocks: Vec<Vec<u8>> = chunks
+        .into_par_iter()
+        .map(|chunk| -> Result<Vec<u8>> {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(chunk)?;
+            Ok(enc.finish()?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ZlibPayload {
+        bs: ZLIB_BLOCK_SIZE as u64,
+        lbs,
+        blocks,
+    })
+}
+
+enum AppendedItem<'a> {
+    Raw(ValuesRef<'a>),
+    Compressed(ZlibPayload),
+}
+
+impl AppendedItem<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            AppendedItem::Raw(v) => 8 + v.byte_len(),
+            AppendedItem::Compressed(z) => z.byte_len(),
+        }
+    }
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        match self {
+            AppendedItem::Raw(v) => {
+                (v.byte_len() as u64).push_le(out);
+                v.encode_into(false, out);
+            }
+            AppendedItem::Compressed(z) => z.write_into(out),
+        }
+    }
+}
+
+struct XmlPlan<'a> {
     body: String,
-    app: Vec<u8>,
+    items: Vec<AppendedItem<'a>>,
+    offset: usize,
     zlib: bool,
 }
 
-impl XmlOut {
-    fn start(
-        points: &[[f64; 3]],
-        point_data: &Table,
-        cell_data: &Table,
-        opts: &WriteOptions,
-        format: &str,
-    ) -> Result<XmlOut> {
-        let (pa, ca) = (
-            flatten(point_data, opts, format)?,
-            flatten(cell_data, opts, format)?,
-        );
-        let mut w = XmlOut {
-            body: String::new(),
-            app: Vec::new(),
-            zlib: opts.zlib,
-        };
-        w.arrays("PointData", &pa)?;
-        w.arrays("CellData", &ca)?;
-        w.section("Points", |w| {
-            w.array(
-                "Points",
-                3,
-                &Values::F64(points.iter().flatten().copied().collect()),
-            )
-        })?;
-        Ok(w)
+impl<'a> XmlPlan<'a> {
+    fn new(zlib: bool) -> Self {
+        Self {
+            body: String::with_capacity(512),
+            items: Vec::with_capacity(16),
+            offset: 0,
+            zlib,
+        }
     }
 
-    fn array(&mut self, name: &str, ncomp: usize, v: &Values) -> Result<()> {
-        let ty = match v {
-            Values::F64(_) => "Float64",
-            Values::I64(_) => "Int64",
-            Values::U8(_) => "UInt8",
-        };
-        let mut raw = Vec::new();
-        v.encode(false, false, &mut raw);
-        let offset = self.app.len();
-        let n = raw.len() as u64;
-        if self.zlib {
-            if raw.is_empty() {
-                [0u64, 0, 0].iter().for_each(|h| h.push_le(&mut self.app));
-            } else {
-                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-                enc.write_all(&raw)?;
-                let c = enc.finish()?;
-                [1u64, n, n, c.len() as u64]
-                    .iter()
-                    .for_each(|h| h.push_le(&mut self.app));
-                self.app.extend(c);
-            }
+    fn array(&mut self, name: &str, ncomp: usize, v: ValuesRef<'a>) -> Result<()> {
+        let ty = v.vtk_type_xml();
+        let offset = self.offset;
+        let item = if self.zlib {
+            let mut raw = Vec::with_capacity(v.byte_len());
+            v.encode_into(false, &mut raw);
+            AppendedItem::Compressed(compress_zlib_blocks(&raw)?)
         } else {
-            n.push_le(&mut self.app);
-            self.app.extend(raw);
-        }
+            AppendedItem::Raw(v)
+        };
+        self.offset += item.byte_len();
+        self.items.push(item);
         let _ = writeln!(
             self.body,
             "        <DataArray type=\"{ty}\" Name=\"{}\" NumberOfComponents=\"{ncomp}\" format=\"appended\" offset=\"{offset}\"/>",
@@ -854,27 +981,28 @@ impl XmlOut {
         Ok(())
     }
 
-    fn arrays(&mut self, tag: &str, arrays: &[Array]) -> Result<()> {
+    fn arrays(&mut self, tag: &str, arrays: Vec<ArrayRef<'a>>) -> Result<()> {
         if arrays.is_empty() {
             return Ok(());
         }
         self.section(tag, |w| {
-            arrays
-                .iter()
-                .try_for_each(|a| w.array(&a.name, a.ncomp, &a.values))
+            for a in arrays {
+                w.array(&a.name, a.ncomp, a.values)?;
+            }
+            Ok(())
         })
     }
 
-    fn section(&mut self, tag: &str, f: impl FnOnce(&mut XmlOut) -> Result<()>) -> Result<()> {
+    fn section(&mut self, tag: &str, f: impl FnOnce(&mut XmlPlan<'a>) -> Result<()>) -> Result<()> {
         let _ = writeln!(self.body, "      <{tag}>");
         f(self)?;
         let _ = writeln!(self.body, "      </{tag}>");
         Ok(())
     }
 
-    fn cell_conn(&mut self, conn: &[i64], offsets: &[i64]) -> Result<()> {
-        self.array("connectivity", 1, &Values::I64(conn.to_vec()))?;
-        self.array("offsets", 1, &Values::I64(offsets[1..].to_vec()))
+    fn cell_conn(&mut self, conn: &'a [i64], offsets: &'a [i64]) -> Result<()> {
+        self.array("connectivity", 1, ValuesRef::I64(conn))?;
+        self.array("offsets", 1, ValuesRef::I64(&offsets[1..]))
     }
 
     fn finish(self, kind: &str, piece: &str) -> Vec<u8> {
@@ -883,72 +1011,207 @@ impl XmlOut {
         } else {
             ""
         };
-        let mut out = format!(
+        let header = format!(
             "<?xml version=\"1.0\"?>\n<VTKFile type=\"{kind}\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\"{compressor}>\n  <{kind}>\n    <Piece {piece}>\n{}    </Piece>\n  </{kind}>\n  <AppendedData encoding=\"raw\">\n   _",
             self.body
-        )
-        .into_bytes();
-        out.extend(self.app);
-        out.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+        );
+        let footer = b"\n  </AppendedData>\n</VTKFile>\n";
+        let mut out = Vec::with_capacity(header.len() + self.offset + footer.len());
+        out.extend_from_slice(header.as_bytes());
+        for item in &self.items {
+            item.write_into(&mut out);
+        }
+        out.extend_from_slice(footer);
         out
     }
 }
 
-/// Writes `.vtu`: the grid, or the mesh as triangle and polygon cells.
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_ref(data.as_ref(), opts)
+}
+
+/// Writes `.vtu`: the grid, or the mesh as triangle and polygon cells.
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
     if data.polylines.is_some() || data.points.is_some() {
         return Err(Error::Unsupported(
             ".vtu holds a mesh or a grid; write polylines and points to .vtp".into(),
         ));
     }
-    let owned;
-    let g = match (&data.grid, &data.mesh) {
-        (Some(_), Some(_)) => {
-            return Err(Error::Unsupported(
-                ".vtu holds a mesh or a grid, not both".into(),
-            ));
-        }
+    match (data.grid, data.mesh) {
+        (Some(_), Some(_)) => Err(Error::Unsupported(
+            ".vtu holds a mesh or a grid, not both".into(),
+        )),
         (Some(g), None) => {
             if let Some(m) = grid_problem(g) {
                 return Err(Error::invalid(m));
             }
-            g
+            let pa = flatten_ref(&g.point_data, opts, "vtu")?;
+            let ca = flatten_ref(&g.cell_data, opts, "vtu")?;
+            let mut w = XmlPlan::new(opts.zlib);
+            w.arrays("PointData", pa)?;
+            w.arrays("CellData", ca)?;
+            w.section("Points", |w| {
+                w.array("Points", 3, ValuesRef::Points(&g.points))
+            })?;
+            w.section("Cells", |w| {
+                w.cell_conn(&g.connectivity, &g.offsets)?;
+                w.array("types", 1, ValuesRef::U8(&g.cell_types))?;
+                if let Some((fo, fs)) = &g.faces {
+                    w.array("faces", 1, ValuesRef::I64(fs))?;
+                    w.array("faceoffsets", 1, ValuesRef::I64(fo))?;
+                }
+                Ok(())
+            })?;
+            let piece = format!(
+                "NumberOfPoints=\"{}\" NumberOfCells=\"{}\"",
+                g.points.len(),
+                g.cell_types.len()
+            );
+            Ok(w.finish("UnstructuredGrid", &piece))
         }
-        (None, m) => {
-            owned = match m {
-                Some(m) => mesh_to_grid(m)?,
-                None => mesh_to_grid(&Mesh::empty())?,
+        (None, mesh_opt) => {
+            let empty_mesh;
+            let m = match mesh_opt {
+                Some(m) => m,
+                None => {
+                    empty_mesh = Mesh::empty();
+                    &empty_mesh
+                }
             };
-            &owned
+            if !has_polygon_column(m)? {
+                let pa = flatten_ref(m.vertex_attributes(), opts, "vtu")?;
+                let ca = flatten_ref(m.face_attributes(), opts, "vtu")?;
+                let verts = m.vertices();
+                let tris = m.triangles();
+                let mut w = XmlPlan::new(opts.zlib);
+                w.arrays("PointData", pa)?;
+                w.arrays("CellData", ca)?;
+                w.section("Points", |w| w.array("Points", 3, ValuesRef::Points(verts)))?;
+                w.section("Cells", |w| {
+                    w.array("connectivity", 1, ValuesRef::TriConn(tris))?;
+                    w.array(
+                        "offsets",
+                        1,
+                        ValuesRef::TriOffsets {
+                            n_tris: tris.len(),
+                            leading_zero: false,
+                        },
+                    )?;
+                    w.array(
+                        "types",
+                        1,
+                        ValuesRef::ConstU8 {
+                            val: 5,
+                            len: tris.len(),
+                        },
+                    )
+                })?;
+                let piece = format!(
+                    "NumberOfPoints=\"{}\" NumberOfCells=\"{}\"",
+                    verts.len(),
+                    tris.len()
+                );
+                return Ok(w.finish("UnstructuredGrid", &piece));
+            }
+            let (polys, cell_table) = mesh_polys_and_table(m)?;
+            let cell_types: Vec<u8> = (0..polys.len())
+                .map(|c| if polys.cell(c).len() == 3 { 5 } else { 7 })
+                .collect();
+            let pa = flatten_ref(m.vertex_attributes(), opts, "vtu")?;
+            let ca = flatten_ref(&cell_table, opts, "vtu")?;
+            let mut w = XmlPlan::new(opts.zlib);
+            w.arrays("PointData", pa)?;
+            w.arrays("CellData", ca)?;
+            w.section("Points", |w| {
+                w.array("Points", 3, ValuesRef::Points(m.vertices()))
+            })?;
+            w.section("Cells", |w| {
+                w.cell_conn(&polys.conn, &polys.offsets)?;
+                w.array("types", 1, ValuesRef::U8(&cell_types))
+            })?;
+            let piece = format!(
+                "NumberOfPoints=\"{}\" NumberOfCells=\"{}\"",
+                m.n_vertices(),
+                polys.len()
+            );
+            Ok(w.finish("UnstructuredGrid", &piece))
         }
-    };
-    let mut w = XmlOut::start(&g.points, &g.point_data, &g.cell_data, opts, "vtu")?;
-    w.section("Cells", |w| {
-        w.cell_conn(&g.connectivity, &g.offsets)?;
-        w.array("types", 1, &Values::U8(g.cell_types.clone()))?;
-        if let Some((fo, fs)) = &g.faces {
-            w.array("faces", 1, &Values::I64(fs.clone()))?;
-            w.array("faceoffsets", 1, &Values::I64(fo.clone()))?;
-        }
-        Ok(())
-    })?;
-    let piece = format!(
-        "NumberOfPoints=\"{}\" NumberOfCells=\"{}\"",
-        g.points.len(),
-        g.cell_types.len()
-    );
-    Ok(w.finish("UnstructuredGrid", &piece))
+    }
+}
+
+pub fn write_vtp(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_vtp_ref(data.as_ref(), opts)
 }
 
 /// Writes `.vtp`: mesh as polys, polylines as lines, points as verts.
-pub fn write_vtp(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+pub(crate) fn write_vtp_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
     if data.grid.is_some() {
         return Err(Error::Unsupported(
             ".vtp cannot hold an unstructured grid; write .vtu".into(),
         ));
     }
-    let pd = data_to_poly(data)?;
-    let mut w = XmlOut::start(&pd.points, &pd.point_data, &pd.cell_data, opts, "vtp")?;
+    if let Some(m) = data.mesh
+        && data.polylines.is_none()
+        && data.points.is_none()
+    {
+        if !has_polygon_column(m)? {
+            let pa = flatten_ref(m.vertex_attributes(), opts, "vtp")?;
+            let ca = flatten_ref(m.face_attributes(), opts, "vtp")?;
+            let verts = m.vertices();
+            let tris = m.triangles();
+            let mut w = XmlPlan::new(opts.zlib);
+            w.arrays("PointData", pa)?;
+            w.arrays("CellData", ca)?;
+            w.section("Points", |w| w.array("Points", 3, ValuesRef::Points(verts)))?;
+            if !tris.is_empty() {
+                w.section("Polys", |w| {
+                    w.array("connectivity", 1, ValuesRef::TriConn(tris))?;
+                    w.array(
+                        "offsets",
+                        1,
+                        ValuesRef::TriOffsets {
+                            n_tris: tris.len(),
+                            leading_zero: false,
+                        },
+                    )
+                })?;
+            }
+            let piece = format!(
+                "NumberOfPoints=\"{}\" NumberOfVerts=\"0\" NumberOfLines=\"0\" NumberOfStrips=\"0\" NumberOfPolys=\"{}\"",
+                verts.len(),
+                tris.len()
+            );
+            return Ok(w.finish("PolyData", &piece));
+        }
+        let (polys, cell_table) = mesh_polys_and_table(m)?;
+        let pa = flatten_ref(m.vertex_attributes(), opts, "vtp")?;
+        let ca = flatten_ref(&cell_table, opts, "vtp")?;
+        let mut w = XmlPlan::new(opts.zlib);
+        w.arrays("PointData", pa)?;
+        w.arrays("CellData", ca)?;
+        w.section("Points", |w| {
+            w.array("Points", 3, ValuesRef::Points(m.vertices()))
+        })?;
+        if polys.len() > 0 {
+            w.section("Polys", |w| w.cell_conn(&polys.conn, &polys.offsets))?;
+        }
+        let piece = format!(
+            "NumberOfPoints=\"{}\" NumberOfVerts=\"0\" NumberOfLines=\"0\" NumberOfStrips=\"0\" NumberOfPolys=\"{}\"",
+            m.n_vertices(),
+            polys.len()
+        );
+        return Ok(w.finish("PolyData", &piece));
+    }
+
+    let pd = data_to_poly_ref(data)?;
+    let pa = flatten_ref(&pd.point_data, opts, "vtp")?;
+    let ca = flatten_ref(&pd.cell_data, opts, "vtp")?;
+    let mut w = XmlPlan::new(opts.zlib);
+    w.arrays("PointData", pa)?;
+    w.arrays("CellData", ca)?;
+    w.section("Points", |w| {
+        w.array("Points", 3, ValuesRef::Points(&pd.points))
+    })?;
     for (tag, c) in [
         ("Verts", &pd.verts),
         ("Lines", &pd.lines),

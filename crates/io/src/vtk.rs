@@ -6,10 +6,12 @@ use std::io::Write as _;
 use wireframes_core::{Column, ColumnData, Error, Mesh, PointSet, Polylines, Result, Table};
 
 use crate::common::{
-    FromBytes, PolygonFan, Scanner, Ty, compact_mesh_vertices, decode_slice, f64_to_i64, fmt_at,
-    fmt_err, fmt_f64, lossy, percent_decode, polygons, strip_ring, unsup,
+    FromBytes, PolygonFan, Scanner, Ty, all_finite_f64, bswap_4_bytes, bswap_8_bytes,
+    compact_mesh_vertices, decode_slice, f64_to_i64, fmt_at, fmt_err, has_polygon_column, lossy,
+    par_format_into, parse_f64_bytes, parse_i64_bytes, parse_u32_bytes, percent_decode,
+    polygon_corners, polygon_groups, push_f64, push_i64, push_u64, push_usize, strip_ring, unsup,
 };
-use crate::{Data, UnstructuredGrid, WriteOptions};
+use crate::{Data, DataRef, UnstructuredGrid, WriteOptions};
 
 pub(crate) struct Cells {
     /// `cells + 1` long, starting at 0.
@@ -25,11 +27,20 @@ impl Cells {
         }
     }
 
-    pub(crate) fn from_ends(ends: Vec<i64>, conn: Vec<i64>) -> Cells {
+    pub(crate) fn with_capacity(n_cells: usize, n_conn: usize) -> Cells {
+        let mut offsets = Vec::with_capacity(n_cells + 1);
+        offsets.push(0);
         Cells {
-            offsets: std::iter::once(0).chain(ends).collect(),
-            conn,
+            offsets,
+            conn: Vec::with_capacity(n_conn),
         }
+    }
+
+    pub(crate) fn from_ends(ends: Vec<i64>, conn: Vec<i64>) -> Cells {
+        let mut offsets = Vec::with_capacity(ends.len() + 1);
+        offsets.push(0);
+        offsets.extend(ends);
+        Cells { offsets, conn }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -49,6 +60,7 @@ impl Cells {
     }
 
     /// Valid only after `check`.
+    #[inline]
     pub(crate) fn cell(&self, i: usize) -> &[i64] {
         &self.conn[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
@@ -91,13 +103,6 @@ pub(crate) enum Values {
     U8(Vec<u8>),
 }
 
-fn parse_all<T>(tokens: &[&str], f: impl Fn(&str) -> Option<T>) -> Result<Vec<T>> {
-    tokens
-        .iter()
-        .map(|t| f(t).ok_or_else(|| fmt_err!("cannot parse {t:?} as a number")))
-        .collect()
-}
-
 impl Values {
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -107,22 +112,35 @@ impl Values {
         }
     }
 
-    pub(crate) fn to_f64(&self) -> Vec<f64> {
+    pub(crate) fn into_f64(self) -> Vec<f64> {
         match self {
-            Values::F64(v) => v.clone(),
-            Values::I64(v) => v.iter().map(|&x| x as f64).collect(),
-            Values::U8(v) => v.iter().map(|&x| x as f64).collect(),
+            Values::F64(v) => v,
+            Values::I64(v) => v.into_iter().map(|x| x as f64).collect(),
+            Values::U8(v) => v.into_iter().map(|x| x as f64).collect(),
         }
     }
 
-    pub(crate) fn to_i64(&self, what: &str) -> Result<Vec<i64>> {
+    pub(crate) fn into_i64(self, what: &str) -> Result<Vec<i64>> {
         match self {
-            Values::I64(v) => Ok(v.clone()),
-            Values::U8(v) => Ok(v.iter().map(|&x| x as i64).collect()),
+            Values::I64(v) => Ok(v),
+            Values::U8(v) => Ok(v.into_iter().map(|x| x as i64).collect()),
             Values::F64(v) => v
-                .iter()
-                .map(|&x| f64_to_i64(x).ok_or_else(|| fmt_err!("{what} holds a non-integer {x}")))
+                .into_iter()
+                .map(|x| f64_to_i64(x).ok_or_else(|| fmt_err!("{what} holds a non-integer {x}")))
                 .collect(),
+        }
+    }
+
+    pub(crate) fn first_non_finite(&self) -> Option<usize> {
+        match self {
+            Values::F64(v) => {
+                if all_finite_f64(v) {
+                    None
+                } else {
+                    v.iter().position(|x| !x.is_finite())
+                }
+            }
+            Values::I64(_) | Values::U8(_) => None,
         }
     }
 
@@ -134,6 +152,7 @@ impl Values {
                 ty.size()
             ));
         }
+        let n = b.len() / ty.size();
         macro_rules! dec {
             ($t:ty => $v:ident, $conv:expr) => {
                 Values::$v(decode_slice::<$t>(b, big).map($conv).collect())
@@ -144,9 +163,44 @@ impl Values {
             Ty::U8 => Values::U8(b.to_vec()),
             Ty::I16 => dec!(i16 => I64, i64::from),
             Ty::U16 => dec!(u16 => I64, i64::from),
-            Ty::I32 => dec!(i32 => I64, i64::from),
+            Ty::I32 => {
+                #[cfg(target_endian = "little")]
+                if big && n >= 16 {
+                    let mut out = Vec::with_capacity(n);
+                    let mut tmp = [0i32; 256];
+                    for chunk in b.chunks(256 * 4) {
+                        let k = chunk.len() / 4;
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<u8>(), k * 4)
+                        };
+                        bswap_4_bytes(chunk, dst);
+                        out.extend(tmp[..k].iter().map(|&x| x as i64));
+                    }
+                    Values::I64(out)
+                } else {
+                    dec!(i32 => I64, i64::from)
+                }
+                #[cfg(not(target_endian = "little"))]
+                dec!(i32 => I64, i64::from)
+            }
             Ty::U32 => dec!(u32 => I64, i64::from),
-            Ty::I64 => dec!(i64 => I64, |x| x),
+            Ty::I64 => {
+                #[cfg(target_endian = "little")]
+                {
+                    let mut out = vec![0i64; n];
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), b.len())
+                    };
+                    if big {
+                        bswap_8_bytes(b, dst);
+                    } else {
+                        dst.copy_from_slice(b);
+                    }
+                    Values::I64(out)
+                }
+                #[cfg(not(target_endian = "little"))]
+                dec!(i64 => I64, |x| x)
+            }
             Ty::U64 => Values::I64(
                 decode_slice::<u64>(b, big)
                     .map(|x| {
@@ -155,28 +209,90 @@ impl Values {
                     })
                     .collect::<Result<_>>()?,
             ),
-            Ty::F32 => dec!(f32 => F64, f64::from),
-            Ty::F64 => dec!(f64 => F64, |x| x),
+            Ty::F32 => {
+                #[cfg(target_endian = "little")]
+                if big && n >= 16 {
+                    let mut out = Vec::with_capacity(n);
+                    let mut tmp = [0f32; 256];
+                    for chunk in b.chunks(256 * 4) {
+                        let k = chunk.len() / 4;
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(tmp.as_mut_ptr().cast::<u8>(), k * 4)
+                        };
+                        bswap_4_bytes(chunk, dst);
+                        out.extend(tmp[..k].iter().map(|&x| x as f64));
+                    }
+                    Values::F64(out)
+                } else {
+                    dec!(f32 => F64, f64::from)
+                }
+                #[cfg(not(target_endian = "little"))]
+                dec!(f32 => F64, f64::from)
+            }
+            Ty::F64 => {
+                #[cfg(target_endian = "little")]
+                {
+                    let mut out = vec![0.0f64; n];
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), b.len())
+                    };
+                    if big {
+                        bswap_8_bytes(b, dst);
+                    } else {
+                        dst.copy_from_slice(b);
+                    }
+                    Values::F64(out)
+                }
+                #[cfg(not(target_endian = "little"))]
+                dec!(f64 => F64, |x| x)
+            }
         })
     }
 
-    pub(crate) fn parse_text(ty: Ty, tokens: &[&str]) -> Result<Values> {
-        Ok(match ty {
-            Ty::F32 | Ty::F64 => Values::F64(parse_all(tokens, |t| t.parse().ok())?),
-            Ty::U8 => Values::U8(parse_all(tokens, |t| t.parse().ok())?),
-            Ty::U64 => Values::I64(parse_all(tokens, |t| {
-                t.parse::<u64>().ok().and_then(|x| i64::try_from(x).ok())
-            })?),
-            _ => Values::I64(parse_all(tokens, |t| t.parse().ok())?),
-        })
-    }
-
-    pub(crate) fn encode(&self, big: bool, int32: bool, out: &mut Vec<u8>) {
-        match self {
-            Values::F64(v) => v.iter().for_each(|&x| x.push_endian(out, big)),
-            Values::I64(v) if int32 => v.iter().for_each(|&x| (x as i32).push_endian(out, big)),
-            Values::I64(v) => v.iter().for_each(|&x| x.push_endian(out, big)),
-            Values::U8(v) => out.extend_from_slice(v),
+    pub(crate) fn parse_ascii_bytes(ty: Ty, content: &[u8]) -> Result<Values> {
+        let mut s = Scanner::new(content);
+        let est = content.len() / 6;
+        match ty {
+            Ty::F32 | Ty::F64 => {
+                let mut out = Vec::with_capacity(est);
+                while let Some(tok) = s.next_token() {
+                    let v = parse_f64_bytes(tok)
+                        .ok_or_else(|| fmt_err!("cannot parse {:?} as a number", lossy(tok)))?;
+                    out.push(v);
+                }
+                Ok(Values::F64(out))
+            }
+            Ty::U8 => {
+                let mut out = Vec::with_capacity(est);
+                while let Some(tok) = s.next_token() {
+                    let v = parse_u32_bytes(tok)
+                        .and_then(|x| u8::try_from(x).ok())
+                        .ok_or_else(|| fmt_err!("cannot parse {:?} as a number", lossy(tok)))?;
+                    out.push(v);
+                }
+                Ok(Values::U8(out))
+            }
+            Ty::U64 => {
+                let mut out = Vec::with_capacity(est);
+                while let Some(tok) = s.next_token() {
+                    let v = std::str::from_utf8(tok)
+                        .ok()
+                        .and_then(|t| t.parse::<u64>().ok())
+                        .and_then(|x| i64::try_from(x).ok())
+                        .ok_or_else(|| fmt_err!("cannot parse {:?} as a number", lossy(tok)))?;
+                    out.push(v);
+                }
+                Ok(Values::I64(out))
+            }
+            _ => {
+                let mut out = Vec::with_capacity(est);
+                while let Some(tok) = s.next_token() {
+                    let v = parse_i64_bytes(tok)
+                        .ok_or_else(|| fmt_err!("cannot parse {:?} as a number", lossy(tok)))?;
+                    out.push(v);
+                }
+                Ok(Values::I64(out))
+            }
         }
     }
 
@@ -197,6 +313,205 @@ impl Values {
     }
 }
 
+/// Borrowed view of array data for zero-copy VTK / VTU writing.
+pub(crate) enum ValuesRef<'a> {
+    F64(&'a [f64]),
+    Points(&'a [[f64; 3]]),
+    I64(&'a [i64]),
+    U8(&'a [u8]),
+    Bool(&'a [bool]),
+    ValidMask(&'a Column),
+    U8AsI32(&'a [u8]),
+    TriConn(&'a [[u32; 3]]),
+    TriOffsets { n_tris: usize, leading_zero: bool },
+    ConstU8 { val: u8, len: usize },
+}
+
+impl ValuesRef<'_> {
+    pub(crate) fn vtk_type_legacy(&self) -> &'static str {
+        match self {
+            ValuesRef::F64(_) | ValuesRef::Points(_) => "double",
+            ValuesRef::I64(_) | ValuesRef::TriConn(_) | ValuesRef::TriOffsets { .. } => {
+                "vtktypeint64"
+            }
+            ValuesRef::U8(_)
+            | ValuesRef::Bool(_)
+            | ValuesRef::ValidMask(_)
+            | ValuesRef::ConstU8 { .. } => "unsigned_char",
+            ValuesRef::U8AsI32(_) => "int",
+        }
+    }
+
+    pub(crate) fn vtk_type_xml(&self) -> &'static str {
+        match self {
+            ValuesRef::F64(_) | ValuesRef::Points(_) => "Float64",
+            ValuesRef::I64(_) | ValuesRef::TriConn(_) | ValuesRef::TriOffsets { .. } => "Int64",
+            ValuesRef::U8(_)
+            | ValuesRef::Bool(_)
+            | ValuesRef::ValidMask(_)
+            | ValuesRef::ConstU8 { .. } => "UInt8",
+            ValuesRef::U8AsI32(_) => "Int32",
+        }
+    }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        match *self {
+            ValuesRef::F64(v) => v.len() * 8,
+            ValuesRef::Points(p) => p.len() * 24,
+            ValuesRef::I64(v) => v.len() * 8,
+            ValuesRef::U8(v) => v.len(),
+            ValuesRef::Bool(v) => v.len(),
+            ValuesRef::ValidMask(c) => c.len(),
+            ValuesRef::U8AsI32(v) => v.len() * 4,
+            ValuesRef::TriConn(t) => t.len() * 24,
+            ValuesRef::TriOffsets {
+                n_tris,
+                leading_zero,
+            } => (n_tris + usize::from(leading_zero)) * 8,
+            ValuesRef::ConstU8 { len, .. } => len,
+        }
+    }
+
+    pub(crate) fn encode_into(&self, big: bool, out: &mut Vec<u8>) {
+        let start = out.len();
+        let nbytes = self.byte_len();
+        match *self {
+            ValuesRef::F64(v) => {
+                #[cfg(target_endian = "little")]
+                {
+                    let src =
+                        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), nbytes) };
+                    if big {
+                        out.resize(start + nbytes, 0);
+                        bswap_8_bytes(src, &mut out[start..]);
+                    } else {
+                        out.extend_from_slice(src);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    out.reserve(nbytes);
+                    for &x in v {
+                        x.push_endian(out, big);
+                    }
+                }
+            }
+            ValuesRef::Points(p) => {
+                #[cfg(target_endian = "little")]
+                {
+                    let src =
+                        unsafe { std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), nbytes) };
+                    if big {
+                        out.resize(start + nbytes, 0);
+                        bswap_8_bytes(src, &mut out[start..]);
+                    } else {
+                        out.extend_from_slice(src);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    out.reserve(nbytes);
+                    for q in p {
+                        for &x in q {
+                            x.push_endian(out, big);
+                        }
+                    }
+                }
+            }
+            ValuesRef::I64(v) => {
+                #[cfg(target_endian = "little")]
+                {
+                    let src =
+                        unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), nbytes) };
+                    if big {
+                        out.resize(start + nbytes, 0);
+                        bswap_8_bytes(src, &mut out[start..]);
+                    } else {
+                        out.extend_from_slice(src);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    out.reserve(nbytes);
+                    for &x in v {
+                        x.push_endian(out, big);
+                    }
+                }
+            }
+            ValuesRef::U8(v) => out.extend_from_slice(v),
+            ValuesRef::Bool(v) => {
+                out.reserve(nbytes);
+                for &b in v {
+                    out.push(b as u8);
+                }
+            }
+            ValuesRef::ValidMask(c) => {
+                out.reserve(nbytes);
+                for i in 0..c.len() {
+                    out.push(c.is_valid(i) as u8);
+                }
+            }
+            ValuesRef::U8AsI32(v) => {
+                out.reserve(nbytes);
+                if big {
+                    for &x in v {
+                        (x as i32).push_endian(out, true);
+                    }
+                } else {
+                    for &x in v {
+                        (x as i32).push_le(out);
+                    }
+                }
+            }
+            ValuesRef::TriConn(tris) => {
+                out.resize(start + nbytes, 0);
+                let dst = &mut out[start..];
+                if big {
+                    for (slot, &[a, b, c]) in dst.chunks_exact_mut(24).zip(tris) {
+                        slot[0..8].copy_from_slice(&(a as i64).to_be_bytes());
+                        slot[8..16].copy_from_slice(&(b as i64).to_be_bytes());
+                        slot[16..24].copy_from_slice(&(c as i64).to_be_bytes());
+                    }
+                } else {
+                    for (slot, &[a, b, c]) in dst.chunks_exact_mut(24).zip(tris) {
+                        slot[0..8].copy_from_slice(&(a as i64).to_le_bytes());
+                        slot[8..16].copy_from_slice(&(b as i64).to_le_bytes());
+                        slot[16..24].copy_from_slice(&(c as i64).to_le_bytes());
+                    }
+                }
+            }
+            ValuesRef::TriOffsets {
+                n_tris: _,
+                leading_zero,
+            } => {
+                out.resize(start + nbytes, 0);
+                let dst = &mut out[start..];
+                let first = if leading_zero { 0usize } else { 1usize };
+                if big {
+                    for (k, slot) in dst.chunks_exact_mut(8).enumerate() {
+                        let val = ((k + first) * 3) as i64;
+                        slot.copy_from_slice(&val.to_be_bytes());
+                    }
+                } else {
+                    for (k, slot) in dst.chunks_exact_mut(8).enumerate() {
+                        let val = ((k + first) * 3) as i64;
+                        slot.copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+            }
+            ValuesRef::ConstU8 { val, len } => {
+                out.resize(start + len, val);
+            }
+        }
+    }
+}
+
+pub(crate) struct ArrayRef<'a> {
+    pub name: String,
+    pub ncomp: usize,
+    pub values: ValuesRef<'a>,
+}
+
 pub(crate) struct Array {
     pub name: String,
     pub ncomp: usize,
@@ -210,8 +525,12 @@ pub(crate) fn parse_cell_types(types: &[i64]) -> Result<Vec<u8>> {
         .collect()
 }
 
-/// Columns as arrays; a column with nulls gets a `<name>_valid` UInt8 companion.
-pub(crate) fn flatten(table: &Table, opts: &WriteOptions, format: &str) -> Result<Vec<Array>> {
+/// Borrowed columns as arrays; a column with nulls gets a `<name>_valid` UInt8 companion.
+pub(crate) fn flatten_ref<'a>(
+    table: &'a Table,
+    opts: &WriteOptions,
+    format: &str,
+) -> Result<Vec<ArrayRef<'a>>> {
     let mut out = Vec::new();
     for (name, col) in table.names().iter().zip(table.columns()) {
         let companion = format!("{name}_valid");
@@ -225,9 +544,9 @@ pub(crate) fn flatten(table: &Table, opts: &WriteOptions, format: &str) -> Resul
             ));
         }
         let values = match &col.data {
-            ColumnData::Float64(v) => Values::F64(v.clone()),
-            ColumnData::Int64(v) => Values::I64(v.clone()),
-            ColumnData::Bool(v) => Values::U8(v.iter().map(|&b| b as u8).collect()),
+            ColumnData::Float64(v) => ValuesRef::F64(v),
+            ColumnData::Int64(v) => ValuesRef::I64(v),
+            ColumnData::Bool(v) => ValuesRef::Bool(v),
             ColumnData::Utf8(_) if opts.skip_unsupported_columns => continue,
             ColumnData::Utf8(_) => {
                 return Err(unsup!(
@@ -235,17 +554,16 @@ pub(crate) fn flatten(table: &Table, opts: &WriteOptions, format: &str) -> Resul
                 ));
             }
         };
-        out.push(Array {
+        out.push(ArrayRef {
             name: name.clone(),
             ncomp: 1,
             values,
         });
         if col.null_count() > 0 {
-            let valid = (0..col.len()).map(|i| col.is_valid(i) as u8).collect();
-            out.push(Array {
+            out.push(ArrayRef {
                 name: companion,
                 ncomp: 1,
-                values: Values::U8(valid),
+                values: ValuesRef::ValidMask(col),
             });
         }
     }
@@ -297,6 +615,9 @@ pub(crate) fn unflatten(arrays: Vec<Array>, rows: usize, what: &str) -> Result<T
 /// Drops the validity mask of columns without nulls and, when `drop_all_null`,
 /// columns that are null on every row.
 pub(crate) fn tidy(t: Table, drop_all_null: bool) -> Table {
+    if t.num_columns() == 0 {
+        return t;
+    }
     t.names()
         .iter()
         .zip(t.columns())
@@ -371,6 +692,55 @@ pub(crate) fn poly_to_data(pd: PolyData) -> Result<Data> {
         .filter(|&b| b)
         .count()
         > 1;
+
+    // Fast path: mesh-only PolyData (no verts or lines).
+    if nv == 0 && nl == 0 {
+        let track_source = pd.cell_data.num_columns() > 0;
+        let mut fan = if track_source {
+            PolygonFan::with_source(np + ns)
+        } else {
+            PolygonFan::with_capacity(np + ns)
+        };
+        let mut ids = Vec::with_capacity(8);
+        for c in 0..np {
+            let cell = pd.polys.cell(c);
+            if cell.len() == 3 {
+                fan.push_tri([cell[0] as u32, cell[1] as u32, cell[2] as u32], c as u32);
+            } else if cell.len() < 3 {
+                return Err(fmt_err!(
+                    "polygon cell {c} has {} points, needs at least 3",
+                    cell.len()
+                ));
+            } else {
+                ids.clear();
+                ids.extend(cell.iter().map(|&i| i as u32));
+                fan.push(&ids, c as u32);
+            }
+        }
+        for c in 0..ns {
+            let cell = pd.strips.cell(c);
+            if cell.len() < 3 {
+                return Err(fmt_err!(
+                    "strip cell {c} has {} points, needs at least 3",
+                    cell.len()
+                ));
+            }
+            ids.clear();
+            ids.extend(cell.iter().map(|&i| i as u32));
+            fan.strip(&ids, (np + c) as u32, false);
+        }
+        let vt = tidy(pd.point_data, false);
+        let ft = if track_source {
+            tidy(pd.cell_data.take(&fan.source), false)
+        } else {
+            Table::new(fan.tris.len())
+        };
+        return Ok(Data {
+            mesh: Some(fan.into_mesh(pd.points, vt, ft)?),
+            ..Data::default()
+        });
+    }
+
     let mut data = Data::default();
     if nv > 0 {
         let (ids, cell): (Vec<u32>, Vec<u32>) = (0..nv)
@@ -439,38 +809,42 @@ pub(crate) fn poly_to_data(pd: PolyData) -> Result<Data> {
             .with_vertex_attributes(tidy(pd.point_data.take(&vids), multi))?;
         data.polylines = Some(pl);
     }
-    if np + ns > 0 || nv + nl == 0 {
-        let (keep, remap) = if nv + nl == 0 {
-            ((0..n as u32).collect(), (0..n as u32).collect())
+    if np + ns > 0 {
+        let (keep, remap) = compact_mesh_vertices(
+            n,
+            pd.verts
+                .conn
+                .iter()
+                .chain(&pd.lines.conn)
+                .map(|&i| i as usize),
+            pd.polys
+                .conn
+                .iter()
+                .chain(&pd.strips.conn)
+                .map(|&i| i as usize),
+        );
+        let track_source = pd.cell_data.num_columns() > 0;
+        let mut fan = if track_source {
+            PolygonFan::with_source(np + ns)
         } else {
-            compact_mesh_vertices(
-                n,
-                pd.verts
-                    .conn
-                    .iter()
-                    .chain(&pd.lines.conn)
-                    .map(|&i| i as usize),
-                pd.polys
-                    .conn
-                    .iter()
-                    .chain(&pd.strips.conn)
-                    .map(|&i| i as usize),
-            )
+            PolygonFan::with_capacity(np + ns)
         };
-        let mut fan = PolygonFan::default();
+        let mut ids = Vec::with_capacity(8);
         let base = (nv + nl) as u32;
         for (sec, cells, start) in [
             ("polygon", &pd.polys, base),
             ("strip", &pd.strips, base + np as u32),
         ] {
             for c in 0..cells.len() {
-                let ids: Vec<u32> = cells.cell(c).iter().map(|&i| remap[i as usize]).collect();
-                if ids.len() < 3 {
+                let cell = cells.cell(c);
+                if cell.len() < 3 {
                     return Err(fmt_err!(
                         "{sec} cell {c} has {} points, needs at least 3",
-                        ids.len()
+                        cell.len()
                     ));
                 }
+                ids.clear();
+                ids.extend(cell.iter().map(|&i| remap[i as usize]));
                 if sec == "polygon" {
                     fan.push(&ids, start + c as u32);
                 } else {
@@ -480,29 +854,66 @@ pub(crate) fn poly_to_data(pd: PolyData) -> Result<Data> {
         }
         let vertices = keep.iter().map(|&i| pd.points[i as usize]).collect();
         let vt = tidy(pd.point_data.take(&keep), multi);
-        let ft = tidy(pd.cell_data.take(&fan.source), multi);
+        let ft = if track_source {
+            tidy(pd.cell_data.take(&fan.source), multi)
+        } else {
+            Table::new(fan.tris.len())
+        };
         data.mesh = Some(fan.into_mesh(vertices, vt, ft)?);
     }
     Ok(data)
 }
 
+/// Builds `(polys, cell_data)` for a mesh without allocating `Vec<Vec<u32>>`.
+pub(crate) fn mesh_polys_and_table(m: &Mesh) -> Result<(Cells, Table)> {
+    let tris = m.triangles();
+    if !has_polygon_column(m)? {
+        let mut cells = Cells::with_capacity(tris.len(), tris.len() * 3);
+        for (i, &[a, b, c]) in tris.iter().enumerate() {
+            cells.conn.push(a as i64);
+            cells.conn.push(b as i64);
+            cells.conn.push(c as i64);
+            cells.offsets.push(((i + 1) * 3) as i64);
+        }
+        return Ok((cells, m.face_attributes().clone()));
+    }
+    let groups = polygon_groups(m)?;
+    let mut cells = Cells::with_capacity(groups.len(), tris.len() * 3);
+    let mut corners = Vec::with_capacity(8);
+    let mut first = Vec::with_capacity(groups.len());
+    for g in &groups {
+        polygon_corners(tris, g, &mut corners);
+        cells.push(corners.iter().map(|&i| i as i64));
+        first.push(g.start as u32);
+    }
+    let ft = if m.face_attributes().num_columns() <= 1 {
+        Table::new(groups.len())
+    } else {
+        m.face_attributes()
+            .clone()
+            .without_column("polygon")
+            .take(&first)
+    };
+    Ok((cells, ft))
+}
+
 /// Mesh vertices, then polyline vertices, then points; cells as verts (one per
 /// point), lines (closed parts repeat their first id) and polygons. Features
 /// with several parts carry a `wireframes_feature` line column.
-pub(crate) fn data_to_poly(data: &Data) -> Result<PolyData> {
+pub(crate) fn data_to_poly_ref(data: DataRef<'_>) -> Result<PolyData> {
     let mut points: Vec<[f64; 3]> = Vec::new();
     let mut vtables = Vec::new();
     let (mut verts, mut lines, mut polys) = (Cells::new(), Cells::new(), Cells::new());
-    if let Some(m) = &data.mesh {
+    if let Some(m) = data.mesh {
         points.extend_from_slice(m.vertices());
         vtables.push(m.vertex_attributes().clone());
     }
     let pl_base = points.len() as i64;
-    if let Some(pl) = &data.polylines {
+    if let Some(pl) = data.polylines {
         points.extend_from_slice(pl.vertices());
         vtables.push(pl.vertex_attributes().clone());
     }
-    if let Some(ps) = &data.points {
+    if let Some(ps) = data.points {
         let base = points.len() as i64;
         points.extend_from_slice(ps.coords());
         vtables.push(ps.attributes().clone());
@@ -511,14 +922,11 @@ pub(crate) fn data_to_poly(data: &Data) -> Result<PolyData> {
         }
     }
     let mut ctables = vec![Table::new(verts.len())];
-    if let Some(pl) = &data.polylines {
-        if [
-            Some(pl.attributes()),
-            data.mesh.as_ref().map(Mesh::face_attributes),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|t| t.column(FEATURE).is_some())
+    if let Some(pl) = data.polylines {
+        if [Some(pl.attributes()), data.mesh.map(Mesh::face_attributes)]
+            .into_iter()
+            .flatten()
+            .any(|t| t.column(FEATURE).is_some())
         {
             return Err(unsup!(
                 "column {FEATURE:?} is reserved for the feature of each polyline part; rename it"
@@ -550,11 +958,9 @@ pub(crate) fn data_to_poly(data: &Data) -> Result<PolyData> {
         }
         ctables.push(t);
     }
-    if let Some(m) = &data.mesh {
-        let (ps, t) = polygons(m)?;
-        for p in ps {
-            polys.push(p.into_iter().map(i64::from));
-        }
+    if let Some(m) = data.mesh {
+        let (ps, t) = mesh_polys_and_table(m)?;
+        polys = ps;
         ctables.push(t);
     }
     Ok(PolyData {
@@ -621,21 +1027,34 @@ pub(crate) fn grid_to_data(g: UnstructuredGrid) -> Result<Data> {
             ..Data::default()
         });
     }
-    let mut fan = PolygonFan::default();
-    for c in 0..g.cell_types.len() {
-        let ids: Vec<u32> = g.connectivity[g.offsets[c] as usize..g.offsets[c + 1] as usize]
-            .iter()
-            .map(|&i| i as u32)
-            .collect();
-        if ids.len() < 3 {
+    let nc = g.cell_types.len();
+    let track_source = g.cell_data.num_columns() > 0;
+    let mut fan = if track_source {
+        PolygonFan::with_source(nc)
+    } else {
+        PolygonFan::with_capacity(nc)
+    };
+    let mut ids = Vec::with_capacity(8);
+    for c in 0..nc {
+        let cell = &g.connectivity[g.offsets[c] as usize..g.offsets[c + 1] as usize];
+        if cell.len() == 3 {
+            fan.push_tri([cell[0] as u32, cell[1] as u32, cell[2] as u32], c as u32);
+        } else if cell.len() < 3 {
             return Err(fmt_err!(
                 "cell {c} has {} points, needs at least 3",
-                ids.len()
+                cell.len()
             ));
+        } else {
+            ids.clear();
+            ids.extend(cell.iter().map(|&i| i as u32));
+            fan.push(&ids, c as u32);
         }
-        fan.push(&ids, c as u32);
     }
-    let ft = tidy(g.cell_data.take(&fan.source), false);
+    let ft = if track_source {
+        tidy(g.cell_data.take(&fan.source), false)
+    } else {
+        Table::new(fan.tris.len())
+    };
     let mesh = fan.into_mesh(g.points, tidy(g.point_data, false), ft)?;
     Ok(Data {
         mesh: Some(mesh),
@@ -643,28 +1062,16 @@ pub(crate) fn grid_to_data(g: UnstructuredGrid) -> Result<Data> {
     })
 }
 
-/// Triangles as VTK_TRIANGLE (5), rebuilt polygons as VTK_POLYGON (7).
-pub(crate) fn mesh_to_grid(m: &Mesh) -> Result<UnstructuredGrid> {
-    let (ps, cell_data) = polygons(m)?;
-    let mut cells = Cells::new();
-    let mut cell_types = Vec::with_capacity(ps.len());
-    for p in ps {
-        cell_types.push(if p.len() == 3 { 5 } else { 7 });
-        cells.push(p.into_iter().map(i64::from));
-    }
-    Ok(UnstructuredGrid {
-        points: m.vertices().to_vec(),
-        cell_types,
-        offsets: cells.offsets,
-        connectivity: cells.conn,
-        faces: None,
-        point_data: m.vertex_attributes().clone(),
-        cell_data,
-    })
-}
-
 pub(crate) fn to_points(v: Vec<f64>) -> Vec<[f64; 3]> {
-    v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect()
+    let n = v.len() / 3;
+    let mut out = vec![[0.0; 3]; n];
+    if n > 0 {
+        // SAFETY: `[f64; 3]` has the same layout as 3 contiguous `f64`s.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), out.as_mut_ptr().cast::<f64>(), n * 3);
+        }
+    }
+    out
 }
 
 struct Legacy<'a> {
@@ -674,7 +1081,7 @@ struct Legacy<'a> {
 
 impl<'a> Legacy<'a> {
     fn err(&self, m: impl Into<String>) -> Error {
-        Error::format_at(self.s.line, m)
+        Error::format_at(self.s.line(), m)
     }
 
     fn line_tokens(&mut self) -> Option<Vec<String>> {
@@ -695,17 +1102,17 @@ impl<'a> Legacy<'a> {
     }
 
     /// Locates the `k`-th value of an array whose data starts at `pos`. `line`
-    /// counts the newlines before `pos`, so a token is on `self.s.line + 1`.
+    /// counts the newlines before `pos`, so a token is on `self.s.line() + 1`.
     fn not_finite(&mut self, pos: usize, line: u64, k: usize, size: usize) -> Error {
         let m = format!("point {} coordinate {} is not finite", k / 3, k % 3);
         if self.binary {
             return fmt_err!("{m} (at byte {})", pos + k * size);
         }
-        (self.s.pos, self.s.line) = (pos, line);
+        self.s = Scanner::at(self.s.b, pos, line);
         for _ in 0..=k {
             self.s.next_token();
         }
-        Error::format_at(self.s.line + 1, m)
+        Error::format_at(self.s.line() + 1, m)
     }
 
     fn need_line(&mut self, what: &str) -> Result<Vec<String>> {
@@ -721,15 +1128,82 @@ impl<'a> Legacy<'a> {
                 .ok_or_else(|| self.err(format!("binary data for {n} values ends early")))?;
             return Values::decode(ty, slice, true);
         }
-        let mut toks = Vec::with_capacity(n.min(self.s.b.len() / 2 + 1));
-        for _ in 0..n {
-            let t = self
-                .s
-                .next_token()
-                .ok_or_else(|| self.err(format!("file ends before {n} values")))?;
-            toks.push(std::str::from_utf8(t).map_err(|_| self.err("non-text value"))?);
+        let cap = n.min(self.s.b.len() / 2 + 1);
+        match ty {
+            Ty::F32 | Ty::F64 => {
+                let mut out = Vec::with_capacity(cap);
+                for _ in 0..n {
+                    let t = self
+                        .s
+                        .next_token()
+                        .ok_or_else(|| self.err(format!("file ends before {n} values")))?;
+                    let v = parse_f64_bytes(t).ok_or_else(|| {
+                        if std::str::from_utf8(t).is_err() {
+                            self.err("non-text value")
+                        } else {
+                            self.err(format!("cannot parse {:?} as a number", lossy(t)))
+                        }
+                    })?;
+                    out.push(v);
+                }
+                Ok(Values::F64(out))
+            }
+            Ty::U8 => {
+                let mut out = Vec::with_capacity(cap);
+                for _ in 0..n {
+                    let t = self
+                        .s
+                        .next_token()
+                        .ok_or_else(|| self.err(format!("file ends before {n} values")))?;
+                    let v = parse_u32_bytes(t)
+                        .and_then(|x| u8::try_from(x).ok())
+                        .ok_or_else(|| {
+                            if std::str::from_utf8(t).is_err() {
+                                self.err("non-text value")
+                            } else {
+                                self.err(format!("cannot parse {:?} as a number", lossy(t)))
+                            }
+                        })?;
+                    out.push(v);
+                }
+                Ok(Values::U8(out))
+            }
+            Ty::U64 => {
+                let mut out = Vec::with_capacity(cap);
+                for _ in 0..n {
+                    let t = self
+                        .s
+                        .next_token()
+                        .ok_or_else(|| self.err(format!("file ends before {n} values")))?;
+                    let s = std::str::from_utf8(t).map_err(|_| self.err("non-text value"))?;
+                    let v = s
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|x| i64::try_from(x).ok())
+                        .ok_or_else(|| self.err(format!("cannot parse {s:?} as a number")))?;
+                    out.push(v);
+                }
+                Ok(Values::I64(out))
+            }
+            _ => {
+                let mut out = Vec::with_capacity(cap);
+                for _ in 0..n {
+                    let t = self
+                        .s
+                        .next_token()
+                        .ok_or_else(|| self.err(format!("file ends before {n} values")))?;
+                    let v = parse_i64_bytes(t).ok_or_else(|| {
+                        if std::str::from_utf8(t).is_err() {
+                            self.err("non-text value")
+                        } else {
+                            self.err(format!("cannot parse {:?} as a number", lossy(t)))
+                        }
+                    })?;
+                    out.push(v);
+                }
+                Ok(Values::I64(out))
+            }
         }
-        Values::parse_text(ty, &toks).map_err(|e| self.err(e.to_string()))
     }
 
     fn read_attr_array(
@@ -756,20 +1230,20 @@ impl<'a> Legacy<'a> {
         {
             let t = self.need_line("OFFSETS")?;
             let offsets = self
-                .values(a, legacy_ty(&t, 1, self.s.line)?)?
-                .to_i64("offsets")?;
+                .values(a, legacy_ty(&t, 1, self.s.line())?)?
+                .into_i64("offsets")?;
             let t = self.need_line("CONNECTIVITY")?;
             if !t[0].eq_ignore_ascii_case("CONNECTIVITY") {
                 return Err(self.err(format!("expected CONNECTIVITY, found {:?}", t[0])));
             }
             let conn = self
-                .values(b, legacy_ty(&t, 1, self.s.line)?)?
-                .to_i64("connectivity")?;
+                .values(b, legacy_ty(&t, 1, self.s.line())?)?
+                .into_i64("connectivity")?;
             let offsets = if offsets.is_empty() { vec![0] } else { offsets };
             return Ok(Cells { offsets, conn });
         }
-        let v = self.values(b, Ty::I32)?.to_i64("cells")?;
-        let mut cells = Cells::new();
+        let v = self.values(b, Ty::I32)?.into_i64("cells")?;
+        let mut cells = Cells::with_capacity(a, b.saturating_sub(a));
         let mut i = 0;
         for k in 0..a {
             let short = || fmt_err!("cell list ends inside cell {k}");
@@ -884,7 +1358,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
     let (mut point_arrays, mut cell_arrays) = (Vec::new(), Vec::new());
     let (mut point_rows, mut cell_rows, mut target) = (None, None, None);
     while let Some(t) = c.line_tokens() {
-        let line = c.s.line;
+        let line = c.s.line();
         let key = t[0].to_ascii_uppercase();
         let rows = match target {
             Some(true) => point_rows.unwrap_or(0),
@@ -910,11 +1384,12 @@ pub fn read(r: &[u8]) -> Result<Data> {
             "POINTS" => {
                 let (n, ty) = (count(&t, 1, line)?, legacy_ty(&t, 2, line)?);
                 let n3 = n.checked_mul(3).ok_or_else(|| c.err("too many points"))?;
-                let (pos, at) = (c.s.pos, c.s.line);
-                points = to_points(c.values(n3, ty)?.to_f64());
-                if let Some(k) = points.iter().flatten().position(|x| !x.is_finite()) {
+                let (pos, at) = (c.s.pos, c.s.line());
+                let vals = c.values(n3, ty)?;
+                if let Some(k) = vals.first_non_finite() {
                     return Err(c.not_finite(pos, at, k, ty.size()));
                 }
+                points = to_points(vals.into_f64());
             }
             "VERTICES" | "LINES" | "POLYGONS" | "TRIANGLE_STRIPS" | "CELLS" => {
                 let cs = c.cells(count(&t, 1, line)?, count(&t, 2, line)?)?;
@@ -930,7 +1405,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
             "CELL_TYPES" => {
                 types = Some(
                     c.values(count(&t, 1, line)?, Ty::I32)?
-                        .to_i64("cell types")?,
+                        .into_i64("cell types")?,
                 )
             }
             "POINT_DATA" | "CELL_DATA" => {
@@ -982,7 +1457,8 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 };
                 let mut a = c.read_attr_array(name, rows, ncomp, ty)?;
                 if key == "COLOR_SCALARS" && c.binary {
-                    a.values = Values::F64(a.values.to_f64().iter().map(|v| v / 255.0).collect());
+                    a.values =
+                        Values::F64(a.values.into_f64().into_iter().map(|v| v / 255.0).collect());
                 }
                 push(a, &c)?;
             }
@@ -999,7 +1475,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
                         c.skip_metadata();
                         a = c.need_line("a field array")?;
                     }
-                    let line = c.s.line;
+                    let line = c.s.line();
                     let (ncomp, ntuples, ty) = (
                         count(&a, 1, line)?,
                         count(&a, 2, line)?,
@@ -1074,35 +1550,84 @@ struct LegacyWriter {
     binary: bool,
 }
 
-fn write_ascii_vals<T>(out: &mut Vec<u8>, xs: &[T], mut fmt: impl FnMut(&mut Vec<u8>, &T)) {
-    for chunk in xs.chunks(9) {
-        for (i, x) in chunk.iter().enumerate() {
-            if i > 0 {
-                out.push(b' ');
+fn write_ascii_rows(
+    out: &mut Vec<u8>,
+    total: usize,
+    est_bytes: usize,
+    fmt_item: impl Fn(&mut Vec<u8>, usize) + Sync,
+) {
+    let n_lines = total.div_ceil(9);
+    par_format_into(out, n_lines, 512, est_bytes * 9 + 9, |buf, line_range| {
+        for line in line_range {
+            let start = line * 9;
+            let end = (start + 9).min(total);
+            for i in start..end {
+                if i > start {
+                    buf.push(b' ');
+                }
+                fmt_item(buf, i);
             }
-            fmt(out, x);
+            buf.push(b'\n');
         }
-        out.push(b'\n');
-    }
+    });
 }
 
 impl LegacyWriter {
-    fn values(&mut self, v: &Values, int32: bool) {
+    fn values_ref(&mut self, v: &ValuesRef<'_>) {
         if self.binary {
-            v.encode(true, int32, &mut self.out);
+            v.encode_into(true, &mut self.out);
             self.out.push(b'\n');
             return;
         }
-        match v {
-            Values::F64(v) => write_ascii_vals(&mut self.out, v, |o, &x| {
-                o.extend_from_slice(fmt_f64(x).as_bytes())
+        match *v {
+            ValuesRef::F64(xs) => write_ascii_rows(&mut self.out, xs.len(), 14, |o, i| {
+                push_f64(o, xs[i]);
             }),
-            Values::I64(v) => write_ascii_vals(&mut self.out, v, |o, x| {
-                let _ = write!(o, "{x}");
+            ValuesRef::Points(ps) => {
+                write_ascii_rows(&mut self.out, ps.len() * 3, 14, |o, i| {
+                    push_f64(o, ps[i / 3][i % 3]);
+                });
+            }
+            ValuesRef::I64(xs) => write_ascii_rows(&mut self.out, xs.len(), 8, |o, i| {
+                push_i64(o, xs[i]);
             }),
-            Values::U8(v) => write_ascii_vals(&mut self.out, v, |o, x| {
-                let _ = write!(o, "{x}");
+            ValuesRef::U8(xs) | ValuesRef::U8AsI32(xs) => {
+                write_ascii_rows(&mut self.out, xs.len(), 4, |o, i| {
+                    push_u64(o, xs[i] as u64);
+                });
+            }
+            ValuesRef::Bool(xs) => write_ascii_rows(&mut self.out, xs.len(), 2, |o, i| {
+                o.push(b'0' + xs[i] as u8);
             }),
+            ValuesRef::ValidMask(col) => {
+                write_ascii_rows(&mut self.out, col.len(), 2, |o, i| {
+                    o.push(b'0' + col.is_valid(i) as u8);
+                });
+            }
+            ValuesRef::TriConn(tris) => {
+                write_ascii_rows(&mut self.out, tris.len() * 3, 8, |o, i| {
+                    push_u64(o, tris[i / 3][i % 3] as u64);
+                });
+            }
+            ValuesRef::TriOffsets {
+                n_tris,
+                leading_zero,
+            } => {
+                let first = usize::from(!leading_zero);
+                write_ascii_rows(
+                    &mut self.out,
+                    n_tris + usize::from(leading_zero),
+                    8,
+                    |o, i| {
+                        push_usize(o, (i + first) * 3);
+                    },
+                );
+            }
+            ValuesRef::ConstU8 { val, len } => {
+                write_ascii_rows(&mut self.out, len, 4, |o, _| {
+                    push_u64(o, val as u64);
+                });
+            }
         }
     }
 
@@ -1113,34 +1638,39 @@ impl LegacyWriter {
             offsets.len(),
             conn.len()
         );
-        self.values(&Values::I64(offsets.to_vec()), false);
+        self.values_ref(&ValuesRef::I64(offsets));
         self.out.extend_from_slice(b"CONNECTIVITY vtktypeint64\n");
-        self.values(&Values::I64(conn.to_vec()), false);
+        self.values_ref(&ValuesRef::I64(conn));
     }
 
-    fn arrays(&mut self, key: &str, rows: usize, arrays: &[Array]) {
+    fn arrays(&mut self, key: &str, rows: usize, arrays: &[ArrayRef<'_>]) {
         if arrays.is_empty() {
             return;
         }
         let _ = write!(self.out, "{key} {rows}\nFIELD FieldData {}\n", arrays.len());
         for a in arrays {
-            let ty = match a.values {
-                Values::F64(_) => "double",
-                Values::I64(_) => "vtktypeint64",
-                Values::U8(_) => "unsigned_char",
-            };
-            let _ = writeln!(self.out, "{} {} {rows} {ty}", encode_name(&a.name), a.ncomp);
-            self.values(&a.values, false);
+            let _ = writeln!(
+                self.out,
+                "{} {} {rows} {}",
+                encode_name(&a.name),
+                a.ncomp,
+                a.values.vtk_type_legacy()
+            );
+            self.values_ref(&a.values);
         }
     }
 
     fn points(&mut self, p: &[[f64; 3]]) {
         let _ = writeln!(self.out, "POINTS {} double", p.len());
-        self.values(&Values::F64(p.iter().flatten().copied().collect()), false);
+        self.values_ref(&ValuesRef::Points(p));
     }
 }
 
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_ref(data.as_ref(), opts)
+}
+
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
     let mut w = LegacyWriter {
         out: Vec::new(),
         binary: !opts.ascii,
@@ -1150,7 +1680,7 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         "# vtk DataFile Version 5.1\nwireframes\n{}",
         if w.binary { "BINARY" } else { "ASCII" }
     );
-    let (pa, ca, n_pts, n_cells) = if let Some(g) = &data.grid {
+    if let Some(g) = data.grid {
         if data.mesh.is_some() || data.polylines.is_some() || data.points.is_some() {
             return Err(Error::Unsupported(
                 "a vtk file holds either a grid or surface data, not both".into(),
@@ -1164,39 +1694,79 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
                 "legacy vtk cannot store polyhedron faces; write .vtu".into(),
             ));
         }
-        let (pa, ca) = (
-            flatten(&g.point_data, opts, "vtk")?,
-            flatten(&g.cell_data, opts, "vtk")?,
-        );
+        let pa = flatten_ref(&g.point_data, opts, "vtk")?;
+        let ca = flatten_ref(&g.cell_data, opts, "vtk")?;
+        w.out
+            .reserve(g.points.len() * 24 + g.connectivity.len() * 8 + 256);
         w.out.extend_from_slice(b"DATASET UNSTRUCTURED_GRID\n");
         w.points(&g.points);
         w.cells("CELLS", &g.offsets, &g.connectivity);
         let _ = writeln!(w.out, "CELL_TYPES {}", g.cell_types.len());
-        w.values(
-            &Values::I64(g.cell_types.iter().map(|&t| t as i64).collect()),
-            true,
-        );
-        (pa, ca, g.points.len(), g.cell_types.len())
-    } else {
-        let pd = data_to_poly(data)?;
-        let (pa, ca) = (
-            flatten(&pd.point_data, opts, "vtk")?,
-            flatten(&pd.cell_data, opts, "vtk")?,
-        );
-        w.out.extend_from_slice(b"DATASET POLYDATA\n");
-        w.points(&pd.points);
-        for (key, c) in [
-            ("VERTICES", &pd.verts),
-            ("LINES", &pd.lines),
-            ("POLYGONS", &pd.polys),
-        ] {
-            if c.len() > 0 {
-                w.cells(key, &c.offsets, &c.conn);
+        w.values_ref(&ValuesRef::U8AsI32(&g.cell_types));
+        w.arrays("POINT_DATA", g.points.len(), &pa);
+        w.arrays("CELL_DATA", g.cell_types.len(), &ca);
+        return Ok(w.out);
+    }
+
+    // Direct zero-copy fast path for mesh-only Data.
+    if let Some(m) = data.mesh
+        && data.polylines.is_none()
+        && data.points.is_none()
+    {
+        if !has_polygon_column(m)? {
+            let pa = flatten_ref(m.vertex_attributes(), opts, "vtk")?;
+            let ca = flatten_ref(m.face_attributes(), opts, "vtk")?;
+            let verts = m.vertices();
+            let tris = m.triangles();
+            w.out.reserve(verts.len() * 24 + tris.len() * 32 + 256);
+            w.out.extend_from_slice(b"DATASET POLYDATA\n");
+            w.points(verts);
+            if !tris.is_empty() {
+                let _ = write!(
+                    w.out,
+                    "POLYGONS {} {}\nOFFSETS vtktypeint64\n",
+                    tris.len() + 1,
+                    tris.len() * 3
+                );
+                w.values_ref(&ValuesRef::TriOffsets {
+                    n_tris: tris.len(),
+                    leading_zero: true,
+                });
+                w.out.extend_from_slice(b"CONNECTIVITY vtktypeint64\n");
+                w.values_ref(&ValuesRef::TriConn(tris));
             }
+            w.arrays("POINT_DATA", verts.len(), &pa);
+            w.arrays("CELL_DATA", tris.len(), &ca);
+            return Ok(w.out);
         }
-        (pa, ca, pd.points.len(), pd.cell_data.rows())
-    };
-    w.arrays("POINT_DATA", n_pts, &pa);
-    w.arrays("CELL_DATA", n_cells, &ca);
+        let (polys, cell_table) = mesh_polys_and_table(m)?;
+        let pa = flatten_ref(m.vertex_attributes(), opts, "vtk")?;
+        let ca = flatten_ref(&cell_table, opts, "vtk")?;
+        w.out.extend_from_slice(b"DATASET POLYDATA\n");
+        w.points(m.vertices());
+        if polys.len() > 0 {
+            w.cells("POLYGONS", &polys.offsets, &polys.conn);
+        }
+        w.arrays("POINT_DATA", m.n_vertices(), &pa);
+        w.arrays("CELL_DATA", polys.len(), &ca);
+        return Ok(w.out);
+    }
+
+    let pd = data_to_poly_ref(data)?;
+    let pa = flatten_ref(&pd.point_data, opts, "vtk")?;
+    let ca = flatten_ref(&pd.cell_data, opts, "vtk")?;
+    w.out.extend_from_slice(b"DATASET POLYDATA\n");
+    w.points(&pd.points);
+    for (key, c) in [
+        ("VERTICES", &pd.verts),
+        ("LINES", &pd.lines),
+        ("POLYGONS", &pd.polys),
+    ] {
+        if c.len() > 0 {
+            w.cells(key, &c.offsets, &c.conn);
+        }
+    }
+    w.arrays("POINT_DATA", pd.points.len(), &pa);
+    w.arrays("CELL_DATA", pd.cell_data.rows(), &ca);
     Ok(w.out)
 }

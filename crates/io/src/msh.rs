@@ -1,15 +1,16 @@
 //! Gmsh MSH. Reads 4.1 and 2.x, ASCII and little-endian binary; writes 4.1.
 
-use std::collections::HashMap;
 use std::io::Write;
 
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
 use crate::common::{
-    FromBytes, PolygonFan, SKIP_HINT, Scanner, fits_exact_f64, lossy, mesh_only, tris_and_quads,
-    unsup, unsupported_column,
+    FromBytes, FxHashMap, PolygonFan, SKIP_HINT, Scanner, all_finite_f64, fits_exact_f64,
+    fx_map_with_capacity, has_polygon_column, lossy, mesh_only_ref, par_format_into,
+    parse_f64_bytes, parse_i64_bytes, parse_usize_bytes, push_f64, push_i64, push_usize, push_xyz,
+    tris_and_quads, unsup, unsupported_column,
 };
-use crate::{Data, WriteOptions};
+use crate::{Data, DataRef, WriteOptions};
 
 /// Nodes of each Gmsh element type up to fourth order; type 0 does not exist.
 const NODES: [usize; 32] = [
@@ -19,6 +20,7 @@ const NODES: [usize; 32] = [
 
 /// Corner nodes of a surface element type; high-order elements list their
 /// corners first.
+#[inline]
 fn corners(kind: i64) -> Option<usize> {
     match kind {
         2 | 9 | 20..=25 => Some(3),
@@ -27,6 +29,7 @@ fn corners(kind: i64) -> Option<usize> {
     }
 }
 
+#[inline]
 fn dimension(kind: i64) -> usize {
     match kind {
         15 => 0,
@@ -46,62 +49,112 @@ impl<'a> Cursor<'a> {
         if self.binary {
             Error::format(format!("byte {}: {}", self.s.pos, message.into()))
         } else {
-            Error::format_at(self.s.line, message)
+            Error::format_at(self.s.line(), message)
         }
     }
 
     /// The next non-blank line, trimmed.
+    #[inline]
     fn line(&mut self) -> Option<&'a [u8]> {
         self.s.skip_ws();
         (self.s.pos < self.s.b.len()).then(|| self.s.rest_of_line(true))
     }
 
+    #[inline]
+    fn next_tok(&mut self, what: &str) -> Result<&'a [u8]> {
+        self.s
+            .next_token()
+            .ok_or_else(|| self.fail(format!("file ends before {what}")))
+    }
+
     /// A whitespace-separated text token, in both ASCII and binary files.
     fn text<T: std::str::FromStr>(&mut self, what: &str) -> Result<T> {
-        let tok = self
-            .s
-            .next_token()
-            .ok_or_else(|| self.fail(format!("file ends before {what}")))?;
+        let tok = self.next_tok(what)?;
         std::str::from_utf8(tok)
             .ok()
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
     }
 
+    #[inline]
+    fn text_i64(&mut self, what: &str) -> Result<i64> {
+        let tok = self.next_tok(what)?;
+        parse_i64_bytes(tok)
+            .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
+    }
+
+    #[inline]
+    fn text_u64(&mut self, what: &str) -> Result<u64> {
+        let tok = self.next_tok(what)?;
+        parse_usize_bytes(tok)
+            .map(|v| v as u64)
+            .or_else(|| std::str::from_utf8(tok).ok()?.parse::<u64>().ok())
+            .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
+    }
+
+    #[inline]
+    fn text_usize(&mut self, what: &str) -> Result<usize> {
+        let tok = self.next_tok(what)?;
+        parse_usize_bytes(tok)
+            .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
+    }
+
+    #[inline]
+    fn text_f64(&mut self, what: &str) -> Result<f64> {
+        let tok = self.next_tok(what)?;
+        parse_f64_bytes(tok)
+            .ok_or_else(|| self.fail(format!("expected {what}, found {:?}", lossy(tok))))
+    }
+
+    #[inline]
     fn bin<T: FromBytes>(&mut self, what: &str) -> Result<T> {
         self.s
             .read_le()
             .ok_or_else(|| self.fail(format!("file ends before {what}")))
     }
 
-    fn val<T: FromBytes + std::str::FromStr>(&mut self, what: &str) -> Result<T> {
+    #[inline]
+    fn val_f64(&mut self, what: &str) -> Result<f64> {
         if self.binary {
-            self.bin(what)
+            self.bin::<f64>(what)
         } else {
-            self.text(what)
+            self.text_f64(what)
+        }
+    }
+
+    #[inline]
+    fn val_u64(&mut self, what: &str) -> Result<u64> {
+        if self.binary {
+            self.bin::<u64>(what)
+        } else {
+            self.text_u64(what)
         }
     }
 
     /// A 4-byte signed int in binary files.
+    #[inline]
     fn int(&mut self, what: &str) -> Result<i64> {
         if self.binary {
             self.bin::<i32>(what).map(i64::from)
         } else {
-            self.text(what)
+            self.text_i64(what)
         }
     }
 
+    #[inline]
     fn pos_tag(&mut self, what: &str) -> Result<u64> {
         let t = self.int(what)?;
         u64::try_from(t).map_err(|_| self.fail(format!("tag {t} is negative")))
     }
 
+    #[inline]
     fn xyz(&mut self) -> Result<[f64; 3]> {
-        Ok([self.val("x")?, self.val("y")?, self.val("z")?])
+        Ok([self.val_f64("x")?, self.val_f64("y")?, self.val_f64("z")?])
     }
 
+    #[inline]
     fn count(&mut self, what: &str) -> Result<usize> {
-        let n: u64 = self.val(what)?;
+        let n = self.val_u64(what)?;
         usize::try_from(n).map_err(|_| self.fail(format!("{what} {n} is too large")))
     }
 
@@ -113,6 +166,63 @@ impl<'a> Cursor<'a> {
             }
         }
         Err(self.fail(format!("file ends before {marker}")))
+    }
+}
+
+/// Tag-to-row lookup using a dense `Vec<u32>` when tags fit a compact range,
+/// with automatic `FxHashMap<u64, u32>` fallback for out-of-range or sparse tags.
+#[derive(Default)]
+struct TagMap {
+    dense: Vec<u32>,
+    dense_min: u64,
+    sparse: FxHashMap<u64, u32>,
+}
+
+impl TagMap {
+    fn configure_dense(&mut self, num_items: usize, min_tag: u64, max_tag: u64) {
+        if self.dense.is_empty() && self.sparse.is_empty() && num_items > 0 && min_tag <= max_tag {
+            let span = max_tag - min_tag;
+            let limit = (num_items as u64).saturating_mul(4).min(64_000_000);
+            if span <= limit {
+                self.dense = vec![u32::MAX; span as usize + 1];
+                self.dense_min = min_tag;
+                return;
+            }
+        }
+        self.sparse.reserve(num_items);
+    }
+
+    fn reserve_sparse(&mut self, n: usize) {
+        self.sparse.reserve(n);
+    }
+
+    /// Returns `true` if `tag` was already present (duplicate).
+    #[inline]
+    fn insert(&mut self, tag: u64, val: u32) -> bool {
+        if !self.dense.is_empty() && tag >= self.dense_min {
+            let idx = tag - self.dense_min;
+            if (idx as usize) < self.dense.len() {
+                let slot = &mut self.dense[idx as usize];
+                if *slot != u32::MAX {
+                    return true;
+                }
+                *slot = val;
+                return false;
+            }
+        }
+        self.sparse.insert(tag, val).is_some()
+    }
+
+    #[inline]
+    fn get(&self, tag: u64) -> Option<u32> {
+        if !self.dense.is_empty() && tag >= self.dense_min {
+            let idx = tag - self.dense_min;
+            if (idx as usize) < self.dense.len() {
+                let v = self.dense[idx as usize];
+                return (v != u32::MAX).then_some(v);
+            }
+        }
+        self.sparse.get(&tag).copied()
     }
 }
 
@@ -150,13 +260,8 @@ impl Fields {
 }
 
 /// Reads one data section; `rows_by_tag` maps tag to row index.
-fn read_data(
-    c: &mut Cursor,
-    fields: &mut Fields,
-    rows: usize,
-    rows_by_tag: &HashMap<u64, u32>,
-) -> Result<()> {
-    let strings: usize = c.text("the number of string tags")?;
+fn read_data(c: &mut Cursor, fields: &mut Fields, rows: usize, rows_by_tag: &TagMap) -> Result<()> {
+    let strings = c.text_usize("the number of string tags")?;
     let mut name = "data".to_string();
     for k in 0..strings {
         let line = c
@@ -166,11 +271,11 @@ fn read_data(
             name = unquote(line);
         }
     }
-    for _ in 0..c.text::<usize>("the number of real tags")? {
-        c.text::<f64>("a real tag")?;
+    for _ in 0..c.text_usize("the number of real tags")? {
+        c.text_f64("a real tag")?;
     }
-    let ints = (0..c.text::<usize>("the number of integer tags")?)
-        .map(|_| c.text::<i64>("an integer tag"))
+    let ints = (0..c.text_usize("the number of integer tags")?)
+        .map(|_| c.text_i64("an integer tag"))
         .collect::<Result<Vec<_>>>()?;
     let components = ints.get(1).copied().unwrap_or(1);
     let count = ints.get(2).copied().unwrap_or(0);
@@ -189,11 +294,11 @@ fn read_data(
         let tag = c.int("a data tag")?;
         let at = u64::try_from(tag)
             .ok()
-            .and_then(|t| rows_by_tag.get(&t))
-            .map(|&i| i as usize)
+            .and_then(|t| rows_by_tag.get(t))
+            .map(|i| i as usize)
             .ok_or_else(|| c.fail(format!("data {name:?} names unknown tag {tag}")))?;
         for (v, ok) in &mut values {
-            v[at] = c.val("a data value")?;
+            v[at] = c.val_f64("a data value")?;
             ok[at] = true;
         }
     }
@@ -218,15 +323,26 @@ fn unquote(line: &[u8]) -> String {
     lossy(inner).into_owned()
 }
 
-#[derive(Default)]
 struct Faces {
     fan: PolygonFan,
     physical: Vec<Option<i64>>,
-    tags: HashMap<u64, u32>,
+    tags: TagMap,
     skipped: [usize; 4],
 }
 
+impl Default for Faces {
+    fn default() -> Self {
+        Self {
+            fan: PolygonFan::with_source(0),
+            physical: Vec::new(),
+            tags: TagMap::default(),
+            skipped: [0; 4],
+        }
+    }
+}
+
 impl Faces {
+    #[inline]
     fn push_elem(
         &mut self,
         c: &Cursor,
@@ -240,15 +356,15 @@ impl Faces {
             self.skipped[dimension(kind)] += 1;
             return Ok(());
         };
-        let ids = node_tags[..n]
-            .iter()
-            .map(|&t| nodes.get(c, tag, t))
-            .collect::<Result<Vec<_>>>()?;
+        let mut ids = [0u32; 4];
+        for k in 0..n {
+            ids[k] = nodes.get(c, tag, node_tags[k])?;
+        }
         let e = self.physical.len() as u32;
-        if self.tags.insert(tag, e).is_some() {
+        if self.tags.insert(tag, e) {
             return Err(c.fail(format!("element tag {tag} appears twice")));
         }
-        self.fan.push(&ids, e);
+        self.fan.push(&ids[..n], e);
         self.physical.push(physical);
         Ok(())
     }
@@ -257,29 +373,31 @@ impl Faces {
 #[derive(Default)]
 struct Nodes {
     points: Vec<[f64; 3]>,
-    index: HashMap<u64, u32>,
+    index: TagMap,
 }
 
 impl Nodes {
+    #[inline]
     fn push(&mut self, c: &Cursor, tag: u64, p: [f64; 3]) -> Result<()> {
-        if p.iter().any(|x| !x.is_finite()) {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             return Err(c.fail(format!("node {tag} has a coordinate that is not finite")));
         }
-        if self.index.insert(tag, self.points.len() as u32).is_some() {
+        if self.index.insert(tag, self.points.len() as u32) {
             return Err(c.fail(format!("node tag {tag} appears twice")));
         }
         self.points.push(p);
         Ok(())
     }
 
+    #[inline]
     fn get(&self, c: &Cursor, element: u64, tag: u64) -> Result<u32> {
         self.index
-            .get(&tag)
-            .copied()
+            .get(tag)
             .ok_or_else(|| c.fail(format!("element {element} uses unknown node {tag}")))
     }
 }
 
+#[inline]
 fn node_count(c: &Cursor, kind: i64) -> Result<usize> {
     usize::try_from(kind)
         .ok()
@@ -295,10 +413,16 @@ fn node_count(c: &Cursor, kind: i64) -> Result<usize> {
 
 /// Reads `$Elements` of a 2.x file.
 fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
-    let n: usize = c.text("the number of elements")?;
+    let n = c.text_usize("the number of elements")?;
     if c.binary {
         c.s.rest_of_line(true);
     }
+    let est = n.min(c.s.b.len().saturating_sub(c.s.pos) / 8);
+    faces.fan.tris.reserve(est);
+    faces.fan.source.reserve(est);
+    faces.physical.reserve(est);
+    faces.tags.reserve_sparse(est);
+    let mut node_tags = Vec::with_capacity(8);
     let mut read = 0;
     while read < n {
         let (mut kind, mut group, mut tag_count) = (0, 1, 0);
@@ -324,9 +448,11 @@ fn elements_v2(c: &mut Cursor, nodes: &Nodes, faces: &mut Faces) -> Result<()> {
                     physical = Some(t.abs());
                 }
             }
-            let node_tags = (0..node_count(c, kind)?)
-                .map(|_| c.pos_tag("a node tag"))
-                .collect::<Result<Vec<_>>>()?;
+            let nc = node_count(c, kind)?;
+            node_tags.clear();
+            for _ in 0..nc {
+                node_tags.push(c.pos_tag("a node tag")?);
+            }
             faces.push_elem(c, nodes, kind, tag, &node_tags, physical)?;
             read += 1;
         }
@@ -344,7 +470,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
         binary: false,
     };
     let mut v4: Option<bool> = None;
-    let (mut names, mut entity_physical) = (HashMap::new(), HashMap::new());
+    let (mut names, mut entity_physical) = (FxHashMap::default(), FxHashMap::default());
     let mut several_groups = 0usize;
     let (mut nodes, mut faces) = (Nodes::default(), Faces::default());
     let (mut node_fields, mut face_fields) = (Fields::default(), Fields::default());
@@ -364,7 +490,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             "MeshFormat" => {
                 let version: String = c.text("the format version")?;
                 let file_type: u8 = c.text("the file type")?;
-                let size: usize = c.text("the data size")?;
+                let size = c.text_usize("the data size")?;
                 v4 = Some(match version.as_str() {
                     "4.1" => true,
                     v if v.starts_with("2.") => false,
@@ -390,9 +516,11 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                 }
             }
             "PhysicalNames" => {
-                for _ in 0..c.text::<usize>("the number of physical names")? {
-                    let (dim, tag): (i64, i64) =
-                        (c.text("a physical dimension")?, c.text("a physical tag")?);
+                for _ in 0..c.text_usize("the number of physical names")? {
+                    let (dim, tag) = (
+                        c.text_i64("a physical dimension")?,
+                        c.text_i64("a physical tag")?,
+                    );
                     names.insert((dim, tag), unquote(c.s.rest_of_line(true)));
                 }
             }
@@ -407,7 +535,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                     for _ in 0..n {
                         let tag = c.int("an entity tag")?;
                         for _ in 0..if dim == 0 { 3 } else { 6 } {
-                            c.val::<f64>("an entity bounding box")?;
+                            c.val_f64("an entity bounding box")?;
                         }
                         let groups = c.count("the number of physical tags")?;
                         let mut first = None;
@@ -429,23 +557,77 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             }
             "Nodes" if v4 == Some(true) => {
                 let blocks = c.count("the number of node blocks")?;
-                for _ in 0..3 {
-                    c.val::<u64>("a node count")?;
-                }
+                let num_nodes = c.count("a node count")?;
+                let min_tag = c.val_u64("a node count")?;
+                let max_tag = c.val_u64("a node count")?;
+                let est = num_nodes.min(bytes.len() / 8);
+                nodes.points.reserve(est);
+                nodes.index.configure_dense(est, min_tag, max_tag);
+                let mut tags = Vec::new();
                 for _ in 0..blocks {
                     let dim = c.int("an entity dimension")?;
                     c.int("an entity tag")?;
                     let parametric = c.int("the parametric flag")?;
                     let n = c.count("the number of nodes in a block")?;
-                    let mut tags = Vec::with_capacity(n.min(bytes.len()));
-                    for _ in 0..n {
-                        tags.push(c.val("a node tag")?);
+                    if c.binary
+                        && parametric == 0
+                        && let Some(need) = n.checked_mul(32)
+                        && bytes.len() - c.s.pos >= need
+                    {
+                        let tag_bytes = &bytes[c.s.pos..c.s.pos + n * 8];
+                        let coord_bytes = &bytes[c.s.pos + n * 8..c.s.pos + need];
+                        let base_idx = nodes.points.len();
+                        nodes.points.resize(base_idx + n, [0.0; 3]);
+                        #[cfg(target_endian = "little")]
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                coord_bytes.as_ptr(),
+                                nodes.points.as_mut_ptr().add(base_idx).cast::<u8>(),
+                                n * 24,
+                            );
+                        }
+                        #[cfg(not(target_endian = "little"))]
+                        for (dst, ch) in nodes.points[base_idx..]
+                            .iter_mut()
+                            .zip(coord_bytes.chunks_exact(24))
+                        {
+                            dst[0] = f64::from_le_bytes(ch[0..8].try_into().unwrap());
+                            dst[1] = f64::from_le_bytes(ch[8..16].try_into().unwrap());
+                            dst[2] = f64::from_le_bytes(ch[16..24].try_into().unwrap());
+                        }
+                        let flat: &[f64] = unsafe {
+                            std::slice::from_raw_parts(
+                                nodes.points.as_ptr().add(base_idx).cast::<f64>(),
+                                n * 3,
+                            )
+                        };
+                        if !all_finite_f64(flat) {
+                            let k = flat.iter().position(|x| !x.is_finite()).unwrap() / 3;
+                            let tag =
+                                u64::from_le_bytes(tag_bytes[k * 8..k * 8 + 8].try_into().unwrap());
+                            return Err(
+                                c.fail(format!("node {tag} has a coordinate that is not finite"))
+                            );
+                        }
+                        for (k, ch) in tag_bytes.chunks_exact(8).enumerate() {
+                            let tag = u64::from_le_bytes(ch.try_into().unwrap());
+                            if nodes.index.insert(tag, (base_idx + k) as u32) {
+                                return Err(c.fail(format!("node tag {tag} appears twice")));
+                            }
+                        }
+                        c.s.pos += need;
+                        continue;
                     }
-                    for tag in tags {
+                    tags.clear();
+                    tags.reserve(n.min(bytes.len()));
+                    for _ in 0..n {
+                        tags.push(c.val_u64("a node tag")?);
+                    }
+                    for &tag in &tags {
                         let p = c.xyz()?;
                         if parametric == 1 {
                             for _ in 0..dim.clamp(0, 3) {
-                                c.val::<f64>("a parametric coordinate")?;
+                                c.val_f64("a parametric coordinate")?;
                             }
                         }
                         nodes.push(&c, tag, p)?;
@@ -453,10 +635,13 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                 }
             }
             "Nodes" => {
-                let n: usize = c.text("the number of nodes")?;
+                let n = c.text_usize("the number of nodes")?;
                 if c.binary {
                     c.s.rest_of_line(true);
                 }
+                let est = n.min(bytes.len() / 8);
+                nodes.points.reserve(est);
+                nodes.index.reserve_sparse(est);
                 for _ in 0..n {
                     let (tag, p) = (c.pos_tag("a node tag")?, c.xyz()?);
                     nodes.push(&c, tag, p)?;
@@ -464,9 +649,15 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             }
             "Elements" if v4 == Some(true) => {
                 let blocks = c.count("the number of element blocks")?;
-                for _ in 0..3 {
-                    c.val::<u64>("an element count")?;
-                }
+                let num_elems = c.count("an element count")?;
+                let min_tag = c.val_u64("an element count")?;
+                let max_tag = c.val_u64("an element count")?;
+                let est = num_elems.min(bytes.len() / 8);
+                faces.fan.tris.reserve(est);
+                faces.fan.source.reserve(est);
+                faces.physical.reserve(est);
+                faces.tags.configure_dense(est, min_tag, max_tag);
+                let mut node_tags = Vec::with_capacity(8);
                 for _ in 0..blocks {
                     let (dim, entity, kind) = (
                         c.int("an entity dimension")?,
@@ -474,12 +665,44 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
                         c.int("an element type")?,
                     );
                     let n = c.count("the number of elements in a block")?;
-                    let mut node_tags = vec![0; node_count(&c, kind)?];
+                    let nc = node_count(&c, kind)?;
                     let physical = entity_physical.get(&(dim, entity)).copied();
+
+                    if c.binary
+                        && let Some(stride) = (1 + nc).checked_mul(8)
+                        && let Some(need) = n.checked_mul(stride)
+                        && bytes.len() - c.s.pos >= need
+                    {
+                        let blk = &bytes[c.s.pos..c.s.pos + need];
+                        if let Some(cn) = corners(kind) {
+                            for rec in blk.chunks_exact(stride) {
+                                let tag = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+                                let mut ids = [0u32; 4];
+                                for k in 0..cn {
+                                    let nt = u64::from_le_bytes(
+                                        rec[(k + 1) * 8..(k + 2) * 8].try_into().unwrap(),
+                                    );
+                                    ids[k] = nodes.get(&c, tag, nt)?;
+                                }
+                                let e = faces.physical.len() as u32;
+                                if faces.tags.insert(tag, e) {
+                                    return Err(c.fail(format!("element tag {tag} appears twice")));
+                                }
+                                faces.fan.push(&ids[..cn], e);
+                                faces.physical.push(physical);
+                            }
+                        } else {
+                            faces.skipped[dimension(kind)] += n;
+                        }
+                        c.s.pos += need;
+                        continue;
+                    }
+
+                    node_tags.resize(nc, 0);
                     for _ in 0..n {
-                        let tag = c.val("an element tag")?;
+                        let tag = c.val_u64("an element tag")?;
                         for t in &mut node_tags {
-                            *t = c.val("a node tag")?;
+                            *t = c.val_u64("a node tag")?;
                         }
                         faces.push_elem(&c, &nodes, kind, tag, &node_tags, physical)?;
                     }
@@ -532,7 +755,11 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
         elem_ft = elem_ft.with_column("physical", Column::utf8(values).with_valid(named)?)?;
     }
     elem_ft = face_fields.add_to_table(elem_ft, &["physical", "polygon"], &mut warnings)?;
-    let ft = elem_ft.take(&faces.fan.source);
+    let ft = if elem_ft.num_columns() == 0 {
+        Table::new(faces.fan.tris.len())
+    } else {
+        elem_ft.take(&faces.fan.source)
+    };
     let vt = node_fields.add_to_table(Table::new(nodes.points.len()), &[], &mut warnings)?;
     Ok(Data {
         mesh: Some(faces.fan.into_mesh(nodes.points, vt, ft)?),
@@ -541,17 +768,43 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
     })
 }
 
+enum DataCol<'a> {
+    F64(&'a [f64], &'a Column),
+    I64(&'a [i64], &'a Column),
+    Bool(&'a [bool], &'a Column),
+}
+
+impl DataCol<'_> {
+    #[inline]
+    fn get(&self, row: usize) -> Option<f64> {
+        match *self {
+            DataCol::F64(v, c) => c.is_valid(row).then_some(v[row]),
+            DataCol::I64(v, c) => c.is_valid(row).then_some(v[row] as f64),
+            DataCol::Bool(v, c) => c.is_valid(row).then_some(f64::from(u8::from(v[row]))),
+        }
+    }
+
+    fn count_valid(&self, len: usize) -> usize {
+        let c = match *self {
+            DataCol::F64(_, c) | DataCol::I64(_, c) | DataCol::Bool(_, c) => c,
+        };
+        len - c.null_count()
+    }
+}
+
 struct Writer {
     out: Vec<u8>,
     binary: bool,
 }
 
 impl Writer {
+    #[inline]
     fn size(&mut self, v: usize) {
         if self.binary {
             (v as u64).push_le(&mut self.out);
         } else {
-            let _ = write!(self.out, "{v} ");
+            push_usize(&mut self.out, v);
+            self.out.push(b' ');
         }
     }
 
@@ -559,12 +812,14 @@ impl Writer {
         vs.iter().for_each(|&v| self.size(v));
     }
 
+    #[inline]
     fn int(&mut self, v: usize) -> Result<()> {
         let i = i32::try_from(v).map_err(|_| unsup!("msh stores {v} as a 32-bit int"))?;
         if self.binary {
             i.push_le(&mut self.out);
         } else {
-            let _ = write!(self.out, "{i} ");
+            push_i64(&mut self.out, i as i64);
+            self.out.push(b' ');
         }
         Ok(())
     }
@@ -573,14 +828,17 @@ impl Writer {
         vs.iter().try_for_each(|&v| self.int(v))
     }
 
+    #[inline]
     fn double(&mut self, v: f64) {
         if self.binary {
             v.push_le(&mut self.out);
         } else {
-            let _ = write!(self.out, "{v:?} ");
+            push_f64(&mut self.out, v);
+            self.out.push(b' ');
         }
     }
 
+    #[inline]
     fn newline(&mut self) {
         if !self.binary {
             if self.out.last() == Some(&b' ') {
@@ -591,24 +849,73 @@ impl Writer {
     }
 
     fn section(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        let _ = writeln!(self.out, "${name}");
+        self.out.push(b'$');
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.push(b'\n');
         f(self)?;
         if self.binary {
             self.out.push(b'\n');
         }
-        let _ = writeln!(self.out, "$End{name}");
+        self.out.extend_from_slice(b"$End");
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.push(b'\n');
         Ok(())
     }
 
-    fn data(&mut self, section: &str, name: &str, values: &[Option<f64>]) -> Result<()> {
-        let count = values.iter().flatten().count();
-        self.section(section, |w| {
+    fn data_nodes(&mut self, name: &str, col: &DataCol<'_>, n: usize) -> Result<()> {
+        let count = col.count_valid(n);
+        self.section("NodeData", |w| {
             let _ = write!(w.out, "1\n\"{name}\"\n1\n0.0\n3\n0\n1\n{count}\n");
-            for (i, v) in values.iter().enumerate() {
-                if let Some(v) = v {
-                    w.int(i + 1)?;
-                    w.double(*v);
-                    w.newline();
+            if w.binary {
+                w.out.reserve(count * 12);
+                for i in 0..n {
+                    if let Some(v) = col.get(i) {
+                        w.int(i + 1)?;
+                        v.push_le(&mut w.out);
+                    }
+                }
+            } else {
+                w.out.reserve(count * 24);
+                for i in 0..n {
+                    if let Some(v) = col.get(i) {
+                        w.int(i + 1)?;
+                        push_f64(&mut w.out, v);
+                        w.out.push(b'\n');
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn data_elems(
+        &mut self,
+        name: &str,
+        col: &DataCol<'_>,
+        elements: &[(usize, [u32; 4], u8)],
+    ) -> Result<()> {
+        let count = elements
+            .iter()
+            .filter(|&&(f, _, _)| col.get(f).is_some())
+            .count();
+        self.section("ElementData", |w| {
+            let _ = write!(w.out, "1\n\"{name}\"\n1\n0.0\n3\n0\n1\n{count}\n");
+            if w.binary {
+                w.out.reserve(count * 12);
+                for (i, &(f, _, _)) in elements.iter().enumerate() {
+                    if let Some(v) = col.get(f) {
+                        w.int(i + 1)?;
+                        v.push_le(&mut w.out);
+                    }
+                }
+            } else {
+                w.out.reserve(count * 24);
+                for (i, &(f, _, _)) in elements.iter().enumerate() {
+                    if let Some(v) = col.get(f) {
+                        w.int(i + 1)?;
+                        push_f64(&mut w.out, v);
+                        w.out.push(b'\n');
+                    }
                 }
             }
             Ok(())
@@ -621,19 +928,14 @@ fn storable_name(name: &str) -> bool {
     !name.contains(['\n', '\r'])
 }
 
-/// The values of a numeric column as MSH data; None when MSH cannot store it.
-fn data_values(c: &Column) -> Option<Vec<Option<f64>>> {
-    let values: Vec<f64> = match &c.data {
-        ColumnData::Float64(v) => v.clone(),
-        ColumnData::Int64(v) if fits_exact_f64(c, v) => v.iter().map(|&x| x as f64).collect(),
-        ColumnData::Bool(v) => v.iter().map(|&b| f64::from(u8::from(b))).collect(),
-        _ => return None,
-    };
-    Some(
-        (0..values.len())
-            .map(|i| c.is_valid(i).then_some(values[i]))
-            .collect(),
-    )
+/// Borrowed view of a numeric column as MSH data; None when MSH cannot store it.
+fn data_col(c: &Column) -> Option<DataCol<'_>> {
+    match &c.data {
+        ColumnData::Float64(v) => Some(DataCol::F64(v, c)),
+        ColumnData::Int64(v) if fits_exact_f64(c, v) => Some(DataCol::I64(v, c)),
+        ColumnData::Bool(v) => Some(DataCol::Bool(v, c)),
+        _ => None,
+    }
 }
 
 fn unsupported(kind: &str, name: &str, why: &str, opts: &WriteOptions) -> Result<()> {
@@ -641,12 +943,12 @@ fn unsupported(kind: &str, name: &str, why: &str, opts: &WriteOptions) -> Result
 }
 
 /// Columns of `t` that MSH stores as data, checked before anything is written.
-fn data_columns(
-    t: &Table,
+fn data_columns<'a>(
+    t: &'a Table,
     kind: &str,
     reserved: &[&str],
     opts: &WriteOptions,
-) -> Result<Vec<(String, Vec<Option<f64>>)>> {
+) -> Result<Vec<(&'a str, DataCol<'a>)>> {
     let mut out = Vec::new();
     for (name, c) in t.names().iter().zip(t.columns()) {
         if reserved.contains(&name.as_str()) {
@@ -654,8 +956,8 @@ fn data_columns(
         }
         if !storable_name(name) {
             unsupported(kind, name, "its name has a line break", opts)?;
-        } else if let Some(v) = data_values(c) {
-            out.push((name.clone(), v));
+        } else if let Some(col) = data_col(c) {
+            out.push((name.as_str(), col));
         } else {
             unsupported(kind, name, "msh data are numbers within 2^53", opts)?;
         }
@@ -663,13 +965,17 @@ fn data_columns(
     Ok(out)
 }
 
+pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_ref(data.as_ref(), opts)
+}
+
 /// MSH 4.1, binary unless `opts.ascii`. Each value of the face column
 /// `physical` is a named physical group with a surface entity of its own;
 /// faces without one share an entity with no group. Polygons of four corners
 /// are quadrangles, longer ones their triangles. Numeric vertex and face
 /// columns are node and element data, nulls left out.
-pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    let m = mesh_only(data, "msh")?;
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let m = mesh_only_ref(data, "msh")?;
     let m: &Mesh = &m;
     let ft = m.face_attributes();
     let mut physical: Option<(&[String], &Column)> = None;
@@ -686,34 +992,58 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
     }
     let node_data = data_columns(m.vertex_attributes(), "vertex", &[], opts)?;
     let face_data = data_columns(ft, "face", &["physical", "polygon"], opts)?;
-    let elements = tris_and_quads(m)?;
-    let mut names: Vec<&str> = Vec::new();
-    let mut entity: Vec<usize> = elements
-        .iter()
-        .map(|&(f, _, _)| match physical {
-            Some((v, c)) if c.is_valid(f) => names.iter().position(|n| *n == v[f]).map_or_else(
-                || {
-                    names.push(&v[f]);
-                    names.len()
-                },
-                |i| i + 1,
-            ),
-            _ => 0,
-        })
-        .collect();
-    let unnamed = names.len() + 1;
-    let surfaces = if entity.is_empty() || entity.contains(&0) {
-        unnamed
-    } else {
-        names.len()
-    };
-    entity
-        .iter_mut()
-        .filter(|e| **e == 0)
-        .for_each(|e| *e = unnamed);
+    let has_poly = has_polygon_column(m)?;
 
+    let fast_tris = !has_poly && physical.is_none();
+    let elements = if fast_tris {
+        Vec::new()
+    } else {
+        tris_and_quads(m)?
+    };
+    let mut names: Vec<&str> = Vec::new();
+    let mut entity: Vec<usize> = Vec::new();
+    let surfaces = if fast_tris {
+        1
+    } else {
+        let mut name_map: FxHashMap<&str, usize> = fx_map_with_capacity(16);
+        entity = elements
+            .iter()
+            .map(|&(f, _, _)| match physical {
+                Some((v, c)) if c.is_valid(f) => {
+                    let s = v[f].as_str();
+                    *name_map.entry(s).or_insert_with(|| {
+                        names.push(s);
+                        names.len()
+                    })
+                }
+                _ => 0,
+            })
+            .collect();
+        let unnamed = names.len() + 1;
+        let surfs = if entity.is_empty() || entity.contains(&0) {
+            unnamed
+        } else {
+            names.len()
+        };
+        entity
+            .iter_mut()
+            .filter(|e| **e == 0)
+            .for_each(|e| *e = unnamed);
+        surfs
+    };
+
+    let ne = if fast_tris {
+        m.n_faces()
+    } else {
+        elements.len()
+    };
+    let est = if opts.ascii {
+        m.n_vertices() * 52 + ne * 32 + 256
+    } else {
+        m.n_vertices() * 32 + ne * 32 + 256
+    };
     let mut w = Writer {
-        out: Vec::with_capacity(m.n_vertices() * 32 + elements.len() * 40 + 256),
+        out: Vec::with_capacity(est),
         binary: false,
     };
     w.section("MeshFormat", |w| {
@@ -751,7 +1081,8 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         Ok(())
     })?;
 
-    let (n, blocks) = (m.n_vertices(), usize::from(m.n_vertices() > 0));
+    let verts = m.vertices();
+    let (n, blocks) = (verts.len(), usize::from(!verts.is_empty()));
     w.section("Nodes", |w| {
         w.sizes(&[blocks, n, blocks, n]);
         w.newline();
@@ -759,50 +1090,157 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
             w.ints(&[2, 1, 0])?;
             w.size(n);
             w.newline();
-            for i in 1..=n {
-                w.size(i);
-                w.newline();
-            }
-            for p in m.vertices() {
-                p.iter().for_each(|&x| w.double(x));
-                w.newline();
+            if w.binary {
+                w.out.reserve(n * 32);
+                for i in 1..=n {
+                    (i as u64).push_le(&mut w.out);
+                }
+                #[cfg(target_endian = "little")]
+                {
+                    let src =
+                        unsafe { std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), n * 24) };
+                    w.out.extend_from_slice(src);
+                }
+                #[cfg(not(target_endian = "little"))]
+                for p in verts {
+                    p[0].push_le(&mut w.out);
+                    p[1].push_le(&mut w.out);
+                    p[2].push_le(&mut w.out);
+                }
+            } else {
+                par_format_into(&mut w.out, n, 4096, 8, |buf, range| {
+                    for i in range {
+                        push_usize(buf, i + 1);
+                        buf.push(b'\n');
+                    }
+                });
+                par_format_into(&mut w.out, n, 2048, 44, |buf, range| {
+                    for p in &verts[range] {
+                        push_xyz(buf, p);
+                        buf.push(b'\n');
+                    }
+                });
             }
         }
         Ok(())
     })?;
 
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for e in 0..elements.len() {
-        match runs.last_mut() {
-            Some(r) if entity[r.0] == entity[e] && elements[r.0].2 == elements[e].2 => r.1 = e + 1,
-            _ => runs.push((e, e + 1)),
-        }
-    }
-    let (ne, first) = (elements.len(), usize::from(!elements.is_empty()));
-    w.section("Elements", |w| {
-        w.sizes(&[runs.len(), ne, first, ne]);
-        w.newline();
-        for &(start, stop) in &runs {
-            let kind = if elements[start].2 == 4 { 3 } else { 2 };
-            w.ints(&[2, entity[start], kind])?;
-            w.size(stop - start);
+    let first = usize::from(ne > 0);
+    if fast_tris {
+        let tris = m.triangles();
+        w.section("Elements", |w| {
+            let n_blocks = usize::from(ne > 0);
+            w.sizes(&[n_blocks, ne, first, ne]);
             w.newline();
-            for (e, &(_, ids, len)) in elements[start..stop].iter().enumerate() {
-                w.size(start + e + 1);
-                ids[..len as usize]
-                    .iter()
-                    .for_each(|&v| w.size(v as usize + 1));
+            if ne > 0 {
+                w.ints(&[2, 1, 2])?;
+                w.size(ne);
                 w.newline();
+                if w.binary {
+                    let start = w.out.len();
+                    w.out.resize(start + ne * 32, 0);
+                    let dst = &mut w.out[start..];
+                    for (e, (slot, &[a, b, c])) in dst.chunks_exact_mut(32).zip(tris).enumerate() {
+                        slot[0..8].copy_from_slice(&((e + 1) as u64).to_le_bytes());
+                        slot[8..16].copy_from_slice(&((a as u64) + 1).to_le_bytes());
+                        slot[16..24].copy_from_slice(&((b as u64) + 1).to_le_bytes());
+                        slot[24..32].copy_from_slice(&((c as u64) + 1).to_le_bytes());
+                    }
+                } else {
+                    par_format_into(&mut w.out, ne, 4096, 28, |buf, range| {
+                        for e in range {
+                            let [a, b, c] = tris[e];
+                            push_usize(buf, e + 1);
+                            buf.push(b' ');
+                            push_usize(buf, a as usize + 1);
+                            buf.push(b' ');
+                            push_usize(buf, b as usize + 1);
+                            buf.push(b' ');
+                            push_usize(buf, c as usize + 1);
+                            buf.push(b'\n');
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for e in 0..elements.len() {
+            match runs.last_mut() {
+                Some(r) if entity[r.0] == entity[e] && elements[r.0].2 == elements[e].2 => {
+                    r.1 = e + 1;
+                }
+                _ => runs.push((e, e + 1)),
             }
         }
-        Ok(())
-    })?;
-    for (name, values) in &node_data {
-        w.data("NodeData", name, values)?;
+        w.section("Elements", |w| {
+            w.sizes(&[runs.len(), ne, first, ne]);
+            w.newline();
+            for &(start, stop) in &runs {
+                let kind = if elements[start].2 == 4 { 3 } else { 2 };
+                w.ints(&[2, entity[start], kind])?;
+                w.size(stop - start);
+                w.newline();
+                if w.binary {
+                    let stride = (1 + elements[start].2 as usize) * 8;
+                    w.out.reserve((stop - start) * stride);
+                    for (e, &(_, ids, len)) in elements[start..stop].iter().enumerate() {
+                        ((start + e + 1) as u64).push_le(&mut w.out);
+                        for &v in &ids[..len as usize] {
+                            ((v as u64) + 1).push_le(&mut w.out);
+                        }
+                    }
+                } else {
+                    for (e, &(_, ids, len)) in elements[start..stop].iter().enumerate() {
+                        push_usize(&mut w.out, start + e + 1);
+                        for &v in &ids[..len as usize] {
+                            w.out.push(b' ');
+                            push_usize(&mut w.out, v as usize + 1);
+                        }
+                        w.out.push(b'\n');
+                    }
+                }
+            }
+            Ok(())
+        })?;
     }
-    for (name, values) in &face_data {
-        let per_element: Vec<Option<f64>> = elements.iter().map(|&(f, _, _)| values[f]).collect();
-        w.data("ElementData", name, &per_element)?;
+
+    for (name, col) in &node_data {
+        w.data_nodes(name, col, n)?;
+    }
+    if !face_data.is_empty() {
+        if fast_tris {
+            for (name, col) in &face_data {
+                let count = col.count_valid(ne);
+                w.section("ElementData", |w| {
+                    let _ = write!(w.out, "1\n\"{name}\"\n1\n0.0\n3\n0\n1\n{count}\n");
+                    if w.binary {
+                        w.out.reserve(count * 12);
+                        for i in 0..ne {
+                            if let Some(v) = col.get(i) {
+                                w.int(i + 1)?;
+                                v.push_le(&mut w.out);
+                            }
+                        }
+                    } else {
+                        w.out.reserve(count * 24);
+                        for i in 0..ne {
+                            if let Some(v) = col.get(i) {
+                                w.int(i + 1)?;
+                                push_f64(&mut w.out, v);
+                                w.out.push(b'\n');
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
+            for (name, col) in &face_data {
+                w.data_elems(name, col, &elements)?;
+            }
+        }
     }
     Ok(w.out)
 }

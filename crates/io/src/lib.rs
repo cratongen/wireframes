@@ -36,6 +36,16 @@ pub struct Data {
 }
 
 impl Data {
+    pub(crate) fn as_ref(&self) -> DataRef<'_> {
+        DataRef {
+            mesh: self.mesh.as_ref(),
+            polylines: self.polylines.as_ref(),
+            points: self.points.as_ref(),
+            grid: self.grid.as_ref(),
+            length_unit: self.length_unit.as_deref(),
+        }
+    }
+
     pub(crate) fn apply_metadata(&mut self, crs: Option<&str>, length_unit: Option<&str>) {
         if let Some(crs) = crs {
             let c = || Some(crs.to_string());
@@ -50,17 +60,30 @@ impl Data {
             self.points = self.points.take().map(|p| p.with_length_unit(u()));
         }
     }
+}
 
-    pub(crate) fn first_length_unit(&self) -> Option<&str> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DataRef<'a> {
+    pub mesh: Option<&'a Mesh>,
+    pub polylines: Option<&'a Polylines>,
+    pub points: Option<&'a PointSet>,
+    pub grid: Option<&'a UnstructuredGrid>,
+    pub length_unit: Option<&'a str>,
+}
+
+impl<'a> DataRef<'a> {
+    pub(crate) fn from_mesh(mesh: &'a Mesh) -> Self {
+        Self {
+            mesh: Some(mesh),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn first_length_unit(self) -> Option<&'a str> {
         self.length_unit
-            .as_deref()
-            .or_else(|| self.mesh.as_ref().and_then(|m| m.length_unit.as_deref()))
-            .or_else(|| {
-                self.polylines
-                    .as_ref()
-                    .and_then(|p| p.length_unit.as_deref())
-            })
-            .or_else(|| self.points.as_ref().and_then(|p| p.length_unit.as_deref()))
+            .or_else(|| self.mesh.and_then(|m| m.length_unit.as_deref()))
+            .or_else(|| self.polylines.and_then(|p| p.length_unit.as_deref()))
+            .or_else(|| self.points.and_then(|p| p.length_unit.as_deref()))
     }
 }
 
@@ -95,18 +118,18 @@ impl Format {
         }
     }
 
-    pub(crate) fn write_bytes(self, data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    pub(crate) fn write_ref(self, data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
         match self {
-            Format::Obj => obj::write(data, opts),
-            Format::Ply => ply::write(data, opts),
-            Format::Off => off::write(data, opts),
-            Format::Stl => stl::write(data, opts),
-            Format::Dxf => dxf::write(data, opts),
-            Format::Vtk => vtk::write(data, opts),
-            Format::Vtu => vtu::write(data, opts),
-            Format::Vtp => vtu::write_vtp(data, opts),
-            Format::Msh => msh::write(data, opts),
-            Format::Medit => medit::write(data, opts),
+            Format::Obj => obj::write_ref(data, opts),
+            Format::Ply => ply::write_ref(data, opts),
+            Format::Off => off::write_ref(data, opts),
+            Format::Stl => stl::write_ref(data, opts),
+            Format::Dxf => dxf::write_ref(data, opts),
+            Format::Vtk => vtk::write_ref(data, opts),
+            Format::Vtu => vtu::write_ref(data, opts),
+            Format::Vtp => vtu::write_vtp_ref(data, opts),
+            Format::Msh => msh::write_ref(data, opts),
+            Format::Medit => medit::write_ref(data, opts),
             Format::DatamineCsv => unreachable!("datamine csv is written as a pair"),
         }
     }
@@ -240,15 +263,18 @@ pub fn write(path: impl AsRef<Path>, data: &Data) -> Result<()> {
 }
 
 pub fn write_with(path: impl AsRef<Path>, data: &Data, opts: &WriteOptions) -> Result<()> {
-    let path = path.as_ref();
+    write_ref_to_path(path.as_ref(), data.as_ref(), opts)
+}
+
+fn write_ref_to_path(path: &Path, data: DataRef<'_>, opts: &WriteOptions) -> Result<()> {
     match detect(path)? {
         Format::DatamineCsv => {
-            let (pt_bytes, tr_bytes) = datamine_csv::write(data, opts)?;
+            let (pt_bytes, tr_bytes) = datamine_csv::write_ref(data, opts)?;
             let (pt, tr) = datamine_pair(path);
             save(&pt, &pt_bytes)?;
             save(&tr, &tr_bytes)
         }
-        format => save(path, &format.write_bytes(data, opts)?),
+        format => save(path, &format.write_ref(data, opts)?),
     }
 }
 
@@ -267,14 +293,7 @@ pub fn read_mesh(path: impl AsRef<Path>) -> Result<Mesh> {
 }
 
 pub fn write_mesh(path: impl AsRef<Path>, mesh: &Mesh, opts: &WriteOptions) -> Result<()> {
-    write_with(
-        path,
-        &Data {
-            mesh: Some(mesh.clone()),
-            ..Data::default()
-        },
-        opts,
-    )
+    write_ref_to_path(path.as_ref(), DataRef::from_mesh(mesh), opts)
 }
 
 pub fn read_polylines(path: impl AsRef<Path>) -> Result<Polylines> {

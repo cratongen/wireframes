@@ -1,43 +1,42 @@
 //! Medit ASCII `.mesh` (the INRIA libMeshb keywords).
 
-use std::io::Write;
-
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
 use crate::common::{
-    PolygonFan, SKIP_HINT, Scanner, fmt_at, lossy, mesh_only, parse_coord, parse_i64,
-    polygon_groups, push_xyz, unsup,
+    PolygonFan, SKIP_HINT, Scanner, fmt_at, has_polygon_column, lossy, mesh_only_ref,
+    par_format_into, parse_coord_lazy, parse_i64_lazy, polygon_groups, push_i64, push_u32,
+    push_usize, push_xyz, unsup,
 };
-use crate::{Data, WriteOptions};
+use crate::{Data, DataRef, WriteOptions};
 
 struct Tokens<'a>(Scanner<'a>);
 
 impl<'a> Tokens<'a> {
+    #[inline]
     fn next(&mut self) -> Option<&'a [u8]> {
         self.0.next_token_skip_hash()
     }
 
+    #[inline]
     fn need(&mut self, what: &str) -> Result<&'a [u8]> {
         self.next()
-            .ok_or_else(|| fmt_at!(self.0.line, "file ends before {what}"))
+            .ok_or_else(|| fmt_at!(self.0.line(), "file ends before {what}"))
     }
 
+    #[inline]
     fn int(&mut self, what: &str) -> Result<i64> {
         let t = self.need(what)?;
-        parse_i64(t, self.0.line)
+        parse_i64_lazy(t, || self.0.line())
     }
 
+    #[inline]
     fn count(&mut self, keyword: &str) -> Result<usize> {
         let n = self.int(&format!("the {keyword} count"))?;
-        usize::try_from(n).map_err(|_| fmt_at!(self.0.line, "{keyword} count {n} is negative"))
-    }
-
-    fn peek_is_number(&self) -> bool {
-        let mut probe = self.0;
-        probe.next_token_skip_hash().is_some_and(|t| !is_keyword(t))
+        usize::try_from(n).map_err(|_| fmt_at!(self.0.line(), "{keyword} count {n} is negative"))
     }
 }
 
+#[inline]
 fn is_keyword(t: &[u8]) -> bool {
     t.first().is_some_and(u8::is_ascii_alphabetic)
 }
@@ -73,7 +72,7 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
     let first = t.next().ok_or_else(|| Error::format("empty medit file"))?;
     if !first.eq_ignore_ascii_case(b"MeshVersionFormatted") {
         return Err(fmt_at!(
-            t.0.line,
+            t.0.line(),
             "a medit file starts with MeshVersionFormatted, found {:?}",
             lossy(&first[..first.len().min(40)])
         ));
@@ -84,17 +83,17 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             "medit version {version} is not read; versions 1 to 4 are"
         ));
     }
-    let (mut dim, mut verts, mut vertex_ref) = (3, Vec::new(), Vec::new());
-    let (mut polys, mut face_ref, mut skipped, mut corners) = (
-        PolygonFan::default(),
-        Vec::new(),
-        Vec::new(),
-        Vec::with_capacity(4),
-    );
-    while let Some(tok) = t.next() {
+    let (mut dim, mut verts) = (3, Vec::new());
+    let mut vertex_ref: Option<Vec<i64>> = None;
+    let mut polys = PolygonFan::default();
+    let mut face_ref: Option<Vec<i64>> = None;
+    let mut skipped = Vec::new();
+    let mut pending: Option<&[u8]> = None;
+
+    while let Some(tok) = pending.take().or_else(|| t.next()) {
         if !is_keyword(tok) {
             return Err(fmt_at!(
-                t.0.line,
+                t.0.line(),
                 "expected a keyword, found {:?}",
                 lossy(tok)
             ));
@@ -110,45 +109,83 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
             }
             "vertices" => {
                 let n = t.count("Vertices")?;
-                verts.reserve(n.min(bytes.len() / 8));
+                let cap = n.min(bytes.len() / 8);
+                verts.reserve(cap);
+                if let Some(vr) = &mut vertex_ref {
+                    vr.reserve(cap);
+                }
                 for _ in 0..n {
                     let mut p = [0.0; 3];
                     for x in p.iter_mut().take(dim as usize) {
                         let tok = t.need("a vertex coordinate")?;
-                        *x = parse_coord(tok, t.0.line)?;
+                        *x = parse_coord_lazy(tok, || t.0.line())?;
                     }
                     verts.push(p);
-                    vertex_ref.push(t.int("a vertex reference")?);
+                    let r = t.int("a vertex reference")?;
+                    if let Some(vr) = &mut vertex_ref {
+                        vr.push(r);
+                    } else if r != 0 {
+                        let mut vr = vec![0i64; verts.len() - 1];
+                        vr.reserve(n.saturating_sub(verts.len()).min(bytes.len() / 8));
+                        vr.push(r);
+                        vertex_ref = Some(vr);
+                    }
                 }
             }
             k => {
                 if let Some((nodes, keep)) = surface(k) {
-                    for _ in 0..t.count(&keyword)? {
-                        corners.clear();
+                    let n = t.count(&keyword)?;
+                    let cap = n.min(bytes.len() / 8);
+                    polys.tris.reserve(cap);
+                    if let Some(fr) = &mut face_ref {
+                        fr.reserve(cap);
+                    }
+                    let nv = verts.len() as u64;
+                    let mut corners = [0u32; 4];
+                    for _ in 0..n {
                         for idx in 0..nodes {
                             let i = t.int("a vertex index")?;
-                            if i < 1 || i as u64 > verts.len() as u64 {
+                            if i < 1 || i as u64 > nv {
                                 return Err(fmt_at!(
-                                    t.0.line,
+                                    t.0.line(),
                                     "vertex index {i} is out of range for {} vertices",
                                     verts.len()
                                 ));
                             }
                             if idx < keep {
-                                corners.push(i as u32 - 1);
+                                corners[idx] = i as u32 - 1;
                             }
                         }
                         let r = t.int("an element reference")?;
-                        face_ref.extend(std::iter::repeat_n(r, polys.push(&corners, 0)));
+                        let added = polys.push(&corners[..keep], 0);
+                        if let Some(fr) = &mut face_ref {
+                            fr.extend(std::iter::repeat_n(r, added));
+                        } else if r != 0 && added > 0 {
+                            let prev = polys.tris.len() - added;
+                            let mut fr = vec![0i64; prev];
+                            fr.reserve(cap);
+                            fr.extend(std::iter::repeat_n(r, added));
+                            face_ref = Some(fr);
+                        }
                     }
                 } else {
-                    let n = if t.peek_is_number() {
-                        t.count(&keyword)?
-                    } else {
-                        0
-                    };
-                    while t.peek_is_number() {
-                        t.next();
+                    // Single-pass skip of unknown section tokens until next keyword.
+                    let mut n = 0usize;
+                    if let Some(first_val) = t.next() {
+                        if is_keyword(first_val) {
+                            pending = Some(first_val);
+                        } else {
+                            let parsed = parse_i64_lazy(first_val, || t.0.line())?;
+                            n = usize::try_from(parsed).map_err(|_| {
+                                fmt_at!(t.0.line(), "{keyword} count {parsed} is negative")
+                            })?;
+                            while let Some(next_tok) = t.next() {
+                                if is_keyword(next_tok) {
+                                    pending = Some(next_tok);
+                                    break;
+                                }
+                            }
+                        }
                     }
                     if SKIPPED_ELEMENTS.contains(&k) && n > 0 {
                         skipped.push(format!("{n} {}", lossy(tok)));
@@ -165,20 +202,25 @@ pub fn read(bytes: &[u8]) -> Result<Data> {
         ));
     }
     let mut ft = Table::new(polys.tris.len());
-    if face_ref.iter().any(|&r| r != 0) {
-        ft = ft.with_column("ref", Column::i64(face_ref))?;
+    if let Some(fr) = face_ref {
+        ft = ft.with_column("ref", Column::i64(fr))?;
     }
     let mut vt = Table::new(verts.len());
-    if vertex_ref.iter().any(|&r| r != 0) {
-        vt = vt.with_column("ref", Column::i64(vertex_ref))?;
+    if let Some(vr) = vertex_ref {
+        vt = vt.with_column("ref", Column::i64(vr))?;
     }
     data.mesh = Some(polys.into_mesh(verts, vt, ft)?);
     Ok(data)
 }
 
-/// The column `ref` of `t` as 32-bit references; columns other than
+/// Borrowed `ref` column of `t` as 32-bit references; columns other than
 /// `ref` and `allowed` are refused or skipped.
-fn refs(t: &Table, kind: &str, allowed: &[&str], opts: &WriteOptions) -> Result<Option<Vec<i64>>> {
+fn refs<'a>(
+    t: &'a Table,
+    kind: &str,
+    allowed: &[&str],
+    opts: &WriteOptions,
+) -> Result<Option<&'a [i64]>> {
     let mut out = None;
     for (name, c) in t.names().iter().zip(t.columns()) {
         if allowed.contains(&name.as_str()) {
@@ -190,7 +232,7 @@ fn refs(t: &Table, kind: &str, allowed: &[&str], opts: &WriteOptions) -> Result<
                     && c.null_count() == 0
                     && v.iter().all(|&r| i32::try_from(r).is_ok()) =>
             {
-                out = Some(v.clone());
+                out = Some(v.as_slice());
             }
             _ if opts.skip_unsupported_columns => {}
             _ => {
@@ -205,16 +247,59 @@ fn refs(t: &Table, kind: &str, allowed: &[&str], opts: &WriteOptions) -> Result<
     Ok(out)
 }
 
+pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_ref(data.as_ref(), opts)
+}
+
 /// `MeshVersionFormatted 2` (double precision), dimension 3. Polygons of
 /// four corners are `Quadrilaterals`, longer ones their triangles; every
 /// `Triangles` entry comes before every `Quadrilaterals` entry. The int64
 /// vertex and face columns `ref` are the references, else 0.
-pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    let m = mesh_only(data, "medit")?;
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let m = mesh_only_ref(data, "medit")?;
     let m: &Mesh = &m;
     let vertex_ref = refs(m.vertex_attributes(), "vertex", &[], opts)?;
     let face_ref = refs(m.face_attributes(), "face", &["polygon"], opts)?;
+    let verts = m.vertices();
     let tris = m.triangles();
+    let has_poly = has_polygon_column(m)?;
+
+    let mut out = Vec::with_capacity(verts.len() * 48 + tris.len() * 24 + 64);
+    out.extend_from_slice(b"MeshVersionFormatted 2\n\nDimension 3\n\nVertices\n");
+    push_usize(&mut out, verts.len());
+    out.push(b'\n');
+    par_format_into(&mut out, verts.len(), 2048, 48, |buf, range| {
+        for i in range {
+            push_xyz(buf, &verts[i]);
+            buf.push(b' ');
+            push_i64(buf, vertex_ref.map_or(0, |v| v[i]));
+            buf.push(b'\n');
+        }
+    });
+
+    if !has_poly {
+        if !tris.is_empty() {
+            out.extend_from_slice(b"\nTriangles\n");
+            push_usize(&mut out, tris.len());
+            out.push(b'\n');
+            par_format_into(&mut out, tris.len(), 4096, 24, |buf, range| {
+                for f in range {
+                    let [a, b, c] = tris[f];
+                    push_u32(buf, a + 1);
+                    buf.push(b' ');
+                    push_u32(buf, b + 1);
+                    buf.push(b' ');
+                    push_u32(buf, c + 1);
+                    buf.push(b' ');
+                    push_i64(buf, face_ref.map_or(0, |v| v[f]));
+                    buf.push(b'\n');
+                }
+            });
+        }
+        out.extend_from_slice(b"\nEnd\n");
+        return Ok(out);
+    }
+
     let (mut triangles, mut quads) = (Vec::new(), Vec::new());
     for g in polygon_groups(m)? {
         if g.len() == 2 {
@@ -223,30 +308,43 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
             triangles.extend(g);
         }
     }
-    let r = |f: usize| face_ref.as_ref().map_or(0, |v| v[f]);
-    let mut out = Vec::with_capacity(m.n_vertices() * 48 + tris.len() * 24 + 64);
-    write!(
-        out,
-        "MeshVersionFormatted 2\n\nDimension 3\n\nVertices\n{}\n",
-        m.n_vertices()
-    )?;
-    for (i, p) in m.vertices().iter().enumerate() {
-        push_xyz(&mut out, p)?;
-        writeln!(out, " {}", vertex_ref.as_ref().map_or(0, |v| v[i]))?;
-    }
     if !triangles.is_empty() {
-        write!(out, "\nTriangles\n{}\n", triangles.len())?;
-        for &f in &triangles {
-            let [a, b, c] = tris[f];
-            writeln!(out, "{} {} {} {}", a + 1, b + 1, c + 1, r(f))?;
-        }
+        out.extend_from_slice(b"\nTriangles\n");
+        push_usize(&mut out, triangles.len());
+        out.push(b'\n');
+        par_format_into(&mut out, triangles.len(), 4096, 24, |buf, range| {
+            for &f in &triangles[range] {
+                let [a, b, c] = tris[f];
+                push_u32(buf, a + 1);
+                buf.push(b' ');
+                push_u32(buf, b + 1);
+                buf.push(b' ');
+                push_u32(buf, c + 1);
+                buf.push(b' ');
+                push_i64(buf, face_ref.map_or(0, |v| v[f]));
+                buf.push(b'\n');
+            }
+        });
     }
     if !quads.is_empty() {
-        write!(out, "\nQuadrilaterals\n{}\n", quads.len())?;
-        for &f in &quads {
-            let ([a, b, c], d) = (tris[f], tris[f + 1][2]);
-            writeln!(out, "{} {} {} {} {}", a + 1, b + 1, c + 1, d + 1, r(f))?;
-        }
+        out.extend_from_slice(b"\nQuadrilaterals\n");
+        push_usize(&mut out, quads.len());
+        out.push(b'\n');
+        par_format_into(&mut out, quads.len(), 4096, 30, |buf, range| {
+            for &f in &quads[range] {
+                let ([a, b, c], d) = (tris[f], tris[f + 1][2]);
+                push_u32(buf, a + 1);
+                buf.push(b' ');
+                push_u32(buf, b + 1);
+                buf.push(b' ');
+                push_u32(buf, c + 1);
+                buf.push(b' ');
+                push_u32(buf, d + 1);
+                buf.push(b' ');
+                push_i64(buf, face_ref.map_or(0, |v| v[f]));
+                buf.push(b'\n');
+            }
+        });
     }
     out.extend_from_slice(b"\nEnd\n");
     Ok(out)

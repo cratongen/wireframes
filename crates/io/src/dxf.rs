@@ -1,16 +1,19 @@
 //! AutoCAD DXF: group-code reader for ASCII and binary files, hand-written
 //! ASCII R2000 writer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use wireframes_core::{Column, ColumnData, Error, PointSet, Polylines, Result, Table};
 
 use crate::common::{
-    PolygonFan, Scanner, Welder, check_allowed_columns, cross, decode_text, find, fmt_at, fmt_err,
-    fmt_f64, invalid, parse_int_lenient, tris_and_quads, unit_or_zero, unsup, unsupported_column,
+    FxHashMap, PolygonFan, Scanner, Welder, check_allowed_columns, cross, decode_text_cow, find,
+    find_byte, fmt_at, fmt_err, fx_map_with_capacity, fx_set_with_capacity, has_polygon_column,
+    invalid, par_format_into, parse_f64_bytes, parse_i64_bytes, parse_int_lenient_bytes, push_f64,
+    push_i64, push_usize, tris_and_quads, unit_or_zero, unsup, unsupported_column,
 };
-use crate::{Data, DxfEntity, WriteOptions};
+use crate::{Data, DataRef, DxfEntity, WriteOptions};
 
 /// AC1021 (AutoCAD 2007) and later store text as UTF-8; earlier versions use a code page.
 fn utf8_only(b: &[u8]) -> bool {
@@ -23,19 +26,28 @@ fn utf8_only(b: &[u8]) -> bool {
         .is_some_and(|v| v >= &b"AC1021"[..])
 }
 
-fn dxf_text(b: &[u8], utf8_only: bool) -> Result<String> {
+fn dxf_text_cow(b: &[u8], utf8_only: bool) -> Result<Cow<'_, str>> {
     if !utf8_only {
-        return Ok(decode_text(b));
+        return Ok(decode_text_cow(b));
     }
-    String::from_utf8(b.to_vec())
+    std::str::from_utf8(b)
+        .map(Cow::Borrowed)
         .map_err(|_| Error::format("dxf from AC1021 on must be UTF-8, but the text is not"))
 }
 
+#[cfg(test)]
+fn dxf_text(b: &[u8], utf8_only: bool) -> Result<String> {
+    dxf_text_cow(b, utf8_only).map(Cow::into_owned)
+}
+
 /// Replaces AutoCAD `\U+XXXX` escapes in one left-to-right pass, so a decoded
-/// backslash never starts another escape.
-fn unescape_unicode(s: &str) -> String {
+/// backslash never starts another escape. Borrows when no `\` is present.
+fn unescape_unicode_cow(s: &str) -> Cow<'_, str> {
+    if find_byte(s.as_bytes(), b'\\').is_none() {
+        return Cow::Borrowed(s);
+    }
     let (mut out, mut rest) = (String::with_capacity(s.len()), s);
-    while let Some(i) = rest.find('\\') {
+    while let Some(i) = find_byte(rest.as_bytes(), b'\\') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
         if let Some(c) = tail
@@ -55,18 +67,31 @@ fn unescape_unicode(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn unescape_unicode(s: &str) -> String {
+    unescape_unicode_cow(s).into_owned()
 }
 
 /// The inverse of `unescape_unicode` for a layer name: backslashes, edge spaces
 /// and anything outside printable ASCII become `\U+XXXX`, so the name survives
 /// the reader's trimming and an R2000 code page.
-fn escape_layer(l: &str, what: &str) -> Result<String> {
+fn escape_layer<'a>(l: &'a str, what: &str) -> Result<Cow<'a, str>> {
     if l.is_empty() || l.contains(['\n', '\r']) {
         return Err(invalid!("{what} layer {l:?} is not a valid dxf layer name"));
     }
+    let b = l.as_bytes();
+    let needs_escape = b[0] == b' '
+        || b[b.len() - 1] == b' '
+        || b.iter()
+            .any(|&c| c == b'\\' || !(c.is_ascii_graphic() || c == b' '));
+    if !needs_escape {
+        return Ok(Cow::Borrowed(l));
+    }
     let n = l.chars().count();
-    let mut out = String::with_capacity(l.len());
+    let mut out = String::with_capacity(l.len() + 8);
     for (i, c) in l.chars().enumerate() {
         let edge = c == ' ' && (i == 0 || i + 1 == n);
         if c == '\\' || edge || !(c.is_ascii_graphic() || c == ' ') {
@@ -80,16 +105,29 @@ fn escape_layer(l: &str, what: &str) -> Result<String> {
             out.push(c);
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
-struct Group {
+fn fmt_f64_str(x: f64) -> String {
+    let mut v = Vec::with_capacity(24);
+    push_f64(&mut v, x);
+    String::from_utf8(v).unwrap()
+}
+
+enum RawVal<'a> {
+    Text(&'a str),
+    Float(f64),
+    Int(i64),
+    Owned(String),
+}
+
+struct RawGroup<'a> {
     code: i32,
-    value: String,
+    val: RawVal<'a>,
     line: Option<u64>,
 }
 
-impl Group {
+impl<'a> RawGroup<'a> {
     fn err(&self, m: impl Into<String>) -> Error {
         match self.line {
             Some(l) => Error::format_at(l, m),
@@ -97,75 +135,211 @@ impl Group {
         }
     }
 
-    fn f64(&self) -> Result<f64> {
-        match self.value.trim().parse::<f64>() {
-            Ok(x) if x.is_finite() => Ok(x),
-            Ok(_) => Err(self.err(format!(
-                "group {} value {:?} is not finite",
-                self.code, self.value
-            ))),
-            Err(_) => Err(self.err(format!(
-                "group {} value {:?} is not a number",
-                self.code, self.value
-            ))),
+    #[inline]
+    fn as_str_unescaped(&self) -> Cow<'a, str> {
+        match &self.val {
+            RawVal::Text(s) => unescape_unicode_cow(s),
+            RawVal::Owned(s) => Cow::Owned(unescape_unicode_cow(s).into_owned()),
+            RawVal::Float(x) => Cow::Owned(fmt_f64_str(*x)),
+            RawVal::Int(i) => Cow::Owned(i.to_string()),
         }
     }
 
+    #[inline]
+    fn eq_str(&self, target: &str) -> bool {
+        match &self.val {
+            RawVal::Text(s) => {
+                if find_byte(s.as_bytes(), b'\\').is_none() {
+                    *s == target
+                } else {
+                    unescape_unicode_cow(s) == target
+                }
+            }
+            RawVal::Owned(s) => unescape_unicode_cow(s) == target,
+            RawVal::Float(_) | RawVal::Int(_) => false,
+        }
+    }
+
+    #[inline]
+    fn f64(&self) -> Result<f64> {
+        match &self.val {
+            RawVal::Float(x) => {
+                if x.is_finite() {
+                    Ok(*x)
+                } else {
+                    Err(self.err(format!(
+                        "group {} value {:?} is not finite",
+                        self.code,
+                        fmt_f64_str(*x)
+                    )))
+                }
+            }
+            RawVal::Int(i) => Ok(*i as f64),
+            RawVal::Text(s) => {
+                let cow = unescape_unicode_cow(s);
+                let trimmed = cow.trim();
+                match parse_f64_bytes(trimmed.as_bytes()) {
+                    Some(x) if x.is_finite() => Ok(x),
+                    Some(_) => {
+                        Err(self.err(format!("group {} value {:?} is not finite", self.code, cow)))
+                    }
+                    None => Err(self.err(format!(
+                        "group {} value {:?} is not a number",
+                        self.code, cow
+                    ))),
+                }
+            }
+            RawVal::Owned(s) => {
+                let cow = unescape_unicode_cow(s);
+                let trimmed = cow.trim();
+                match parse_f64_bytes(trimmed.as_bytes()) {
+                    Some(x) if x.is_finite() => Ok(x),
+                    Some(_) => {
+                        Err(self.err(format!("group {} value {:?} is not finite", self.code, cow)))
+                    }
+                    None => Err(self.err(format!(
+                        "group {} value {:?} is not a number",
+                        self.code, cow
+                    ))),
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn i64(&self) -> Result<i64> {
-        parse_int_lenient(self.value.trim()).ok_or_else(|| {
-            self.err(format!(
-                "group {} value {:?} is not an integer",
-                self.code, self.value
-            ))
-        })
+        match &self.val {
+            RawVal::Int(i) => Ok(*i),
+            RawVal::Float(x) => crate::common::f64_to_i64(*x).ok_or_else(|| {
+                self.err(format!(
+                    "group {} value {:?} is not an integer",
+                    self.code,
+                    fmt_f64_str(*x)
+                ))
+            }),
+            RawVal::Text(s) => {
+                let cow = unescape_unicode_cow(s);
+                let trimmed = cow.trim();
+                parse_int_lenient_bytes(trimmed.as_bytes()).ok_or_else(|| {
+                    self.err(format!(
+                        "group {} value {:?} is not an integer",
+                        self.code, cow
+                    ))
+                })
+            }
+            RawVal::Owned(s) => {
+                let cow = unescape_unicode_cow(s);
+                let trimmed = cow.trim();
+                parse_int_lenient_bytes(trimmed.as_bytes()).ok_or_else(|| {
+                    self.err(format!(
+                        "group {} value {:?} is not an integer",
+                        self.code, cow
+                    ))
+                })
+            }
+        }
     }
 }
 
-fn ascii_groups(b: &[u8]) -> Result<Vec<Group>> {
-    let text = dxf_text(b, utf8_only(b))?;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::with_capacity(lines.len() / 2);
-    let mut i = 0;
-    while i < lines.len() {
-        let c = lines[i].trim();
-        if c.is_empty() && lines[i..].iter().all(|l| l.trim().is_empty()) {
-            break;
+struct AsciiStream<'a> {
+    text: &'a str,
+    pos: usize,
+    line: u64,
+    eof: bool,
+}
+
+impl<'a> AsciiStream<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            pos: 0,
+            line: 0,
+            eof: false,
         }
-        let code = c
-            .parse::<i32>()
-            .map_err(|_| fmt_at!(i as u64 + 1, "expected a group code, found {c:?}"))?;
-        let value = lines
-            .get(i + 1)
-            .ok_or_else(|| Error::format_at(i as u64 + 1, "group code without a value"))?
-            .trim();
-        out.push(Group {
-            code,
-            value: unescape_unicode(value),
-            line: Some(i as u64 + 2),
-        });
-        if code == 0 && value == "EOF" {
-            break;
-        }
-        i += 2;
     }
-    Ok(out)
+
+    #[inline]
+    fn next_line(&mut self) -> Option<&'a str> {
+        let bytes = self.text.as_bytes();
+        if self.pos >= bytes.len() {
+            return None;
+        }
+        let rest = &bytes[self.pos..];
+        let (end, adv) = match find_byte(rest, b'\n') {
+            Some(i) => (self.pos + i, i + 1),
+            None => (bytes.len(), rest.len()),
+        };
+        let mut line = &self.text[self.pos..end];
+        if let Some(stripped) = line.strip_suffix('\r') {
+            line = stripped;
+        }
+        self.pos += adv;
+        self.line += 1;
+        Some(line)
+    }
+
+    #[inline]
+    fn next_group(&mut self) -> Result<Option<RawGroup<'a>>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let Some(code_line) = self.next_line() else {
+            return Ok(None);
+        };
+        let c = code_line.trim();
+        if c.is_empty() && self.text[self.pos..].trim().is_empty() {
+            return Ok(None);
+        }
+        let code_line_no = self.line;
+        let code = parse_i64_bytes(c.as_bytes())
+            .and_then(|v| i32::try_from(v).ok())
+            .ok_or_else(|| fmt_at!(code_line_no, "expected a group code, found {c:?}"))?;
+        let val_line = self
+            .next_line()
+            .ok_or_else(|| Error::format_at(code_line_no, "group code without a value"))?;
+        let val = val_line.trim();
+        if code == 0 && val == "EOF" {
+            self.eof = true;
+        }
+        Ok(Some(RawGroup {
+            code,
+            val: RawVal::Text(val),
+            line: Some(self.line),
+        }))
+    }
 }
 
 const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\0";
 
-fn binary_groups(b: &[u8]) -> Result<Vec<Group>> {
-    let short = || Error::format("binary dxf ends inside a group");
-    let two_byte = b.get(1) == Some(&0);
-    let utf8 = utf8_only(b);
-    let mut s = Scanner::new(b);
-    let mut out = Vec::new();
-    macro_rules! rd {
-        ($t:ty) => {
-            s.read_le::<$t>().ok_or_else(short)?
-        };
+struct BinaryStream<'a> {
+    s: Scanner<'a>,
+    two_byte: bool,
+    utf8: bool,
+    eof: bool,
+}
+
+impl<'a> BinaryStream<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self {
+            s: Scanner::new(b),
+            two_byte: b.get(1) == Some(&0),
+            utf8: utf8_only(b),
+            eof: false,
+        }
     }
-    while s.pos < s.b.len() {
-        let code = if two_byte {
+
+    #[inline]
+    fn next_group(&mut self) -> Result<Option<RawGroup<'a>>> {
+        if self.eof || self.s.pos >= self.s.b.len() {
+            return Ok(None);
+        }
+        let short = || Error::format("binary dxf ends inside a group");
+        macro_rules! rd {
+            ($t:ty) => {
+                self.s.read_le::<$t>().ok_or_else(short)?
+            };
+        }
+        let code = if self.two_byte {
             rd!(i16) as i32
         } else {
             match rd!(u8) {
@@ -173,21 +347,18 @@ fn binary_groups(b: &[u8]) -> Result<Vec<Group>> {
                 c => c as i32,
             }
         };
-        let value = match code {
-            10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => fmt_f64(rd!(f64)),
+        let val = match code {
+            10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => RawVal::Float(rd!(f64)),
             60..=79 | 170..=179 | 270..=289 | 370..=389 | 400..=409 | 1060..=1070 => {
-                rd!(i16).to_string()
+                RawVal::Int(rd!(i16) as i64)
             }
-            90..=99 | 420..=429 | 440..=459 | 1071 => rd!(i32).to_string(),
-            160..=169 => rd!(i64).to_string(),
-            290..=299 => rd!(u8).to_string(),
+            90..=99 | 420..=429 | 440..=459 | 1071 => RawVal::Int(rd!(i32) as i64),
+            160..=169 => RawVal::Int(rd!(i64)),
+            290..=299 => RawVal::Int(rd!(u8) as i64),
             310..=319 | 1004 => {
                 let n = rd!(u8) as usize;
-                s.take(n)
-                    .ok_or_else(short)?
-                    .iter()
-                    .map(|x| format!("{x:02X}"))
-                    .collect()
+                let _ = self.s.take(n).ok_or_else(short)?;
+                RawVal::Text("")
             }
             0..=9
             | 100..=105
@@ -200,77 +371,98 @@ fn binary_groups(b: &[u8]) -> Result<Vec<Group>> {
             | 999
             | 1000..=1003
             | 1005..=1009 => {
-                let n = s.b[s.pos..]
-                    .iter()
-                    .position(|&c| c == 0)
-                    .ok_or_else(short)?;
-                let text = unescape_unicode(&dxf_text(&s.b[s.pos..s.pos + n], utf8)?);
-                s.pos += n + 1;
-                text
+                let n = find_byte(&self.s.b[self.s.pos..], 0).ok_or_else(short)?;
+                let raw = &self.s.b[self.s.pos..self.s.pos + n];
+                self.s.pos += n + 1;
+                match dxf_text_cow(raw, self.utf8)? {
+                    Cow::Borrowed(s) => RawVal::Text(s),
+                    Cow::Owned(s) => RawVal::Owned(s),
+                }
             }
             _ => return Err(fmt_err!("unknown binary dxf group code {code}")),
         };
-        let eof = code == 0 && value == "EOF";
-        out.push(Group {
+        let g = RawGroup {
             code,
-            value,
+            val,
             line: None,
-        });
-        if eof {
-            break;
+        };
+        if code == 0 && g.eq_str("EOF") {
+            self.eof = true;
+        }
+        Ok(Some(g))
+    }
+}
+
+enum StreamInner<'a> {
+    Ascii(AsciiStream<'a>),
+    Binary(BinaryStream<'a>),
+}
+
+struct GroupStream<'a> {
+    inner: StreamInner<'a>,
+    peeked: Option<RawGroup<'a>>,
+    last_line: Option<u64>,
+    saw_eof: bool,
+}
+
+impl<'a> GroupStream<'a> {
+    fn ascii(text: &'a str) -> Self {
+        Self {
+            inner: StreamInner::Ascii(AsciiStream::new(text)),
+            peeked: None,
+            last_line: None,
+            saw_eof: false,
         }
     }
-    Ok(out)
-}
 
-fn first(body: &[Group], code: i32) -> Option<&Group> {
-    body.iter().find(|g| g.code == code)
-}
-
-fn f_or(body: &[Group], code: i32, default: f64) -> Result<f64> {
-    first(body, code).map_or(Ok(default), Group::f64)
-}
-
-fn i_or(body: &[Group], code: i32, default: i64) -> Result<i64> {
-    first(body, code).map_or(Ok(default), Group::i64)
-}
-
-fn point(body: &[Group], code: i32) -> Result<[f64; 3]> {
-    Ok([
-        f_or(body, code, 0.0)?,
-        f_or(body, code + 10, 0.0)?,
-        f_or(body, code + 20, 0.0)?,
-    ])
-}
-
-fn extrusion(body: &[Group]) -> Result<[f64; 3]> {
-    Ok([
-        f_or(body, 210, 0.0)?,
-        f_or(body, 220, 0.0)?,
-        f_or(body, 230, 1.0)?,
-    ])
-}
-
-/// A point whose x, y and z groups must all be present.
-fn required_point(kind: &str, head: &Group, body: &[Group], code: i32) -> Result<[f64; 3]> {
-    let mut p = [0.0; 3];
-    for (k, c) in [code, code + 10, code + 20].into_iter().enumerate() {
-        p[k] = first(body, c)
-            .ok_or_else(|| head.err(format!("{kind} has no group {c}")))?
-            .f64()?;
+    fn binary(b: &'a [u8]) -> Self {
+        Self {
+            inner: StreamInner::Binary(BinaryStream::new(b)),
+            peeked: None,
+            last_line: None,
+            saw_eof: false,
+        }
     }
-    Ok(p)
+
+    #[inline]
+    fn next_raw(&mut self) -> Result<Option<RawGroup<'a>>> {
+        if let Some(g) = self.peeked.take() {
+            return Ok(Some(g));
+        }
+        let g = match &mut self.inner {
+            StreamInner::Ascii(s) => s.next_group()?,
+            StreamInner::Binary(s) => s.next_group()?,
+        };
+        if let Some(ref gr) = g {
+            self.last_line = gr.line;
+            if gr.code == 0 && gr.eq_str("EOF") {
+                self.saw_eof = true;
+            }
+        }
+        Ok(g)
+    }
+
+    /// Reads the next group belonging to the current entity body (`code != 0`).
+    /// When a `code == 0` group is encountered, saves it as `peeked` and returns `Ok(None)`.
+    #[inline]
+    fn next_body(&mut self) -> Result<Option<RawGroup<'a>>> {
+        match self.next_raw()? {
+            Some(g) if g.code == 0 => {
+                self.peeked = Some(g);
+                Ok(None)
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn drain_body(&mut self) -> Result<()> {
+        while self.next_body()?.is_some() {}
+        Ok(())
+    }
 }
 
 const BYLAYER: i64 = 256;
-
-fn layer(body: &[Group]) -> String {
-    first(body, 8).map_or_else(|| "0".to_string(), |g| g.value.clone())
-}
-
-fn color(body: &[Group]) -> Result<i64> {
-    i_or(body, 62, BYLAYER)
-}
+const WIREFRAMES_APP: &str = "WIREFRAMES";
 
 /// OCS to WCS by the arbitrary axis algorithm; the default extrusion is exact identity.
 fn ocs(n: [f64; 3]) -> Option<[[f64; 3]; 3]> {
@@ -291,10 +483,15 @@ fn ocs(n: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     Some([ax, ay, n])
 }
 
+#[inline]
 fn to_wcs(m: Option<[[f64; 3]; 3]>, p: [f64; 3]) -> [f64; 3] {
     match m {
         None => p,
-        Some([ax, ay, n]) => std::array::from_fn(|k| p[0] * ax[k] + p[1] * ay[k] + p[2] * n[k]),
+        Some([ax, ay, n]) => [
+            p[0] * ax[0] + p[1] * ay[0] + p[2] * n[0],
+            p[0] * ax[1] + p[1] * ay[1] + p[2] * n[1],
+            p[0] * ax[2] + p[1] * ay[2] + p[2] * n[2],
+        ],
     }
 }
 
@@ -305,15 +502,28 @@ struct LayerColor {
 }
 
 impl LayerColor {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            layers: Vec::with_capacity(n),
+            colors: Vec::with_capacity(n),
+        }
+    }
+
     fn push(&mut self, layer: String, color: i64) {
         self.layers.push(layer);
         self.colors.push(color);
     }
 
+    #[inline]
     fn push_n(&mut self, layer: &str, color: i64, n: usize) {
-        self.layers
-            .extend(std::iter::repeat_n(layer.to_string(), n));
-        self.colors.extend(std::iter::repeat_n(color, n));
+        if n == 1 {
+            self.layers.push(layer.to_string());
+            self.colors.push(color);
+        } else {
+            self.layers
+                .extend(std::iter::repeat_n(layer.to_string(), n));
+            self.colors.extend(std::iter::repeat_n(color, n));
+        }
     }
 
     fn into_table(self) -> Result<Table> {
@@ -326,7 +536,6 @@ impl LayerColor {
     }
 }
 
-#[derive(Default)]
 struct Out {
     weld: Welder,
     fan: PolygonFan,
@@ -345,93 +554,485 @@ struct Out {
 }
 
 impl Out {
+    fn with_capacity(est_faces: usize) -> Self {
+        Self {
+            weld: Welder::with_capacity((est_faces / 2).saturating_add(16)),
+            fan: PolygonFan::with_capacity(est_faces),
+            face_attrs: LayerColor::with_capacity(est_faces),
+            parts: Vec::new(),
+            closed: Vec::new(),
+            part_attrs: LayerColor::default(),
+            part_feature: Vec::new(),
+            points: Vec::new(),
+            point_attrs: LayerColor::default(),
+            skipped: BTreeMap::new(),
+            bulges: 0,
+            paper: 0,
+            smoothed: 0,
+            short_parts: 0,
+        }
+    }
+
+    #[inline]
     fn vid(&mut self, p: [f64; 3]) -> u32 {
         self.weld.insert(p)
     }
 
+    #[inline]
     fn face(&mut self, corners: &[u32], layer: &str, color: i64) {
         let n = self.fan.push(corners, 0);
         self.face_attrs.push_n(layer, color, n);
     }
 
-    fn part(&mut self, v: Vec<[f64; 3]>, closed: bool, body: &[Group]) -> Result<()> {
-        let (layer, color, feature) = (layer(body), color(body)?, xdata_feature(body)?);
+    fn part(
+        &mut self,
+        v: Vec<[f64; 3]>,
+        closed: bool,
+        layer: String,
+        color: i64,
+        feature: Option<i64>,
+    ) {
         if v.is_empty() {
             self.short_parts += 1;
-            return Ok(());
+            return;
         }
         self.closed.push(closed && v.len() >= 3);
         self.parts.push(v);
         self.part_attrs.push(layer, color);
         self.part_feature.push(feature);
-        Ok(())
     }
 }
 
-const WIREFRAMES_APP: &str = "WIREFRAMES";
-
-/// The feature index in a `WIREFRAMES` extended-data block, written on every part of
-/// a feature with several parts.
-fn xdata_feature(body: &[Group]) -> Result<Option<i64>> {
-    let Some(k) = body
-        .iter()
-        .position(|g| g.code == 1001 && g.value == WIREFRAMES_APP)
-    else {
-        return Ok(None);
-    };
-    body[k + 1..]
-        .iter()
-        .take_while(|g| g.code != 1001)
-        .find(|g| g.code == 1071)
-        .map(Group::i64)
-        .transpose()
+struct PolyVert {
+    p: [f64; 3],
+    flags: i64,
+    bulge: f64,
+    color: Option<i64>,
+    face_ids: [(i64, Option<u64>); 4],
+    has_face_id: [bool; 4],
 }
 
-fn polyline(out: &mut Out, start: &Group, head: &[Group], verts: &[&[Group]]) -> Result<()> {
-    let (flags, lay, col) = (i_or(head, 70, 0)?, layer(head), color(head)?);
-    let vflag = |v: &[Group]| i_or(v, 70, 0);
-    if flags & 64 != 0 {
-        let mut local = Vec::new();
-        for v in verts {
-            if vflag(v)? & 192 == 192 {
-                local.push(out.vid(point(v, 10)?));
-            }
-        }
-        for v in verts {
-            if vflag(v)? & 192 != 128 {
-                continue;
-            }
-            let mut ids = Vec::with_capacity(4);
-            for g in (71..=74).filter_map(|c| first(v, c)) {
-                let k = g.i64()?.unsigned_abs() as usize;
-                if k > 0 {
-                    ids.push(*local.get(k - 1).ok_or_else(|| {
-                        g.err(format!("polyface face uses vertex {k} of {}", local.len()))
-                    })?);
+fn read_3dface(out: &mut Out, head: &RawGroup<'_>, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut pts = [[0.0f64; 3]; 4];
+    let mut seen = [false; 12];
+    let mut layer: Option<Cow<'_, str>> = None;
+    let mut col: Option<i64> = None;
+    let mut paper: Option<i64> = None;
+
+    while let Some(g) = st.next_body()? {
+        match g.code {
+            67 if paper.is_none() => paper = Some(g.i64()?),
+            8 if layer.is_none() => layer = Some(g.as_str_unescaped()),
+            62 if col.is_none() => col = Some(g.i64()?),
+            10..=13 => {
+                let c = (g.code - 10) as usize;
+                if !seen[c * 3] {
+                    seen[c * 3] = true;
+                    pts[c][0] = g.f64()?;
                 }
             }
-            if ids.len() == 4 && ids[3] == ids[2] {
-                ids.pop();
+            20..=23 => {
+                let c = (g.code - 20) as usize;
+                if !seen[c * 3 + 1] {
+                    seen[c * 3 + 1] = true;
+                    pts[c][1] = g.f64()?;
+                }
             }
-            if ids.len() < 3 {
-                out.fan.push(&ids, 0);
+            30..=33 => {
+                let c = (g.code - 30) as usize;
+                if !seen[c * 3 + 2] {
+                    seen[c * 3 + 2] = true;
+                    pts[c][2] = g.f64()?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if paper == Some(1) {
+        out.paper += 1;
+        return Ok(());
+    }
+    for c in 0..3 {
+        for k in 0..3 {
+            if !seen[c * 3 + k] {
+                let code = 10 + c as i32 + k as i32 * 10;
+                return Err(head.err(format!("3DFACE has no group {code}")));
+            }
+        }
+    }
+    let mut ids = [0u32; 4];
+    ids[0] = out.vid(pts[0]);
+    ids[1] = out.vid(pts[1]);
+    ids[2] = out.vid(pts[2]);
+    let mut n_ids = 3usize;
+    if seen[9] || seen[10] || seen[11] {
+        for k in 0..3 {
+            if !seen[9 + k] {
+                let code = 13 + k as i32 * 10;
+                return Err(head.err(format!("3DFACE has no group {code}")));
+            }
+        }
+        let d = out.vid(pts[3]);
+        if d != ids[2] {
+            ids[3] = d;
+            n_ids = 4;
+        }
+    }
+    let lay = layer.as_deref().unwrap_or("0");
+    out.face(&ids[..n_ids], lay, col.unwrap_or(BYLAYER));
+    Ok(())
+}
+
+fn read_line_entity(out: &mut Out, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut p0 = [0.0f64; 3];
+    let mut p1 = [0.0f64; 3];
+    let mut seen = [false; 6];
+    let mut layer: Option<String> = None;
+    let mut col: Option<i64> = None;
+    let mut paper: Option<i64> = None;
+    let mut in_app = false;
+    let mut feature: Option<i64> = None;
+
+    while let Some(g) = st.next_body()? {
+        match g.code {
+            67 if paper.is_none() => paper = Some(g.i64()?),
+            8 if layer.is_none() => layer = Some(g.as_str_unescaped().into_owned()),
+            62 if col.is_none() => col = Some(g.i64()?),
+            10 if !seen[0] => {
+                seen[0] = true;
+                p0[0] = g.f64()?;
+            }
+            20 if !seen[1] => {
+                seen[1] = true;
+                p0[1] = g.f64()?;
+            }
+            30 if !seen[2] => {
+                seen[2] = true;
+                p0[2] = g.f64()?;
+            }
+            11 if !seen[3] => {
+                seen[3] = true;
+                p1[0] = g.f64()?;
+            }
+            21 if !seen[4] => {
+                seen[4] = true;
+                p1[1] = g.f64()?;
+            }
+            31 if !seen[5] => {
+                seen[5] = true;
+                p1[2] = g.f64()?;
+            }
+            1001 => in_app = g.eq_str(WIREFRAMES_APP),
+            1071 if in_app && feature.is_none() => feature = Some(g.i64()?),
+            _ => {}
+        }
+    }
+    if paper == Some(1) {
+        out.paper += 1;
+        return Ok(());
+    }
+    out.part(
+        vec![p0, p1],
+        false,
+        layer.unwrap_or_else(|| "0".to_string()),
+        col.unwrap_or(BYLAYER),
+        feature,
+    );
+    Ok(())
+}
+
+fn read_point_entity(out: &mut Out, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut p = [0.0f64; 3];
+    let mut seen = [false; 3];
+    let mut layer: Option<String> = None;
+    let mut col: Option<i64> = None;
+    let mut paper: Option<i64> = None;
+
+    while let Some(g) = st.next_body()? {
+        match g.code {
+            67 if paper.is_none() => paper = Some(g.i64()?),
+            8 if layer.is_none() => layer = Some(g.as_str_unescaped().into_owned()),
+            62 if col.is_none() => col = Some(g.i64()?),
+            10 if !seen[0] => {
+                seen[0] = true;
+                p[0] = g.f64()?;
+            }
+            20 if !seen[1] => {
+                seen[1] = true;
+                p[1] = g.f64()?;
+            }
+            30 if !seen[2] => {
+                seen[2] = true;
+                p[2] = g.f64()?;
+            }
+            _ => {}
+        }
+    }
+    if paper == Some(1) {
+        out.paper += 1;
+        return Ok(());
+    }
+    out.points.push(p);
+    out.point_attrs.push(
+        layer.unwrap_or_else(|| "0".to_string()),
+        col.unwrap_or(BYLAYER),
+    );
+    Ok(())
+}
+
+fn read_lwpolyline(out: &mut Out, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut elevation = 0.0f64;
+    let mut seen_elev = false;
+    let mut extr = [0.0, 0.0, 1.0];
+    let mut seen_extr = [false; 3];
+    let mut flags: Option<i64> = None;
+    let mut layer: Option<String> = None;
+    let mut col: Option<i64> = None;
+    let mut paper: Option<i64> = None;
+    let mut in_app = false;
+    let mut feature: Option<i64> = None;
+    let mut xy: Vec<[f64; 2]> = Vec::new();
+    let mut bulges = 0usize;
+
+    while let Some(g) = st.next_body()? {
+        match g.code {
+            67 if paper.is_none() => paper = Some(g.i64()?),
+            8 if layer.is_none() => layer = Some(g.as_str_unescaped().into_owned()),
+            62 if col.is_none() => col = Some(g.i64()?),
+            70 if flags.is_none() => flags = Some(g.i64()?),
+            38 if !seen_elev => {
+                seen_elev = true;
+                elevation = g.f64()?;
+            }
+            210 if !seen_extr[0] => {
+                seen_extr[0] = true;
+                extr[0] = g.f64()?;
+            }
+            220 if !seen_extr[1] => {
+                seen_extr[1] = true;
+                extr[1] = g.f64()?;
+            }
+            230 if !seen_extr[2] => {
+                seen_extr[2] = true;
+                extr[2] = g.f64()?;
+            }
+            10 => xy.push([g.f64()?, 0.0]),
+            20 => {
+                if let Some(p) = xy.last_mut() {
+                    p[1] = g.f64()?;
+                }
+            }
+            42 => {
+                if g.f64()? != 0.0 {
+                    bulges += 1;
+                }
+            }
+            1001 => in_app = g.eq_str(WIREFRAMES_APP),
+            1071 if in_app && feature.is_none() => feature = Some(g.i64()?),
+            _ => {}
+        }
+    }
+    if paper == Some(1) {
+        out.paper += 1;
+        return Ok(());
+    }
+    out.bulges += bulges;
+    let m = ocs(extr);
+    let pts = xy
+        .iter()
+        .map(|p| to_wcs(m, [p[0], p[1], elevation]))
+        .collect();
+    out.part(
+        pts,
+        flags.unwrap_or(0) & 1 != 0,
+        layer.unwrap_or_else(|| "0".to_string()),
+        col.unwrap_or(BYLAYER),
+        feature,
+    );
+    Ok(())
+}
+
+fn read_polyline(out: &mut Out, start: &RawGroup<'_>, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut flags: Option<i64> = None;
+    let mut layer: Option<String> = None;
+    let mut col: Option<i64> = None;
+    let mut paper: Option<i64> = None;
+    let mut elev: Option<f64> = None;
+    let mut extr = [0.0, 0.0, 1.0];
+    let mut seen_extr = [false; 3];
+    let mut c71: Option<i64> = None;
+    let mut c72: Option<i64> = None;
+    let mut c73: Option<i64> = None;
+    let mut c74: Option<i64> = None;
+    let mut c75: Option<i64> = None;
+    let mut in_app = false;
+    let mut feature: Option<i64> = None;
+
+    while let Some(g) = st.next_body()? {
+        match g.code {
+            67 if paper.is_none() => paper = Some(g.i64()?),
+            8 if layer.is_none() => layer = Some(g.as_str_unescaped().into_owned()),
+            62 if col.is_none() => col = Some(g.i64()?),
+            70 if flags.is_none() => flags = Some(g.i64()?),
+            71 if c71.is_none() => c71 = Some(g.i64()?),
+            72 if c72.is_none() => c72 = Some(g.i64()?),
+            73 if c73.is_none() => c73 = Some(g.i64()?),
+            74 if c74.is_none() => c74 = Some(g.i64()?),
+            75 if c75.is_none() => c75 = Some(g.i64()?),
+            30 if elev.is_none() => elev = Some(g.f64()?),
+            210 if !seen_extr[0] => {
+                seen_extr[0] = true;
+                extr[0] = g.f64()?;
+            }
+            220 if !seen_extr[1] => {
+                seen_extr[1] = true;
+                extr[1] = g.f64()?;
+            }
+            230 if !seen_extr[2] => {
+                seen_extr[2] = true;
+                extr[2] = g.f64()?;
+            }
+            1001 => in_app = g.eq_str(WIREFRAMES_APP),
+            1071 if in_app && feature.is_none() => feature = Some(g.i64()?),
+            _ => {}
+        }
+    }
+
+    let is_paper = paper == Some(1);
+    let mut verts = Vec::new();
+    while let Some(g) = st.next_raw()? {
+        if g.code != 0 {
+            continue;
+        }
+        if g.eq_str("VERTEX") {
+            if is_paper {
+                st.drain_body()?;
+                continue;
+            }
+            let mut v = PolyVert {
+                p: [0.0; 3],
+                flags: 0,
+                bulge: 0.0,
+                color: None,
+                face_ids: [(0, None); 4],
+                has_face_id: [false; 4],
+            };
+            let mut seen_p = [false; 3];
+            let mut seen_flags = false;
+            let mut seen_bulge = false;
+            while let Some(vg) = st.next_body()? {
+                match vg.code {
+                    10 if !seen_p[0] => {
+                        seen_p[0] = true;
+                        v.p[0] = vg.f64()?;
+                    }
+                    20 if !seen_p[1] => {
+                        seen_p[1] = true;
+                        v.p[1] = vg.f64()?;
+                    }
+                    30 if !seen_p[2] => {
+                        seen_p[2] = true;
+                        v.p[2] = vg.f64()?;
+                    }
+                    70 if !seen_flags => {
+                        seen_flags = true;
+                        v.flags = vg.i64()?;
+                    }
+                    42 if !seen_bulge => {
+                        seen_bulge = true;
+                        v.bulge = vg.f64()?;
+                    }
+                    62 if v.color.is_none() => v.color = Some(vg.i64()?),
+                    71..=74 => {
+                        let idx = (vg.code - 71) as usize;
+                        if !v.has_face_id[idx] {
+                            v.has_face_id[idx] = true;
+                            v.face_ids[idx] = (vg.i64()?, vg.line);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            verts.push(v);
+        } else if g.eq_str("SEQEND") {
+            st.drain_body()?;
+            break;
+        } else {
+            st.peeked = Some(g);
+            break;
+        }
+    }
+
+    if is_paper {
+        out.paper += 1;
+        return Ok(());
+    }
+
+    let flags = flags.unwrap_or(0);
+    let lay = layer.unwrap_or_else(|| "0".to_string());
+    let col = col.unwrap_or(BYLAYER);
+
+    if flags & 64 != 0 {
+        let mut local = Vec::new();
+        for v in &verts {
+            if v.flags & 192 == 192 {
+                local.push(out.vid(v.p));
+            }
+        }
+        for v in &verts {
+            if v.flags & 192 != 128 {
+                continue;
+            }
+            let mut ids = [0u32; 4];
+            let mut n_ids = 0usize;
+            for idx in 0..4 {
+                if !v.has_face_id[idx] {
+                    continue;
+                }
+                let (raw_k, line) = v.face_ids[idx];
+                let k = raw_k.unsigned_abs() as usize;
+                if k > 0 {
+                    let vid = *local.get(k - 1).ok_or_else(|| {
+                        let m = format!("polyface face uses vertex {k} of {}", local.len());
+                        match line {
+                            Some(l) => Error::format_at(l, m),
+                            None => Error::format(m),
+                        }
+                    })?;
+                    ids[n_ids] = vid;
+                    n_ids += 1;
+                }
+            }
+            if n_ids == 4 && ids[3] == ids[2] {
+                n_ids = 3;
+            }
+            if n_ids < 3 {
+                out.fan.push(&ids[..n_ids], 0);
             } else {
-                out.face(&ids, &lay, first(v, 62).map_or(Ok(col), Group::i64)?);
+                out.face(&ids[..n_ids], &lay, v.color.unwrap_or(col));
             }
         }
         return Ok(());
     }
+
     if flags & 16 != 0 {
-        let fitted = i_or(head, 75, 0)? != 0 && flags & 4 != 0;
-        let (cm, cn) = if fitted { (73, 74) } else { (71, 72) };
-        let (m, n) = (
-            i_or(head, cm, 0)?.max(0) as usize,
-            i_or(head, cn, 0)?.max(0) as usize,
-        );
+        let fitted = c75.unwrap_or(0) != 0 && flags & 4 != 0;
+        let (m, n) = if fitted {
+            (
+                c73.unwrap_or(0).max(0) as usize,
+                c74.unwrap_or(0).max(0) as usize,
+            )
+        } else {
+            (
+                c71.unwrap_or(0).max(0) as usize,
+                c72.unwrap_or(0).max(0) as usize,
+            )
+        };
         let mut grid = Vec::new();
-        for v in verts {
-            if !(fitted && vflag(v)? & 16 != 0) {
-                grid.push(out.vid(point(v, 10)?));
+        for v in &verts {
+            if !(fitted && v.flags & 16 != 0) {
+                grid.push(out.vid(v.p));
             }
         }
         if m.checked_mul(n) != Some(grid.len()) {
@@ -467,49 +1068,42 @@ fn polyline(out: &mut Out, start: &Group, head: &[Group], verts: &[&[Group]]) ->
         }
         return Ok(());
     }
+
     let mut pts = Vec::with_capacity(verts.len());
     if flags & 8 != 0 {
-        for v in verts {
-            if vflag(v)? & 16 == 0 {
-                pts.push(point(v, 10)?);
+        for v in &verts {
+            if v.flags & 16 == 0 {
+                pts.push(v.p);
             }
         }
     } else {
-        let (elevation, m) = (f_or(head, 30, 0.0)?, ocs(extrusion(head)?));
-        for v in verts {
-            if vflag(v)? & 16 == 0 {
-                out.bulges += usize::from(f_or(v, 42, 0.0)? != 0.0);
-                pts.push(to_wcs(m, [f_or(v, 10, 0.0)?, f_or(v, 20, 0.0)?, elevation]));
+        let (elevation, m) = (elev.unwrap_or(0.0), ocs(extr));
+        for v in &verts {
+            if v.flags & 16 == 0 {
+                out.bulges += usize::from(v.bulge != 0.0);
+                pts.push(to_wcs(m, [v.p[0], v.p[1], elevation]));
             }
         }
     }
-    out.part(pts, flags & 1 != 0, head)
+    out.part(pts, flags & 1 != 0, lay, col, feature);
+    Ok(())
 }
 
-fn lwpolyline(out: &mut Out, body: &[Group]) -> Result<()> {
-    let (elevation, m) = (f_or(body, 38, 0.0)?, ocs(extrusion(body)?));
-    let mut xy: Vec<[f64; 2]> = Vec::new();
-    for g in body {
-        match g.code {
-            10 => xy.push([g.f64()?, 0.0]),
-            20 => {
-                if let Some(p) = xy.last_mut() {
-                    p[1] = g.f64()?;
-                }
-            }
-            42 if g.f64()? != 0.0 => out.bulges += 1,
-            _ => {}
-        }
+fn read_mesh_entity(out: &mut Out, head: &RawGroup<'_>, st: &mut GroupStream<'_>) -> Result<()> {
+    let mut body = Vec::new();
+    while let Some(g) = st.next_body()? {
+        body.push(g);
     }
-    let pts = xy
+    if body
         .iter()
-        .map(|p| to_wcs(m, [p[0], p[1], elevation]))
-        .collect();
-    out.part(pts, i_or(body, 70, 0)? & 1 != 0, body)
-}
-
-fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
-    let bad = |g: &Group, m: &str| g.err(format!("MESH entity: {m}"));
+        .find(|g| g.code == 67)
+        .map_or(Ok(0), RawGroup::i64)?
+        == 1
+    {
+        out.paper += 1;
+        return Ok(());
+    }
+    let bad = |g: &RawGroup<'_>, m: &str| g.err(format!("MESH entity: {m}"));
     let (mut verts, mut list, mut smoothed, mut j) = (None, None, false, 0);
     while j < body.len() {
         let at = &body[j];
@@ -552,27 +1146,32 @@ fn mesh_entity(out: &mut Out, head: &Group, body: &[Group]) -> Result<()> {
         }
     }
     out.smoothed += usize::from(smoothed);
-    let (verts, list, lay, col) = (
-        verts.unwrap_or_default(),
-        list.unwrap_or_default(),
-        layer(body),
-        color(body)?,
-    );
+    let verts = verts.unwrap_or_default();
+    let list = list.unwrap_or_default();
+    let lay = body
+        .iter()
+        .find(|g| g.code == 8)
+        .map_or_else(|| Cow::Borrowed("0"), RawGroup::as_str_unescaped);
+    let col = body
+        .iter()
+        .find(|g| g.code == 62)
+        .map_or(Ok(BYLAYER), RawGroup::i64)?;
+    let mut ids = Vec::with_capacity(4);
     let mut i = 0;
     while i < list.len() {
         let n = usize::try_from(list[i].i64()?).map_err(|_| bad(&list[i], "negative face size"))?;
-        let ids = list
+        let slice = list
             .get(i + 1..i + 1 + n)
-            .ok_or_else(|| bad(list.last().unwrap_or(head), "face list ends inside a face"))?
-            .iter()
-            .map(|g| {
-                let k = g.i64()?;
-                usize::try_from(k)
-                    .ok()
-                    .and_then(|k| verts.get(k).copied())
-                    .ok_or_else(|| bad(g, &format!("face uses vertex {k} of {}", verts.len())))
-            })
-            .collect::<Result<Vec<u32>>>()?;
+            .ok_or_else(|| bad(list.last().unwrap_or(head), "face list ends inside a face"))?;
+        ids.clear();
+        for g in slice {
+            let k = g.i64()?;
+            let v = usize::try_from(k)
+                .ok()
+                .and_then(|k| verts.get(k).copied())
+                .ok_or_else(|| bad(g, &format!("face uses vertex {k} of {}", verts.len())))?;
+            ids.push(v);
+        }
         out.face(&ids, &lay, col);
         i += 1 + n;
     }
@@ -607,108 +1206,105 @@ fn unit_code(name: &str) -> i64 {
     }
 }
 
-fn take_polyline_verts<'a>(
-    entities: &[(&str, &Group, &'a [Group])],
-    k: &mut usize,
-) -> Vec<&'a [Group]> {
-    let mut verts = Vec::new();
-    while *k < entities.len() && entities[*k].0 == "VERTEX" {
-        verts.push(entities[*k].2);
-        *k += 1;
-    }
-    if *k < entities.len() && entities[*k].0 == "SEQEND" {
-        *k += 1;
-    }
-    verts
-}
-
 pub fn read(r: &[u8]) -> Result<Data> {
     let binary = r.starts_with(BINARY_SENTINEL);
-    let groups = match r.strip_prefix(BINARY_SENTINEL) {
-        Some(rest) => binary_groups(rest)?,
-        None => ascii_groups(r.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(r))?,
+    let ascii_text: Cow<'_, str>;
+    let mut st = match r.strip_prefix(BINARY_SENTINEL) {
+        Some(rest) => GroupStream::binary(rest),
+        None => {
+            let clean = r.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(r);
+            ascii_text = dxf_text_cow(clean, utf8_only(clean))?;
+            GroupStream::ascii(&ascii_text)
+        }
     };
-    if !groups
-        .last()
-        .is_some_and(|g| g.code == 0 && g.value == "EOF")
-    {
-        let m = "file ends without the 0/EOF group; it is truncated";
-        return Err(groups.last().map_or_else(|| Error::format(m), |g| g.err(m)));
-    }
-    let mut entities: Vec<(&str, &Group, &[Group])> = Vec::new();
-    let (mut section, mut length_unit, mut i) = (String::new(), None, 0);
-    while i < groups.len() {
-        if groups[i].code != 0 {
-            i += 1;
+
+    let mut out = Out::with_capacity(r.len() / 220);
+    let mut in_entities = false;
+    let mut length_unit: Option<String> = None;
+
+    while let Some(head) = st.next_raw()? {
+        if head.code != 0 {
             continue;
         }
-        let kind = groups[i].value.as_str();
-        let end = (i + 1..groups.len())
-            .find(|&j| groups[j].code == 0)
-            .unwrap_or(groups.len());
-        let body = &groups[i + 1..end];
-        match kind {
-            "SECTION" => {
-                section = first(body, 2).map(|g| g.value.clone()).unwrap_or_default();
-                if section == "HEADER" {
-                    for (k, g) in body.iter().enumerate() {
-                        if g.code == 9
-                            && g.value == "$INSUNITS"
-                            && let Some(v) = body.get(k + 1).filter(|v| v.code == 70)
-                        {
-                            length_unit = unit_name(v.i64()?).map(String::from);
+        if head.eq_str("EOF") {
+            break;
+        }
+        if head.eq_str("SECTION") {
+            in_entities = false;
+            let mut in_header = false;
+            let mut expect_insunits = false;
+            let mut saw_name = false;
+            while let Some(g) = st.next_body()? {
+                if !saw_name && g.code == 2 {
+                    saw_name = true;
+                    if g.eq_str("ENTITIES") {
+                        in_entities = true;
+                    } else if g.eq_str("HEADER") {
+                        in_header = true;
+                    }
+                } else if in_header {
+                    if expect_insunits {
+                        expect_insunits = false;
+                        if g.code == 70 {
+                            length_unit = unit_name(g.i64()?).map(String::from);
+                            continue;
                         }
                     }
+                    if g.code == 9 && g.eq_str("$INSUNITS") {
+                        expect_insunits = true;
+                    }
                 }
-            }
-            "ENDSEC" => section.clear(),
-            "EOF" => break,
-            _ if section == "ENTITIES" => entities.push((kind, &groups[i], body)),
-            _ => {}
-        }
-        i = end;
-    }
-    let (mut out, mut k) = (Out::default(), 0);
-    while k < entities.len() {
-        let (kind, head, body) = entities[k];
-        k += 1;
-        if i_or(body, 67, 0)? == 1 && !matches!(kind, "VERTEX" | "SEQEND") {
-            out.paper += 1;
-            if kind == "POLYLINE" {
-                take_polyline_verts(&entities, &mut k);
             }
             continue;
         }
-        match kind {
-            "3DFACE" => {
-                let mut ids = Vec::with_capacity(4);
-                for c in [10, 11, 12] {
-                    let p = required_point(kind, head, body, c)?;
-                    ids.push(out.vid(p));
+        if head.eq_str("ENDSEC") {
+            in_entities = false;
+            st.drain_body()?;
+            continue;
+        }
+        if !in_entities {
+            st.drain_body()?;
+            continue;
+        }
+
+        if head.eq_str("3DFACE") {
+            read_3dface(&mut out, &head, &mut st)?;
+        } else if head.eq_str("POLYLINE") {
+            read_polyline(&mut out, &head, &mut st)?;
+        } else if head.eq_str("LWPOLYLINE") {
+            read_lwpolyline(&mut out, &mut st)?;
+        } else if head.eq_str("LINE") {
+            read_line_entity(&mut out, &mut st)?;
+        } else if head.eq_str("POINT") {
+            read_point_entity(&mut out, &mut st)?;
+        } else if !binary && head.eq_str("MESH") {
+            read_mesh_entity(&mut out, &head, &mut st)?;
+        } else if head.eq_str("VERTEX") || head.eq_str("SEQEND") {
+            st.drain_body()?;
+        } else {
+            let mut paper: Option<i64> = None;
+            while let Some(g) = st.next_body()? {
+                if g.code == 67 && paper.is_none() {
+                    paper = Some(g.i64()?);
                 }
-                if [13, 23, 33].iter().any(|&c| first(body, c).is_some()) {
-                    let d = out.vid(required_point(kind, head, body, 13)?);
-                    if d != ids[2] {
-                        ids.push(d);
-                    }
-                }
-                out.face(&ids, &layer(body), color(body)?);
             }
-            "POLYLINE" => {
-                let verts = take_polyline_verts(&entities, &mut k);
-                polyline(&mut out, head, body, &verts)?;
+            if paper == Some(1) {
+                out.paper += 1;
+            } else {
+                let name = head.as_str_unescaped().into_owned();
+                *out.skipped.entry(name).or_default() += 1;
             }
-            "LWPOLYLINE" => lwpolyline(&mut out, body)?,
-            "LINE" => out.part(vec![point(body, 10)?, point(body, 11)?], false, body)?,
-            "POINT" => {
-                out.points.push(point(body, 10)?);
-                out.point_attrs.push(layer(body), color(body)?);
-            }
-            "MESH" if !binary => mesh_entity(&mut out, head, body)?,
-            "VERTEX" | "SEQEND" => {}
-            other => *out.skipped.entry(other.to_string()).or_default() += 1,
         }
     }
+
+    if !st.saw_eof {
+        let m = "file ends without the 0/EOF group; it is truncated";
+        return Err(match st.last_line {
+            Some(l) => Error::format_at(l, m),
+            None => Error::format(m),
+        });
+    }
+
     let mut warnings: Vec<String> = out
         .skipped
         .iter()
@@ -782,123 +1378,319 @@ pub fn read(r: &[u8]) -> Result<Data> {
     Ok(data)
 }
 
-/// Per-row layer and color (`None` means BYLAYER) from a table holding at most
-/// `layer`, `color` and the names in `extra`.
-fn layer_color(
-    table: &Table,
-    extra: &[&str],
-    what: &str,
-    opts: &WriteOptions,
-) -> Result<(Vec<String>, Vec<Option<i64>>)> {
-    let rows = table.rows();
-    let (mut layers, mut colors) = (vec!["0".to_string(); rows], vec![None; rows]);
-    for (name, col) in table.names().iter().zip(table.columns()) {
-        match (name.as_str(), &col.data) {
-            ("layer", ColumnData::Utf8(v)) => {
-                for i in 0..rows {
-                    if col.is_valid(i) {
-                        layers[i] = escape_layer(&v[i], what)?;
-                    }
-                }
-            }
-            ("color", ColumnData::Int64(v)) => {
-                for i in 0..rows {
-                    if col.is_valid(i) && v[i] != BYLAYER {
-                        colors[i] = Some(v[i]);
-                    }
-                }
-            }
-            (n, _) if extra.contains(&n) => {}
-            _ => unsupported_column(
-                "dxf",
-                what,
-                name,
-                &format!(
-                    " ({}); it stores layer (utf8) and color (int64)",
-                    col.type_name()
-                ),
-                opts,
-            )?,
-        }
-    }
-    Ok((layers, colors))
+/// Borrowed / deduplicated layer and color view of a table (zero allocs when no `layer` col).
+struct LayerColors<'a> {
+    /// `None` when table has no `"layer"` column (all rows are `"0"`).
+    layers: Option<Vec<Cow<'a, str>>>,
+    colors: Option<(&'a [i64], &'a Column)>,
 }
 
-struct W(String);
-
-impl W {
-    fn g(&mut self, code: i32, value: impl std::fmt::Display) {
-        let _ = write!(self.0, "{code:>3}\n{value}\n");
+impl<'a> LayerColors<'a> {
+    fn from_table(
+        table: &'a Table,
+        extra: &[&str],
+        what: &str,
+        opts: &WriteOptions,
+    ) -> Result<Self> {
+        let rows = table.rows();
+        let mut layers: Option<Vec<Cow<'a, str>>> = None;
+        let mut colors: Option<(&'a [i64], &'a Column)> = None;
+        for (name, col) in table.names().iter().zip(table.columns()) {
+            match (name.as_str(), &col.data) {
+                ("layer", ColumnData::Utf8(v)) => {
+                    let mut cache: FxHashMap<&'a str, Cow<'a, str>> = fx_map_with_capacity(16);
+                    let mut out = Vec::with_capacity(rows);
+                    for i in 0..rows {
+                        if col.is_valid(i) {
+                            let raw = v[i].as_str();
+                            if let Some(esc) = cache.get(raw) {
+                                out.push(esc.clone());
+                            } else {
+                                let esc = escape_layer(raw, what)?;
+                                cache.insert(raw, esc.clone());
+                                out.push(esc);
+                            }
+                        } else {
+                            out.push(Cow::Borrowed("0"));
+                        }
+                    }
+                    layers = Some(out);
+                }
+                ("color", ColumnData::Int64(v)) => {
+                    colors = Some((v.as_slice(), col));
+                }
+                (n, _) if extra.contains(&n) => {}
+                _ => unsupported_column(
+                    "dxf",
+                    what,
+                    name,
+                    &format!(
+                        " ({}); it stores layer (utf8) and color (int64)",
+                        col.type_name()
+                    ),
+                    opts,
+                )?,
+            }
+        }
+        Ok(Self { layers, colors })
     }
 
-    fn p(&mut self, code: i32, p: [f64; 3]) {
-        for (k, x) in p.into_iter().enumerate() {
-            self.g(code + k as i32 * 10, fmt_f64(x));
+    #[inline]
+    fn layer(&self, i: usize) -> &str {
+        match &self.layers {
+            Some(v) => &v[i],
+            None => "0",
         }
     }
 
-    fn entity(&mut self, kind: &str, layer: &str, color: Option<i64>) {
-        self.g(0, kind);
-        self.g(8, layer);
-        if let Some(c) = color {
-            self.g(62, c);
-        }
+    #[inline]
+    fn color(&self, i: usize) -> Option<i64> {
+        let (v, col) = self.colors?;
+        (col.is_valid(i) && v[i] != BYLAYER).then_some(v[i])
     }
+}
 
-    fn polyline_head(&mut self, layer: &str, color: Option<i64>, flags: i32) {
-        self.entity("POLYLINE", layer, color);
-        self.g(66, 1);
-        self.p(10, [0.0; 3]);
-        self.g(70, flags);
+#[inline]
+fn push_code(out: &mut Vec<u8>, code: i32) {
+    if code < 10 {
+        out.extend_from_slice(&[b' ', b' ', b'0' + code as u8, b'\n']);
+    } else if code < 100 {
+        out.extend_from_slice(&[
+            b' ',
+            b'0' + (code / 10) as u8,
+            b'0' + (code % 10) as u8,
+            b'\n',
+        ]);
+    } else if code < 1000 {
+        out.extend_from_slice(&[
+            b'0' + (code / 100) as u8,
+            b'0' + ((code / 10) % 10) as u8,
+            b'0' + (code % 10) as u8,
+            b'\n',
+        ]);
+    } else {
+        push_i64(out, code as i64);
+        out.push(b'\n');
     }
+}
 
-    fn vertex(&mut self, layer: &str, color: Option<i64>, p: [f64; 3], flags: i32) {
-        self.entity("VERTEX", layer, color);
-        self.p(10, p);
-        self.g(70, flags);
+#[inline]
+fn push_g_str(out: &mut Vec<u8>, code: i32, s: &str) {
+    push_code(out, code);
+    out.extend_from_slice(s.as_bytes());
+    out.push(b'\n');
+}
+
+#[inline]
+fn push_g_i64(out: &mut Vec<u8>, code: i32, v: i64) {
+    push_code(out, code);
+    push_i64(out, v);
+    out.push(b'\n');
+}
+
+#[inline]
+fn push_g_usize(out: &mut Vec<u8>, code: i32, v: usize) {
+    push_code(out, code);
+    push_usize(out, v);
+    out.push(b'\n');
+}
+
+#[inline]
+fn push_point(out: &mut Vec<u8>, code: i32, p: [f64; 3]) {
+    push_code(out, code);
+    push_f64(out, p[0]);
+    out.push(b'\n');
+    push_code(out, code + 10);
+    push_f64(out, p[1]);
+    out.push(b'\n');
+    push_code(out, code + 20);
+    push_f64(out, p[2]);
+    out.push(b'\n');
+}
+
+#[inline]
+fn push_entity(out: &mut Vec<u8>, kind: &str, layer: &str, color: Option<i64>) {
+    push_g_str(out, 0, kind);
+    push_g_str(out, 8, layer);
+    if let Some(c) = color {
+        push_g_i64(out, 62, c);
     }
+}
+
+#[inline]
+fn push_polyline_head(out: &mut Vec<u8>, layer: &str, color: Option<i64>, flags: i32) {
+    push_entity(out, "POLYLINE", layer, color);
+    out.extend_from_slice(b" 66\n1\n 10\n0.0\n 20\n0.0\n 30\n0.0\n");
+    push_g_i64(out, 70, flags as i64);
+}
+
+#[inline]
+fn push_vertex(out: &mut Vec<u8>, layer: &str, color: Option<i64>, p: [f64; 3], flags: i32) {
+    push_entity(out, "VERTEX", layer, color);
+    push_point(out, 10, p);
+    push_g_i64(out, 70, flags as i64);
 }
 
 const POLYFACE_MAX: usize = 32767;
 
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
+    write_ref(data.as_ref(), opts)
+}
+
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
     if data.grid.is_some() {
         return Err(Error::Unsupported(
             "dxf cannot store an unstructured grid; write .vtu".into(),
         ));
     }
-    let mut ents = W(String::new());
-    let mut used: Vec<String> = vec!["0".to_string()];
-    let mut note = |l: &str| {
-        if !used.iter().any(|u| u == l) {
-            used.push(l.to_string());
-        }
-    };
-    if let Some(m) = &data.mesh {
+
+    // Validate all inputs and prepare layer/color views before writing.
+    let mesh_prep = if let Some(m) = data.mesh {
         check_allowed_columns("dxf", "vertex", m.vertex_attributes(), &[], opts)?;
-        let faces = tris_and_quads(m)?;
-        let (layers, colors) = layer_color(m.face_attributes(), &["polygon"], "face", opts)?;
+        let has_poly = has_polygon_column(m)?;
+        let faces = if has_poly || opts.dxf_entity == DxfEntity::Polyface {
+            Some(tris_and_quads(m)?)
+        } else {
+            None
+        };
+        let lc = LayerColors::from_table(m.face_attributes(), &["polygon"], "face", opts)?;
+        Some((m, faces, lc))
+    } else {
+        None
+    };
+
+    let pl_prep = if let Some(pl) = data.polylines {
+        check_allowed_columns("dxf", "polyline vertex", pl.vertex_attributes(), &[], opts)?;
+        let lc = LayerColors::from_table(pl.attributes(), &[], "polyline", opts)?;
+        for f in 0..pl.len() {
+            if pl.feature_parts(f).is_empty() {
+                return Err(unsup!(
+                    "dxf cannot store polyline feature {f}: it has no parts"
+                ));
+            }
+        }
+        Some((pl, lc))
+    } else {
+        None
+    };
+
+    let ps_prep = if let Some(ps) = data.points {
+        let lc = LayerColors::from_table(ps.attributes(), &[], "point", opts)?;
+        Some((ps, lc))
+    } else {
+        None
+    };
+
+    // Collect unique layers in first-appearance order using FxHashSet<&str>.
+    let mut used: Vec<&str> = vec!["0"];
+    let mut seen = fx_set_with_capacity(16);
+    seen.insert("0");
+
+    if let Some((m, ref faces, ref lc)) = mesh_prep
+        && lc.layers.is_some()
+    {
+        if let Some(faces) = faces {
+            for &(k, _, _) in faces {
+                let l = lc.layer(k);
+                if seen.insert(l) {
+                    used.push(l);
+                }
+            }
+        } else {
+            for k in 0..m.n_faces() {
+                let l = lc.layer(k);
+                if seen.insert(l) {
+                    used.push(l);
+                }
+            }
+        }
+    }
+    if let Some((pl, ref lc)) = pl_prep
+        && lc.layers.is_some()
+    {
+        for f in 0..pl.len() {
+            let l = lc.layer(f);
+            if seen.insert(l) {
+                used.push(l);
+            }
+        }
+    }
+    if let Some((ps, ref lc)) = ps_prep
+        && lc.layers.is_some()
+    {
+        for i in 0..ps.len() {
+            let l = lc.layer(i);
+            if seen.insert(l) {
+                used.push(l);
+            }
+        }
+    }
+
+    let est_size = 512
+        + used.len() * 64
+        + mesh_prep.as_ref().map_or(0, |(m, _, _)| m.n_faces() * 240)
+        + pl_prep.as_ref().map_or(0, |(pl, _)| pl.n_vertices() * 80)
+        + ps_prep.as_ref().map_or(0, |(ps, _)| ps.len() * 80);
+    let mut out = Vec::with_capacity(est_size);
+
+    let unit = data.first_length_unit().map_or(0, unit_code);
+    out.extend_from_slice(
+        b"  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$INSUNITS\n 70\n",
+    );
+    push_i64(&mut out, unit);
+    out.extend_from_slice(
+        b"\n  0\nENDSEC\n  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n 70\n",
+    );
+    push_usize(&mut out, used.len());
+    out.push(b'\n');
+    for l in &used {
+        out.extend_from_slice(b"  0\nLAYER\n  2\n");
+        out.extend_from_slice(l.as_bytes());
+        out.extend_from_slice(b"\n 70\n0\n 62\n7\n  6\nCONTINUOUS\n");
+    }
+    out.extend_from_slice(
+        b"  0\nENDTAB\n  0\nTABLE\n  2\nAPPID\n 70\n1\n  0\nAPPID\n  2\nWIREFRAMES\n 70\n0\n  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n",
+    );
+
+    if let Some((m, faces, lc)) = mesh_prep {
         let v = m.vertices();
         match opts.dxf_entity {
             DxfEntity::Face3d => {
-                for &(k, ids, n) in &faces {
-                    note(&layers[k]);
-                    ents.entity("3DFACE", &layers[k], colors[k]);
-                    for (c, &id) in ids[..n as usize].iter().enumerate() {
-                        ents.p(10 + c as i32, v[id as usize]);
-                    }
-                    if n == 3 {
-                        ents.p(13, v[ids[2] as usize]);
-                    }
+                if let Some(faces) = faces {
+                    par_format_into(&mut out, faces.len(), 2048, 240, |buf, range| {
+                        for &(k, ids, n) in &faces[range] {
+                            push_entity(buf, "3DFACE", lc.layer(k), lc.color(k));
+                            for (c, &id) in ids[..n as usize].iter().enumerate() {
+                                push_point(buf, 10 + c as i32, v[id as usize]);
+                            }
+                            if n == 3 {
+                                push_point(buf, 13, v[ids[2] as usize]);
+                            }
+                        }
+                    });
+                } else {
+                    let tris = m.triangles();
+                    par_format_into(&mut out, tris.len(), 2048, 240, |buf, range| {
+                        for k in range {
+                            let [a, b, c] = tris[k];
+                            push_entity(buf, "3DFACE", lc.layer(k), lc.color(k));
+                            push_point(buf, 10, v[a as usize]);
+                            push_point(buf, 11, v[b as usize]);
+                            push_point(buf, 12, v[c as usize]);
+                            push_point(buf, 13, v[c as usize]);
+                        }
+                    });
                 }
             }
             DxfEntity::Polyface => {
+                let faces = faces.expect("computed for Polyface");
                 let mut s = 0;
                 while s < faces.len() {
-                    let lay = &layers[faces[s].0];
-                    note(lay);
-                    let (mut local, mut order, mut e) = (HashMap::new(), Vec::new(), s);
-                    while e < faces.len() && layers[faces[e].0] == *lay && e - s < POLYFACE_MAX {
+                    let lay = lc.layer(faces[s].0);
+                    let mut local: FxHashMap<u32, usize> = fx_map_with_capacity(1024);
+                    let mut order = Vec::with_capacity(1024);
+                    let mut e = s;
+                    while e < faces.len() && lc.layer(faces[e].0) == lay && e - s < POLYFACE_MAX {
                         let ids = &faces[e].1[..faces[e].2 as usize];
                         if order.len() + ids.iter().filter(|&&id| !local.contains_key(&id)).count()
                             > POLYFACE_MAX
@@ -913,77 +1705,59 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
                         }
                         e += 1;
                     }
-                    ents.polyline_head(lay, None, 64);
-                    ents.g(71, order.len());
-                    ents.g(72, e - s);
+                    push_polyline_head(&mut out, lay, None, 64);
+                    push_g_usize(&mut out, 71, order.len());
+                    push_g_usize(&mut out, 72, e - s);
                     for &id in &order {
-                        ents.vertex(lay, None, v[id as usize], 192);
+                        push_vertex(&mut out, lay, None, v[id as usize], 192);
                     }
                     for &(k, ids, n) in &faces[s..e] {
-                        ents.vertex(lay, colors[k], [0.0; 3], 128);
+                        push_vertex(&mut out, lay, lc.color(k), [0.0; 3], 128);
                         for (c, id) in ids[..n as usize].iter().enumerate() {
-                            ents.g(71 + c as i32, local[id]);
+                            push_g_usize(&mut out, 71 + c as i32, local[id]);
                         }
                     }
-                    ents.entity("SEQEND", lay, None);
+                    push_entity(&mut out, "SEQEND", lay, None);
                     s = e;
                 }
             }
         }
     }
-    if let Some(pl) = &data.polylines {
-        check_allowed_columns("dxf", "polyline vertex", pl.vertex_attributes(), &[], opts)?;
-        let (layers, colors) = layer_color(pl.attributes(), &[], "polyline", opts)?;
+
+    if let Some((pl, lc)) = pl_prep {
         for f in 0..pl.len() {
-            note(&layers[f]);
+            let lay = lc.layer(f);
+            let col = lc.color(f);
             let parts = pl.feature_parts(f);
-            if parts.is_empty() {
-                return Err(unsup!(
-                    "dxf cannot store polyline feature {f}: it has no parts"
-                ));
-            }
             for p in parts.clone() {
-                ents.polyline_head(&layers[f], colors[f], 8 | pl.closed()[p] as i32);
+                push_polyline_head(&mut out, lay, col, 8 | pl.closed()[p] as i32);
                 if parts.len() > 1 {
-                    ents.g(1001, WIREFRAMES_APP);
-                    ents.g(1071, f);
+                    push_g_str(&mut out, 1001, WIREFRAMES_APP);
+                    push_g_usize(&mut out, 1071, f);
                 }
                 for &q in pl.part(p) {
-                    ents.vertex(&layers[f], None, q, 32);
+                    push_vertex(&mut out, lay, None, q, 32);
                 }
-                ents.entity("SEQEND", &layers[f], None);
+                push_entity(&mut out, "SEQEND", lay, None);
             }
         }
     }
-    if let Some(ps) = &data.points {
-        let (layers, colors) = layer_color(ps.attributes(), &[], "point", opts)?;
+
+    if let Some((ps, lc)) = ps_prep {
         for (i, &q) in ps.coords().iter().enumerate() {
-            note(&layers[i]);
-            ents.entity("POINT", &layers[i], colors[i]);
-            ents.p(10, q);
+            push_entity(&mut out, "POINT", lc.layer(i), lc.color(i));
+            push_point(&mut out, 10, q);
         }
     }
-    let unit = data.first_length_unit().map_or(0, unit_code);
-    let mut out = format!(
-        "  0\nSECTION\n  2\nHEADER\n  9\n$ACADVER\n  1\nAC1015\n  9\n$INSUNITS\n 70\n{unit}\n  0\nENDSEC\n  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n 70\n{}\n",
-        used.len()
-    );
-    for l in &used {
-        let _ = write!(
-            out,
-            "  0\nLAYER\n  2\n{l}\n 70\n0\n 62\n7\n  6\nCONTINUOUS\n"
-        );
-    }
-    let _ = write!(
-        out,
-        "  0\nENDTAB\n  0\nTABLE\n  2\nAPPID\n 70\n1\n  0\nAPPID\n  2\n{WIREFRAMES_APP}\n 70\n0\n  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n{}  0\nENDSEC\n  0\nEOF\n",
-        ents.0
-    );
-    Ok(out.into_bytes())
+
+    out.extend_from_slice(b"  0\nENDSEC\n  0\nEOF\n");
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::common::decode_text;
+
     use super::*;
 
     fn face(corners: &str) -> String {

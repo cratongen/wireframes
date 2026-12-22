@@ -10,11 +10,11 @@ publish.workspace = true
 [dependencies]
 wireframes-core.workspace = true
 flate2.workspace = true
+rayon.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
-rayon.workspace = true
 
 [[bench]]
 name = "io"

@@ -1,13 +1,16 @@
 use std::io::Write;
 
+use rayon::prelude::*;
 use wireframes_core::{Column, ColumnData, Error, Mesh, Result, Table};
 
 use crate::common::{
-    F64_EXACT_INT, FromBytes, Num, PolygonFan, SKIP_HINT, Scanner, Ty, as_str, fits_exact_f64,
-    fmt_at, fmt_err, is_valid_ply_name, lossy, mesh_only, parse_int_lenient, polygon_corners,
-    polygon_groups, push_xyz, tokens, unsup, unsupported_column, valid_mask,
+    F64_EXACT_INT, FromBytes, Num, PolygonFan, SKIP_HINT, Scanner, Ty, all_finite_f32,
+    all_finite_f64, as_str, fits_exact_f64, fmt_at, fmt_err, has_polygon_column, is_valid_ply_name,
+    lossy, mesh_only_ref, par_format_into, parse_f64_bytes, parse_int_lenient_bytes,
+    parse_usize_bytes, polygon_corners, polygon_groups, push_f64, push_i64, push_u32, push_usize,
+    push_xyz, tokens, unsup, unsupported_column, valid_mask,
 };
-use crate::{Data, WriteOptions};
+use crate::{Data, DataRef, WriteOptions};
 
 fn ply_ty(t: &[u8], line: u64) -> Result<Ty> {
     Ok(match t {
@@ -53,27 +56,28 @@ struct Body<'a> {
 impl<'a> Body<'a> {
     fn err(&self, msg: impl Into<String>) -> Error {
         match self.enc {
-            Enc::Ascii => Error::format_at(self.s.line, msg),
+            Enc::Ascii => Error::format_at(self.s.line(), msg),
             _ => fmt_err!("{} (at byte {})", msg.into(), self.s.pos),
         }
     }
 
+    #[inline]
     fn token(&mut self) -> Result<&'a [u8]> {
         self.s
             .next_token()
             .ok_or_else(|| self.err("unexpected end of data"))
     }
 
+    #[inline]
     fn num(&mut self, t: Ty) -> Result<Num> {
         if self.enc == Enc::Ascii {
             let tok = self.token()?;
-            let s = as_str(tok);
             return if t.is_float() {
-                s.parse::<f64>()
+                parse_f64_bytes(tok)
                     .map(Num::F)
-                    .map_err(|_| self.err(format!("expected a number, found {:?}", lossy(tok))))
+                    .ok_or_else(|| self.err(format!("expected a number, found {:?}", lossy(tok))))
             } else {
-                parse_int_lenient(s)
+                parse_int_lenient_bytes(tok)
                     .map(Num::I)
                     .ok_or_else(|| self.err(format!("expected an integer, found {:?}", lossy(tok))))
             };
@@ -82,6 +86,7 @@ impl<'a> Body<'a> {
             .ok_or_else(|| self.err("unexpected end of data"))
     }
 
+    #[inline]
     fn int(&mut self, t: Ty) -> Result<i64> {
         match self.num(t)? {
             Num::I(i) => Ok(i),
@@ -89,6 +94,7 @@ impl<'a> Body<'a> {
         }
     }
 
+    #[inline]
     fn count(&mut self, t: Ty, item: Ty) -> Result<usize> {
         let n = self.int(t)?;
         let n = usize::try_from(n).map_err(|_| self.err(format!("list length {n} is negative")))?;
@@ -129,7 +135,7 @@ fn header(r: &[u8]) -> Result<Header> {
     let (mut pos, mut no, mut enc) = (0, 0u64, None);
     let mut elements: Vec<Element> = Vec::new();
     loop {
-        let Some(len) = r[pos..].iter().position(|&b| b == b'\n') else {
+        let Some(len) = crate::common::find_byte(&r[pos..], b'\n') else {
             return Err(Error::format("ply header has no end_header line"));
         };
         let line = &r[pos..pos + len];
@@ -161,7 +167,7 @@ fn header(r: &[u8]) -> Result<Header> {
                     .ok_or_else(|| Error::format_at(no, "element needs a name"))?;
                 let count = t
                     .next()
-                    .and_then(|c| as_str(c).parse::<usize>().ok())
+                    .and_then(parse_usize_bytes)
                     .ok_or_else(|| Error::format_at(no, "element needs a non-negative count"))?;
                 elements.push(Element {
                     name: lossy(name).into_owned(),
@@ -211,18 +217,31 @@ enum Buf {
 }
 
 impl Buf {
-    fn new(t: Ty) -> Buf {
+    fn with_capacity(t: Ty, cap: usize) -> Buf {
         if t.is_float() {
-            Buf::F(Vec::new())
+            Buf::F(Vec::with_capacity(cap))
         } else {
-            Buf::I(Vec::new())
+            Buf::I(Vec::with_capacity(cap))
         }
     }
 
+    #[inline]
     fn push(&mut self, v: Num, times: usize) {
         match (self, v) {
-            (Buf::F(b), v) => b.extend(std::iter::repeat_n(v.f64(), times)),
-            (Buf::I(b), Num::I(i)) => b.extend(std::iter::repeat_n(i, times)),
+            (Buf::F(b), v) => {
+                if times == 1 {
+                    b.push(v.f64());
+                } else {
+                    b.extend(std::iter::repeat_n(v.f64(), times));
+                }
+            }
+            (Buf::I(b), Num::I(i)) => {
+                if times == 1 {
+                    b.push(i);
+                } else {
+                    b.extend(std::iter::repeat_n(i, times));
+                }
+            }
             (Buf::I(_), Num::F(_)) => unreachable!("integer property decoded as float"),
         }
     }
@@ -231,8 +250,13 @@ impl Buf {
         match self {
             Buf::I(v) => Ok(Column::i64(v)),
             Buf::F(v) => {
-                let valid = v.iter().map(|x| !x.is_nan()).collect();
-                Column::f64(v).with_valid(valid)
+                let has_nan = v.iter().any(|x| x.is_nan());
+                if !has_nan {
+                    Ok(Column::f64(v))
+                } else {
+                    let valid = v.iter().map(|x| !x.is_nan()).collect();
+                    Column::f64(v).with_valid(valid)
+                }
             }
         }
     }
@@ -252,6 +276,76 @@ fn table(rows: usize, bufs: Vec<(String, Buf)>) -> Result<Table> {
     })
 }
 
+fn try_read_le_vertices_f64(b: &mut Body<'_>, count: usize) -> Result<Option<Vec<[f64; 3]>>> {
+    let Some(need) = count.checked_mul(24) else {
+        return Ok(None);
+    };
+    let start = b.s.pos;
+    if b.s.b.len() - start < need {
+        return Ok(None);
+    }
+    let slice = &b.s.b[start..start + need];
+    let mut vs = vec![[0.0f64; 3]; count];
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `[f64; 3]` has layout identical to `[u8; 24]` with no padding on LE.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), vs.as_mut_ptr().cast::<u8>(), need);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, c) in vs.iter_mut().zip(slice.chunks_exact(24)) {
+            dst[0] = f64::from_le_bytes(c[0..8].try_into().unwrap());
+            dst[1] = f64::from_le_bytes(c[8..16].try_into().unwrap());
+            dst[2] = f64::from_le_bytes(c[16..24].try_into().unwrap());
+        }
+    }
+    let flat: &[f64] = unsafe { std::slice::from_raw_parts(vs.as_ptr().cast::<f64>(), count * 3) };
+    if !all_finite_f64(flat) {
+        let k = flat.iter().position(|x| !x.is_finite()).unwrap();
+        b.s.pos = start + k * 8;
+        return Err(b.err(format!("vertex coordinate {} is not finite", flat[k])));
+    }
+    b.s.pos = start + need;
+    Ok(Some(vs))
+}
+
+fn try_read_le_vertices_f32(b: &mut Body<'_>, count: usize) -> Result<Option<Vec<[f64; 3]>>> {
+    let Some(need) = count.checked_mul(12) else {
+        return Ok(None);
+    };
+    let start = b.s.pos;
+    if b.s.b.len() - start < need {
+        return Ok(None);
+    }
+    let slice = &b.s.b[start..start + need];
+    let mut f32s = vec![0.0f32; count * 3];
+    #[cfg(target_endian = "little")]
+    {
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), f32s.as_mut_ptr().cast::<u8>(), need);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, c) in f32s.iter_mut().zip(slice.chunks_exact(4)) {
+            *dst = f32::from_le_bytes(c.try_into().unwrap());
+        }
+    }
+    if !all_finite_f32(&f32s) {
+        let k = f32s.iter().position(|x| !x.is_finite()).unwrap();
+        b.s.pos = start + k * 4;
+        return Err(b.err(format!("vertex coordinate {} is not finite", f32s[k])));
+    }
+    let mut vs = Vec::with_capacity(count);
+    for c in f32s.chunks_exact(3) {
+        vs.push([c[0] as f64, c[1] as f64, c[2] as f64]);
+    }
+    b.s.pos = start + need;
+    Ok(Some(vs))
+}
+
 pub fn read(r: &[u8]) -> Result<Data> {
     let h = header(r)?;
     let mut b = Body {
@@ -264,7 +358,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
     let mut polys = PolygonFan::default();
     let (mut face_rows, mut n_face_tris) = (Vec::new(), 0usize);
     let (mut saw_strips, mut saw_face) = (false, false);
-    let (mut corners, mut rec, mut skipped_lists) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut corners, mut rec, mut skipped_lists) = (Vec::with_capacity(4), Vec::new(), Vec::new());
 
     for el in &h.elements {
         let role = match el.name.as_str() {
@@ -278,6 +372,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
         }
         let mut targets = Vec::with_capacity(el.props.len());
         let (mut have_indices, mut coords) = (false, [false; 3]);
+        let est_cap = el.count.min(b.s.b.len().saturating_sub(b.s.pos));
         for (name, kind) in &el.props {
             let t = match (role, *kind) {
                 (0, Kind::Scalar(_)) if matches!(name.as_str(), "x" | "y" | "z") => {
@@ -287,7 +382,7 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 }
                 (0 | 1, Kind::Scalar(t)) => {
                     let bufs = if role == 0 { &mut vbufs } else { &mut fbufs };
-                    bufs.push((name.clone(), Buf::new(t)));
+                    bufs.push((name.clone(), Buf::with_capacity(t, est_cap)));
                     Target::Attr(bufs.len() - 1)
                 }
                 (1 | 2, Kind::List(_, t))
@@ -326,12 +421,73 @@ pub fn read(r: &[u8]) -> Result<Data> {
         if el.props.is_empty() {
             continue;
         }
-        let mut vs = Vec::with_capacity(if role == 0 {
-            el.count.min(b.s.b.len())
-        } else {
-            0
-        });
-        for _ in 0..el.count {
+
+        // Fast path: binary little-endian standard `(x, y, z)` vertices with no extra attrs.
+        if role == 0 && b.enc == Enc::Le && el.props.len() == 3 {
+            let p = &el.props;
+            if p[0].0 == "x" && p[1].0 == "y" && p[2].0 == "z" {
+                match (p[0].1, p[1].1, p[2].1) {
+                    (Kind::Scalar(Ty::F64), Kind::Scalar(Ty::F64), Kind::Scalar(Ty::F64)) => {
+                        if let Some(vs) = try_read_le_vertices_f64(&mut b, el.count)? {
+                            verts = Some(vs);
+                            continue;
+                        }
+                    }
+                    (Kind::Scalar(Ty::F32), Kind::Scalar(Ty::F32), Kind::Scalar(Ty::F32)) => {
+                        if let Some(vs) = try_read_le_vertices_f32(&mut b, el.count)? {
+                            verts = Some(vs);
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Fast path: binary little-endian `list uchar int/uint` triangle faces with no extra attrs.
+        let mut start_idx = 0usize;
+        if role == 1
+            && b.enc == Enc::Le
+            && fbufs.is_empty()
+            && !saw_strips
+            && el.props.len() == 1
+            && let Kind::List(Ty::U8, item_ty @ (Ty::I32 | Ty::U32)) = el.props[0].1
+        {
+            let bytes = b.s.b;
+            let mut pos = b.s.pos;
+            let rem = bytes.len() - pos;
+            polys.tris.reserve(el.count.min(rem / 13));
+            let is_signed = item_ty == Ty::I32;
+            while start_idx < el.count && pos + 13 <= bytes.len() && bytes[pos] == 3 {
+                let a = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap());
+                let b_i = u32::from_le_bytes(bytes[pos + 5..pos + 9].try_into().unwrap());
+                let c = u32::from_le_bytes(bytes[pos + 9..pos + 13].try_into().unwrap());
+                if is_signed {
+                    if ((a | b_i | c) & 0x8000_0000) != 0 {
+                        break;
+                    }
+                } else if a == u32::MAX || b_i == u32::MAX || c == u32::MAX {
+                    break;
+                }
+                polys.push_tri([a, b_i, c], 0);
+                n_face_tris += 1;
+                pos += 13;
+                start_idx += 1;
+            }
+            b.s.pos = pos;
+            if start_idx == el.count {
+                continue;
+            }
+        }
+
+        if role == 1 {
+            polys
+                .tris
+                .reserve((el.count - start_idx).min(b.s.b.len().saturating_sub(b.s.pos) / 6));
+        }
+
+        let mut vs = Vec::with_capacity(if role == 0 { est_cap } else { 0 });
+        for _ in start_idx..el.count {
             let mut p = [0.0; 3];
             corners.clear();
             rec.clear();
@@ -375,15 +531,21 @@ pub fn read(r: &[u8]) -> Result<Data> {
                 0 => vs.push(p),
                 1 => {
                     let n = polys.push(&corners, 0);
-                    let start = n_face_tris as u32;
-                    face_rows.extend((start..start + n as u32).map(Some));
+                    if saw_strips {
+                        let start = n_face_tris as u32;
+                        face_rows.extend((start..start + n as u32).map(Some));
+                    }
                     n_face_tris += n;
                     for ((_, buf), &v) in fbufs.iter_mut().zip(&rec) {
                         buf.push(v, n);
                     }
                 }
                 2 => {
-                    saw_strips = true;
+                    if !saw_strips {
+                        saw_strips = true;
+                        face_rows.reserve(n_face_tris);
+                        face_rows.extend((0..n_face_tris as u32).map(Some));
+                    }
                     for strip in corners.split(|&i| i == u32::MAX) {
                         let added = polys.strip(strip, 0, true);
                         face_rows.extend(std::iter::repeat_n(None, added));
@@ -470,7 +632,8 @@ impl Out<'_> {
         }
     }
 
-    fn write(&self, out: &mut Vec<u8>, row: usize, ascii: bool) -> Result<()> {
+    #[inline]
+    fn write_ascii(&self, out: &mut Vec<u8>, row: usize) {
         match self {
             Out::Double(c) => {
                 let x = if !c.is_valid(row) {
@@ -482,33 +645,41 @@ impl Out<'_> {
                         _ => unreachable!("planned as double"),
                     }
                 };
-                if ascii {
-                    write!(out, "{x:?}")?;
-                } else {
-                    x.push_le(out);
-                }
+                push_f64(out, x);
             }
-            Out::Int(v) => {
-                let x = v[row] as i32;
-                if ascii {
-                    write!(out, "{x}")?;
-                } else {
-                    x.push_le(out);
-                }
-            }
+            Out::Int(v) => push_i64(out, v[row] as i32 as i64),
             Out::UChar(c) => {
                 let ColumnData::Bool(v) = &c.data else {
                     unreachable!("planned as uchar")
                 };
-                let x = u8::from(c.is_valid(row) && v[row]);
-                if ascii {
-                    write!(out, "{x}")?;
-                } else {
-                    out.push(x);
-                }
+                out.push(b'0' + u8::from(c.is_valid(row) && v[row]));
             }
         }
-        Ok(())
+    }
+
+    #[inline]
+    fn write_bin(&self, out: &mut Vec<u8>, row: usize) {
+        match self {
+            Out::Double(c) => {
+                let x = if !c.is_valid(row) {
+                    f64::NAN
+                } else {
+                    match &c.data {
+                        ColumnData::Float64(v) => v[row],
+                        ColumnData::Int64(v) => v[row] as f64,
+                        _ => unreachable!("planned as double"),
+                    }
+                };
+                x.push_le(out);
+            }
+            Out::Int(v) => (v[row] as i32).push_le(out),
+            Out::UChar(c) => {
+                let ColumnData::Bool(v) = &c.data else {
+                    unreachable!("planned as uchar")
+                };
+                out.push(u8::from(c.is_valid(row) && v[row]));
+            }
+        }
     }
 }
 
@@ -577,26 +748,28 @@ pub(crate) fn regenerated_by_reader(m: &Mesh, groups: &[std::ops::Range<usize>])
             .all(|(k, g)| v[g.clone()].iter().all(|&id| id == k as i64))
 }
 
-fn write_row_attrs(
-    out: &mut Vec<u8>,
-    cols: &[(&str, Out<'_>)],
-    row: usize,
-    ascii: bool,
-) -> Result<()> {
+#[inline]
+fn write_row_attrs_ascii(out: &mut Vec<u8>, cols: &[(&str, Out<'_>)], row: usize) {
     for (_, o) in cols {
-        if ascii {
-            out.push(b' ');
-        }
-        o.write(out, row, ascii)?;
+        out.push(b' ');
+        o.write_ascii(out, row);
     }
-    if ascii {
-        out.push(b'\n');
+    out.push(b'\n');
+}
+
+#[inline]
+fn write_row_attrs_bin(out: &mut Vec<u8>, cols: &[(&str, Out<'_>)], row: usize) {
+    for (_, o) in cols {
+        o.write_bin(out, row);
     }
-    Ok(())
 }
 
 pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
-    let m = mesh_only(data, "ply")?;
+    write_ref(data.as_ref(), opts)
+}
+
+pub(crate) fn write_ref(data: DataRef<'_>, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let m = mesh_only_ref(data, "ply")?;
     if m.n_vertices() > i32::MAX as usize {
         return Err(unsup!(
             "ply indices are int; {} vertices exceed {}",
@@ -605,24 +778,37 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         ));
     }
     let vcols = plan(m.vertex_attributes(), &["x", "y", "z"], "vertex", opts)?;
-    let groups = polygon_groups(&m)?;
+    let has_poly = has_polygon_column(&m)?;
+    let groups = if has_poly {
+        Some(polygon_groups(&m)?)
+    } else {
+        None
+    };
     let mut fcols = plan(
         m.face_attributes(),
         &["vertex_indices", "vertex_index"],
         "face",
         opts,
     )?;
-    if regenerated_by_reader(&m, &groups) {
+    if let Some(ref gs) = groups
+        && regenerated_by_reader(&m, gs)
+    {
         fcols.retain(|(name, _)| *name != "polygon");
     }
-    let (tris, wide, ascii) = (
-        m.triangles(),
-        groups.iter().any(|g| g.len() + 2 > 255),
-        opts.ascii,
-    );
+    let verts = m.vertices();
+    let tris = m.triangles();
+    let n_faces_out = groups.as_ref().map_or(tris.len(), Vec::len);
+    let wide = groups
+        .as_ref()
+        .is_some_and(|gs| gs.iter().any(|g| g.len() + 2 > 255));
+    let ascii = opts.ascii;
 
-    let mut out =
-        Vec::with_capacity(256 + m.n_vertices() * (24 + 8 * vcols.len()) + groups.len() * 16);
+    let est_size = if ascii {
+        256 + verts.len() * (44 + 12 * vcols.len()) + n_faces_out * (24 + 12 * fcols.len())
+    } else {
+        256 + verts.len() * (24 + 8 * vcols.len()) + n_faces_out * (13 + 8 * fcols.len())
+    };
+    let mut out = Vec::with_capacity(est_size);
     writeln!(
         out,
         "ply\nformat {} 1.0\ncomment wireframes\nelement vertex {}\nproperty double x\nproperty double y\nproperty double z",
@@ -631,7 +817,7 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
         } else {
             "binary_little_endian"
         },
-        m.n_vertices()
+        verts.len()
     )?;
     for (name, o) in &vcols {
         writeln!(out, "property {} {name}", o.ty())?;
@@ -639,7 +825,7 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
     writeln!(
         out,
         "element face {}\nproperty list {} int vertex_indices",
-        groups.len(),
+        n_faces_out,
         if wide { "int" } else { "uchar" }
     )?;
     for (name, o) in &fcols {
@@ -647,32 +833,133 @@ pub fn write(data: &Data, opts: &WriteOptions) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(b"end_header\n");
 
-    for (i, p) in m.vertices().iter().enumerate() {
-        if ascii {
-            push_xyz(&mut out, p)?;
-        } else {
-            p.iter().for_each(|&x| x.push_le(&mut out));
-        }
-        write_row_attrs(&mut out, &vcols, i, ascii)?;
-    }
-    let mut corners = Vec::new();
-    for g in &groups {
-        polygon_corners(tris, g, &mut corners);
-        let n = corners.len();
-        if ascii {
-            write!(out, "{n}")?;
-            for &i in &corners {
-                write!(out, " {i}")?;
+    if !ascii {
+        // Binary vertices
+        if vcols.is_empty() {
+            #[cfg(target_endian = "little")]
+            {
+                let nbytes = verts.len() * 24;
+                let src =
+                    unsafe { std::slice::from_raw_parts(verts.as_ptr().cast::<u8>(), nbytes) };
+                out.extend_from_slice(src);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for p in verts {
+                    p[0].push_le(&mut out);
+                    p[1].push_le(&mut out);
+                    p[2].push_le(&mut out);
+                }
             }
         } else {
-            if wide {
-                (n as i32).push_le(&mut out);
+            for (i, p) in verts.iter().enumerate() {
+                p[0].push_le(&mut out);
+                p[1].push_le(&mut out);
+                p[2].push_le(&mut out);
+                write_row_attrs_bin(&mut out, &vcols, i);
+            }
+        }
+
+        // Binary faces
+        if groups.is_none() && fcols.is_empty() {
+            let start = out.len();
+            let nbytes = tris.len() * 13;
+            out.resize(start + nbytes, 0);
+            let dst = &mut out[start..];
+            const CHUNK: usize = 4096;
+            if tris.len() >= CHUNK * 2 {
+                dst.par_chunks_mut(CHUNK * 13)
+                    .enumerate()
+                    .for_each(|(ci, chunk)| {
+                        let s = ci * CHUNK;
+                        let e = (s + CHUNK).min(tris.len());
+                        for (slot, &[a, b, c]) in chunk.chunks_exact_mut(13).zip(&tris[s..e]) {
+                            slot[0] = 3;
+                            slot[1..5].copy_from_slice(&(a as i32).to_le_bytes());
+                            slot[5..9].copy_from_slice(&(b as i32).to_le_bytes());
+                            slot[9..13].copy_from_slice(&(c as i32).to_le_bytes());
+                        }
+                    });
             } else {
-                out.push(n as u8);
+                for (slot, &[a, b, c]) in dst.chunks_exact_mut(13).zip(tris) {
+                    slot[0] = 3;
+                    slot[1..5].copy_from_slice(&(a as i32).to_le_bytes());
+                    slot[5..9].copy_from_slice(&(b as i32).to_le_bytes());
+                    slot[9..13].copy_from_slice(&(c as i32).to_le_bytes());
+                }
             }
-            corners.iter().for_each(|&i| (i as i32).push_le(&mut out));
+        } else if let Some(ref gs) = groups {
+            let mut corners = Vec::with_capacity(4);
+            for g in gs {
+                polygon_corners(tris, g, &mut corners);
+                let n = corners.len();
+                if wide {
+                    (n as i32).push_le(&mut out);
+                } else {
+                    out.push(n as u8);
+                }
+                for &i in &corners {
+                    (i as i32).push_le(&mut out);
+                }
+                write_row_attrs_bin(&mut out, &fcols, g.start);
+            }
+        } else {
+            for (f, &[a, b, c]) in tris.iter().enumerate() {
+                out.push(3);
+                (a as i32).push_le(&mut out);
+                (b as i32).push_le(&mut out);
+                (c as i32).push_le(&mut out);
+                write_row_attrs_bin(&mut out, &fcols, f);
+            }
         }
-        write_row_attrs(&mut out, &fcols, g.start, ascii)?;
+        return Ok(out);
+    }
+
+    // ASCII vertices
+    par_format_into(
+        &mut out,
+        verts.len(),
+        2048,
+        44 + 12 * vcols.len(),
+        |buf, range| {
+            for i in range {
+                push_xyz(buf, &verts[i]);
+                write_row_attrs_ascii(buf, &vcols, i);
+            }
+        },
+    );
+
+    // ASCII faces
+    if let Some(ref gs) = groups {
+        let mut corners = Vec::with_capacity(4);
+        for g in gs {
+            polygon_corners(tris, g, &mut corners);
+            push_usize(&mut out, corners.len());
+            for &i in &corners {
+                out.push(b' ');
+                push_u32(&mut out, i);
+            }
+            write_row_attrs_ascii(&mut out, &fcols, g.start);
+        }
+    } else {
+        par_format_into(
+            &mut out,
+            tris.len(),
+            4096,
+            24 + 12 * fcols.len(),
+            |buf, range| {
+                for f in range {
+                    let [a, b, c] = tris[f];
+                    buf.extend_from_slice(b"3 ");
+                    push_u32(buf, a);
+                    buf.push(b' ');
+                    push_u32(buf, b);
+                    buf.push(b' ');
+                    push_u32(buf, c);
+                    write_row_attrs_ascii(buf, &fcols, f);
+                }
+            },
+        );
     }
     Ok(out)
 }
