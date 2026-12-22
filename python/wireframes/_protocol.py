@@ -6,7 +6,6 @@ turns them into wireframes objects, block fractions and drillhole runs.
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -36,14 +35,6 @@ _LAYOUT_NONE = {
     "regular": (("index", "parent", "offset", "scale", "subgrid"), "a regular block model"),
     "masked": (("parent", "offset", "scale", "subgrid"), "a masked block model"),
     "subblocked": (("index",), "a sub-blocked model"),
-}
-_RUN_DTYPES = {
-    "from": np.float64,
-    "to": np.float64,
-    "inside": bool,
-    "entry_face": np.int64,
-    "exit_face": np.int64,
-    "hole_index": np.int64,
 }
 
 _array_block_fraction = None
@@ -259,12 +250,7 @@ def _columns_table(d: Mapping[str, Any], rows: int, prefix: str = "") -> Table:
             raise _bad(f"key 'units' names {name!r}, which is not a column")
         if not isinstance(unit, str) or not unit:
             raise _bad(f"column {name!r} has a blank unit")
-    table = Table(built) if built else Table._with_rows(rows)
-    if table.num_rows != rows:
-        raise _bad(f"key 'rows' is {rows}, but the columns have length {table.num_rows}")
-    for name, unit in units.items():
-        table = table.with_column(name, built[name], unit=unit)
-    return table
+    return Table._from_columns(rows, built, units or None) if built else Table._with_rows(rows)
 
 
 def _table_from(d: Mapping[str, Any], crs: str | None, length_unit: str | None) -> Table:
@@ -309,22 +295,23 @@ def _polylines_from(d: Mapping[str, Any], crs: str | None, length_unit: str | No
     n_parts = len(parts) - 1
     features = _offsets(d, "feature_offsets", n_parts)
     closed = _get_array(d, "closed", np.bool_, length=n_parts)
-    for p, (count, ring) in enumerate(zip(np.diff(parts.astype(np.int64)), closed, strict=True)):
-        need = 3 if ring else 2
-        if int(count) < need:
-            noun = "vertex" if int(count) == 1 else "vertices"
-            raise _bad(
-                f"part {p} has {int(count)} {noun}; {'closed' if ring else 'open'} parts need at least {need}. "
-                "A single point belongs in a PointSet"
-            )
-    feature_of_part = [
-        f for f, (a, b) in enumerate(itertools.pairwise(features)) for _ in range(int(b) - int(a))
-    ]
-    pieces = [coords[int(a) : int(b)] for a, b in itertools.pairwise(parts)]
-    return Polylines(
-        pieces,
-        closed=closed.tolist(),
-        features=feature_of_part,
+    counts = np.diff(parts.astype(np.int64))
+    need = np.where(closed, 3, 2)
+    bad = np.flatnonzero(counts < need)
+    if bad.size:
+        p = int(bad[0])
+        count = int(counts[p])
+        ring = bool(closed[p])
+        noun = "vertex" if count == 1 else "vertices"
+        raise _bad(
+            f"part {p} has {count} {noun}; {'closed' if ring else 'open'} parts need at least {int(need[p])}. "
+            "A single point belongs in a PointSet"
+        )
+    return Polylines._from_buffers(
+        coords,
+        parts,
+        features,
+        closed,
         attributes=_columns_table(d, len(features) - 1),
         vertex_attributes=_columns_table(d, coords.shape[0], "vertex_"),
         crs=crs,
@@ -557,7 +544,7 @@ def _check_intervals(spec: Any, holes: int, key: str) -> None:
         raise _bad(f"key {key!r} has overlapping intervals")
 
 
-def _drillholes(d: Mapping[str, Any]) -> list[tuple[int, np.ndarray, np.ndarray]]:
+def _drillholes(d: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     _header(d, "drillholes")
     holes = _sequence_str(_require(d, "holes"), "holes", distinct=True)
     n_holes = len(holes)
@@ -575,30 +562,18 @@ def _drillholes(d: Mapping[str, Any]) -> list[tuple[int, np.ndarray, np.ndarray]
     offsets = _offsets(d, "path_offsets", len(path))
     if len(offsets) != n_holes + 1:
         raise _bad("key 'path_offsets' must have one entry more than holes")
-    runs = []
-    for h, (a, b) in enumerate(itertools.pairwise(offsets)):
-        a, b = int(a), int(b)
-        if b - a < 2:
-            raise _bad(f"hole {h} has {b - a} path vertices; a hole needs at least 2")
-        taken = depth[a:b]
-        if np.any(np.diff(taken) <= 0):
+    counts = np.diff(offsets.astype(np.int64))
+    bad_holes = np.flatnonzero(counts < 2)
+    if bad_holes.size:
+        h = int(bad_holes[0])
+        raise _bad(f"hole {h} has {int(counts[h])} path vertices; a hole needs at least 2")
+    if n_holes:
+        same_hole = np.ones(len(depth) - 1, dtype=bool)
+        if len(offsets) > 2:
+            same_hole[offsets[1:-1].astype(np.intp) - 1] = False
+        if np.any(same_hole & (depth[1:] <= depth[:-1])):
             raise _bad("key 'path_depths' must be strictly increasing inside a hole")
-        runs.append((h, path[a:b], taken))
-    return runs
-
-
-def _runs_table(parts: list[tuple[int, Table]]) -> Table:
-    if not parts:
-        return Table({name: np.zeros(0, dtype=dtype) for name, dtype in _RUN_DTYPES.items()})
-    rows: dict[str, list[Any]] = {name: [] for name in _RUN_DTYPES}
-    for hole, iv in parts:
-        for name in ("from", "to"):
-            rows[name].extend(iv[name].tolist())
-        rows["inside"].extend(bool(v) for v in iv["inside"].tolist())
-        for name in ("entry_face", "exit_face"):
-            rows[name].extend(int(v) if ok else None for v, ok in zip(iv[name], iv.mask(name), strict=True))
-        rows["hole_index"].extend([hole] * len(iv))
-    return Table(rows)
+    return path, depth, offsets
 
 
 def trace_intervals(self: Mesh, trace: Any, depths: Any = None) -> Table:
@@ -648,9 +623,8 @@ def trace_intervals(self: Mesh, trace: Any, depths: Any = None) -> Table:
         kind = spec.get("kind", None)
         if kind != "drillholes":
             raise _bad(f"trace_intervals accepts kind 'drillholes', not {kind!r}")
-        runs = _drillholes(spec)
-        parts = [(hole, _array_trace_intervals(self, xyz, depth)) for hole, xyz, depth in runs]
-        return _runs_table(parts)
+        path, depth, offsets = _drillholes(spec)
+        return self._trace_intervals_batch(path, depth, offsets)
     if depths is None:
         raise _bad("trace_intervals needs depths, or one drillholes protocol object")
     return _array_trace_intervals(self, trace, depths)

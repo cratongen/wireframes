@@ -1,21 +1,26 @@
-use numpy::{PyArray1, PyArray2};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
-use wireframes_core::Column;
-use wireframes_query::{Blocks, Hit, HitKind, Trace};
+use wireframes_core::{Column, Table};
+use wireframes_query::{Blocks, Hit, HitKind, Interval, Trace};
 
 use crate::containers::{
-    PyMesh, PyTable, array_n, array1, build_table, floats, matrix, points_arg, rows3, vec3,
+    PointsRef, PyMesh, PyTable, array1, build_table, build_table_core, floats, matrix, points_arg,
+    rows3, u32s, vec3,
 };
 use crate::errors::{invalid, to_py};
 use crate::validate::nullable_col;
 
-pub(crate) fn finite_points(
-    obj: &Bound<PyAny>,
+pub(crate) fn finite_points<'a, 'py>(
+    obj: &'a Bound<'py, PyAny>,
     what: &str,
     allow2: bool,
-) -> PyResult<Vec<[f64; 3]>> {
+) -> PyResult<PointsRef<'a>> {
     let p = points_arg(obj, what, allow2)?;
-    if let Some(i) = p.iter().position(|q| q.iter().any(|x| !x.is_finite())) {
+    if matches!(p, PointsRef::Owned(_))
+        && let Some(i) = p.iter().position(|q| q.iter().any(|x| !x.is_finite()))
+    {
         return Err(invalid(format!(
             "{what} must be finite: row {i} is {:?}",
             p[i]
@@ -221,12 +226,29 @@ impl PyMesh {
             self.surface_index(py),
         );
         let c = py.detach(|| index.closest(&p));
-        let pts: Vec<[f64; 3]> = c.iter().map(|c| c.point).collect();
-        Ok((
-            array_n(py, &pts),
-            array1(py, c.iter().map(|c| i64::from(c.face)).collect()),
-            array1(py, c.iter().map(|c| c.distance).collect()),
-        ))
+        let n = c.len();
+        // SAFETY: all three arrays are allocated with length `n` (or `(n, 3)`)
+        // and every element is written in the single pass below.
+        let (pts, faces, dists) = unsafe {
+            let pts = PyArray2::<f64>::new(py, [n, 3], false);
+            let faces = PyArray1::<i64>::new(py, [n], false);
+            let dists = PyArray1::<f64>::new(py, [n], false);
+            let mut p_dst = pts.data();
+            let mut f_dst = faces.data();
+            let mut d_dst = dists.data();
+            for item in &c {
+                p_dst.write(item.point[0]);
+                p_dst.add(1).write(item.point[1]);
+                p_dst.add(2).write(item.point[2]);
+                p_dst = p_dst.add(3);
+                f_dst.write(i64::from(item.face));
+                f_dst = f_dst.add(1);
+                d_dst.write(item.distance);
+                d_dst = d_dst.add(1);
+            }
+            (pts, faces, dists)
+        };
+        Ok((pts, faces, dists))
     }
 
     /// Every face each ray meets, with exact crossing decisions.
@@ -364,6 +386,179 @@ impl PyMesh {
         .into())
     }
 
+    /// Batch ``trace_intervals`` for a ``drillholes`` protocol object: runs all
+    /// holes inside one GIL-free call and builds one ``Table`` directly.
+    fn _trace_intervals_batch(
+        &self,
+        py: Python,
+        coords: &Bound<PyAny>,
+        depths: &Bound<PyAny>,
+        offsets: &Bound<PyAny>,
+    ) -> PyResult<PyTable> {
+        let coords = rows3(coords, "path_coords", false)?;
+        let depths = floats(depths, "path_depths")?;
+        let offsets = u32s(offsets, "path_offsets")?;
+        if offsets.is_empty()
+            || offsets[0] != 0
+            || *offsets.last().expect("non-empty") as usize != coords.len()
+            || coords.len() != depths.len()
+        {
+            return Err(invalid(
+                "path_offsets do not match path_coords and path_depths",
+            ));
+        }
+        let n_holes = offsets.len() - 1;
+        if n_holes == 0 {
+            return Ok(build_table(
+                0,
+                [
+                    ("from", Column::f64(vec![])),
+                    ("to", Column::f64(vec![])),
+                    ("inside", Column::bool(vec![])),
+                    ("entry_face", Column::i64(vec![])),
+                    ("exit_face", Column::i64(vec![])),
+                    ("hole_index", Column::i64(vec![])),
+                ],
+            )?
+            .into());
+        }
+        let index = self.solid_index(py)?;
+        let table: Table = py
+            .detach(|| -> wireframes_core::Result<Table> {
+                let n_threads = if n_holes >= 8 {
+                    std::thread::available_parallelism()
+                        .map_or(1, |n| n.get())
+                        .min(n_holes / 4)
+                        .max(1)
+                } else {
+                    1
+                };
+                let per_hole: Vec<Vec<Interval>> = if n_threads > 1 {
+                    let next = AtomicUsize::new(0);
+                    let chunks: Vec<Vec<(usize, wireframes_core::Result<Vec<Interval>>)>> =
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = (0..n_threads)
+                                .map(|_| {
+                                    s.spawn(|| {
+                                        let mut local = Vec::new();
+                                        loop {
+                                            let h = next.fetch_add(1, Ordering::Relaxed);
+                                            if h >= n_holes {
+                                                break;
+                                            }
+                                            let a = offsets[h] as usize;
+                                            let b = offsets[h + 1] as usize;
+                                            let t = Trace {
+                                                xyz: coords[a..b].to_vec(),
+                                                depth: depths[a..b].to_vec(),
+                                            };
+                                            local.push((h, index.trace_intervals(&t)));
+                                        }
+                                        local
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("worker panicked"))
+                                .collect()
+                        });
+                    let mut ordered: Vec<Option<wireframes_core::Result<Vec<Interval>>>> =
+                        (0..n_holes).map(|_| None).collect();
+                    for chunk in chunks {
+                        for (h, res) in chunk {
+                            ordered[h] = Some(res);
+                        }
+                    }
+                    let mut out = Vec::with_capacity(n_holes);
+                    for slot in ordered {
+                        out.push(slot.expect("every hole processed")?);
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(n_holes);
+                    for h in 0..n_holes {
+                        let a = offsets[h] as usize;
+                        let b = offsets[h + 1] as usize;
+                        let t = Trace {
+                            xyz: coords[a..b].to_vec(),
+                            depth: depths[a..b].to_vec(),
+                        };
+                        out.push(index.trace_intervals(&t)?);
+                    }
+                    out
+                };
+
+                let total: usize = per_hole.iter().map(Vec::len).sum();
+                let mut from_v = Vec::with_capacity(total);
+                let mut to_v = Vec::with_capacity(total);
+                let mut inside_v = Vec::with_capacity(total);
+                let mut entry_v = Vec::with_capacity(total);
+                let mut entry_valid = Vec::with_capacity(total);
+                let mut exit_v = Vec::with_capacity(total);
+                let mut exit_valid = Vec::with_capacity(total);
+                let mut hole_v = Vec::with_capacity(total);
+                let mut entry_has_null = false;
+                let mut exit_has_null = false;
+
+                for (h, ivs) in per_hole.into_iter().enumerate() {
+                    let hi = h as i64;
+                    for iv in ivs {
+                        from_v.push(iv.from);
+                        to_v.push(iv.to);
+                        inside_v.push(iv.inside);
+                        match iv.entry_face {
+                            Some(f) => {
+                                entry_v.push(i64::from(f));
+                                entry_valid.push(true);
+                            }
+                            None => {
+                                entry_v.push(0);
+                                entry_valid.push(false);
+                                entry_has_null = true;
+                            }
+                        }
+                        match iv.exit_face {
+                            Some(f) => {
+                                exit_v.push(i64::from(f));
+                                exit_valid.push(true);
+                            }
+                            None => {
+                                exit_v.push(0);
+                                exit_valid.push(false);
+                                exit_has_null = true;
+                            }
+                        }
+                        hole_v.push(hi);
+                    }
+                }
+
+                let entry_col = if entry_has_null {
+                    Column::i64(entry_v).with_valid(entry_valid)?
+                } else {
+                    Column::i64(entry_v)
+                };
+                let exit_col = if exit_has_null {
+                    Column::i64(exit_v).with_valid(exit_valid)?
+                } else {
+                    Column::i64(exit_v)
+                };
+                build_table_core(
+                    total,
+                    [
+                        ("from", Column::f64(from_v)),
+                        ("to", Column::f64(to_v)),
+                        ("inside", Column::bool(inside_v)),
+                        ("entry_face", entry_col),
+                        ("exit_face", exit_col),
+                        ("hole_index", Column::i64(hole_v)),
+                    ],
+                )
+            })
+            .map_err(to_py)?;
+        Ok(table.into())
+    }
+
     /// Fraction of each block's volume inside the solid, by exact
     /// clamped-column integration (no sampling).
     ///
@@ -405,7 +600,7 @@ impl PyMesh {
         rotation: Option<&Bound<PyAny>>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let blocks = Blocks {
-            centroids: points_arg(centroids, "centroids", false)?,
+            centroids: points_arg(centroids, "centroids", false)?.into_owned(),
             size: vec3(size, "size")?,
             rotation: rotation.map(|r| matrix::<3>(r, "rotation")).transpose()?,
         };

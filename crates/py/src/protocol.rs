@@ -4,41 +4,15 @@
 
 use std::collections::HashMap;
 
-use numpy::ndarray::{ArrayView1, ArrayView2};
-use numpy::{Element, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use wireframes_core::{Column, ColumnData, Table};
 
 use crate::containers::{
     PyMesh, PyPointSet, PyPolylines, PyTable, array1, frozen, frozen_array, numpy, py_dict,
-    set_items,
+    set_items, view_rows, view1,
 };
 use crate::errors::invalid;
-
-fn view1<'py, T: Element>(data: &[T], owner: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    let view = ArrayView1::from_shape(data.len(), data).map_err(|e| invalid(e.to_string()))?;
-    // SAFETY: `data` is a field of the frozen object `owner`. That object does
-    // not reallocate the field, and the array holds `owner` for its lifetime.
-    Ok(frozen_array(unsafe { PyArray1::borrow_from_array(&view, owner.clone()) }).into_any())
-}
-
-fn view_rows<'py, T: Element, const N: usize>(
-    rows: &[[T; N]],
-    owner: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyAny>> {
-    debug_assert_eq!(size_of::<[T; N]>(), N * size_of::<T>());
-    let len = rows
-        .len()
-        .checked_mul(N)
-        .ok_or_else(|| invalid("coords is too large to view"))?;
-    // SAFETY: `[T; N]` is `N` contiguous `T`s. `rows` lives in `owner`,
-    // which the array holds, and the frozen object does not reallocate it.
-    let slice = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<T>(), len) };
-    let view =
-        ArrayView2::from_shape((rows.len(), N), slice).map_err(|e| invalid(e.to_string()))?;
-    Ok(frozen_array(unsafe { PyArray2::borrow_from_array(&view, owner.clone()) }).into_any())
-}
 
 fn unicode<'py>(py: Python<'py>, values: &[String]) -> PyResult<Bound<'py, PyAny>> {
     let np = numpy(py)?;
@@ -111,7 +85,7 @@ fn export_column<'py>(
                 if masked {
                     masked_f64(&|i| v[i])
                 } else {
-                    view1(v, owner)?
+                    view1(v, owner)?.into_any()
                 },
                 None,
             )
@@ -120,7 +94,7 @@ fn export_column<'py>(
             if masked {
                 masked_f64(&|i| v[i] as f64)
             } else {
-                view1(v, owner)?
+                view1(v, owner)?.into_any()
             },
             None,
         ),
@@ -139,7 +113,7 @@ fn export_column<'py>(
                 Some(category(py, &["false", "true"])?),
             )
         }
-        ColumnData::Bool(v) => (view1(v, owner)?, None),
+        ColumnData::Bool(v) => (view1(v, owner)?.into_any(), None),
         ColumnData::Utf8(v) if masked => {
             let (mut names, mut index, mut codes) = (Vec::new(), HashMap::new(), vec![-1i32; n]);
             for (i, s) in v.iter().enumerate() {

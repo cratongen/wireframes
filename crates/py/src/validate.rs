@@ -111,10 +111,10 @@ impl PyMeshReport {
     }
 }
 
-py_getters!(PyMesh;
+py_getters!(PyMesh; <'py>;
     /// Whether every edge of the non-degenerate faces joins exactly two faces,
     /// or more that pair into wedges of solid touching there.
-    is_closed -> bool : |self| self.inner.is_closed();
+    is_closed -> bool : |self, py| py.detach(|| self.inner.is_closed());
 );
 
 #[pymethods]

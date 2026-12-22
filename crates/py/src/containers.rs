@@ -1,9 +1,10 @@
+use std::ops::Deref;
 use std::sync::OnceLock;
 
-use numpy::ndarray::{Array2, Dimension};
+use numpy::ndarray::{ArrayView1, ArrayView2, Dimension};
 use numpy::{
-    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1,
-    PyReadonlyArray2,
+    Element, PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping};
@@ -109,15 +110,32 @@ fn read_array2<'py, T: Element>(
 }
 
 fn extract_vec<T: Element + Clone>(obj: &Bound<PyAny>) -> PyResult<Vec<T>> {
-    Ok(obj.extract::<PyReadonlyArray1<T>>()?.as_array().to_vec())
+    let arr = obj.extract::<PyReadonlyArray1<T>>()?;
+    match arr.as_slice() {
+        Ok(s) => Ok(s.to_vec()),
+        Err(_) => Ok(arr.as_array().to_vec()),
+    }
 }
 
-fn array1_arg<T: Element + Clone>(
+fn is_exact_ndarray(obj: &Bound<PyAny>) -> bool {
+    obj.is_exact_instance_of::<PyUntypedArray>()
+}
+
+fn array1_arg<T: Element + Copy>(
     obj: &Bound<PyAny>,
     dtype: &str,
     what: &str,
     kind: &str,
 ) -> PyResult<Vec<T>> {
+    if let Ok(arr) = obj.cast::<PyArray1<T>>()
+        && is_exact_ndarray(obj)
+    {
+        let ro = arr.readonly();
+        return Ok(match ro.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => ro.as_array().to_vec(),
+        });
+    }
     asarray(obj, dtype)
         .and_then(|a| extract_vec::<T>(&a))
         .map_err(|_| invalid(format!("{what} must be a 1-D array of {kind}")))
@@ -133,9 +151,23 @@ pub(crate) fn bools(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<bool>> {
     array1_arg(obj, "bool", what, "booleans")
 }
 
+/// A 1-D array-like of uint32 offsets.
+pub(crate) fn u32s(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<u32>> {
+    array1_arg(obj, "uint32", what, "uint32")
+}
+
 /// An `(N, N)` array-like of floats.
 pub(crate) fn matrix<const N: usize>(obj: &Bound<PyAny>, what: &str) -> PyResult<[[f64; N]; N]> {
     let bad = || invalid(format!("{what} must be a ({N}, {N}) array of numbers"));
+    if let Ok(arr) = obj.cast::<PyArray2<f64>>()
+        && is_exact_ndarray(obj)
+    {
+        let ro = arr.readonly();
+        let a = ro.as_array();
+        return (a.dim() == (N, N))
+            .then(|| std::array::from_fn(|i| std::array::from_fn(|j| a[[i, j]])))
+            .ok_or_else(bad);
+    }
     let a: PyReadonlyArray2<f64> = asarray(obj, "float64")
         .and_then(|a| Ok(a.extract()?))
         .map_err(|_| bad())?;
@@ -145,30 +177,117 @@ pub(crate) fn matrix<const N: usize>(obj: &Bound<PyAny>, what: &str) -> PyResult
         .ok_or_else(bad)
 }
 
+fn c_slice2<'a, T: Element>(arr: &'a PyReadonlyArray2<T>) -> Option<&'a [T]> {
+    arr.is_c_contiguous().then(|| arr.as_slice().ok()).flatten()
+}
+
+fn copy_rows3_f64(
+    arr: &PyReadonlyArray2<f64>,
+    allow2: bool,
+    bad: impl FnOnce() -> PyErr,
+) -> PyResult<Vec<[f64; 3]>> {
+    let shape = arr.shape();
+    let (nrows, ncols) = (shape[0], shape[1]);
+    match ncols {
+        3 => {
+            if nrows == 0 {
+                return Ok(vec![]);
+            }
+            if let Some(slice) = c_slice2(arr) {
+                let mut out = Vec::<[f64; 3]>::with_capacity(nrows);
+                // SAFETY: `[f64; 3]` is 3 contiguous `f64`s; `slice` is C-contiguous with `nrows * 3` elements.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        slice.as_ptr(),
+                        out.as_mut_ptr().cast::<f64>(),
+                        nrows * 3,
+                    );
+                    out.set_len(nrows);
+                }
+                Ok(out)
+            } else {
+                Ok(arr
+                    .as_array()
+                    .rows()
+                    .into_iter()
+                    .map(|r| [r[0], r[1], r[2]])
+                    .collect())
+            }
+        }
+        2 if allow2 => {
+            if nrows == 0 {
+                return Ok(vec![]);
+            }
+            if let Some(slice) = c_slice2(arr) {
+                Ok(slice.chunks_exact(2).map(|c| [c[0], c[1], 0.0]).collect())
+            } else {
+                Ok(arr
+                    .as_array()
+                    .rows()
+                    .into_iter()
+                    .map(|r| [r[0], r[1], 0.0])
+                    .collect())
+            }
+        }
+        _ if nrows == 0 => Ok(vec![]),
+        _ => Err(bad()),
+    }
+}
+
 /// Rows of a 2-D array-like of floats with `cols` columns, or 2 columns with
 /// z = 0 when `allow2`.
 pub(crate) fn rows3(obj: &Bound<PyAny>, what: &str, allow2: bool) -> PyResult<Vec<[f64; 3]>> {
     let shape = if allow2 { "(n, 3) or (n, 2)" } else { "(n, 3)" };
     let bad = || invalid(format!("{what} must be a {shape} array of numbers"));
+    if let Ok(arr) = obj.cast::<PyArray2<f64>>()
+        && is_exact_ndarray(obj)
+    {
+        return copy_rows3_f64(&arr.readonly(), allow2, bad);
+    }
     let arr = read_array2::<f64>(obj, "float64").map_err(|_| bad())?;
-    let a = arr.as_array();
-    match a.ncols() {
-        3 => Ok(a.rows().into_iter().map(|r| [r[0], r[1], r[2]]).collect()),
-        2 if allow2 => Ok(a.rows().into_iter().map(|r| [r[0], r[1], 0.0]).collect()),
-        _ if a.nrows() == 0 => Ok(vec![]),
-        _ => Err(bad()),
+    copy_rows3_f64(&arr, allow2, bad)
+}
+
+/// Borrowed coordinates from a frozen `Mesh`/`PointSet`, or owned coordinates
+/// copied from an array-like.
+pub(crate) enum PointsRef<'a> {
+    Borrowed(&'a [[f64; 3]]),
+    Owned(Vec<[f64; 3]>),
+}
+
+impl PointsRef<'_> {
+    pub(crate) fn into_owned(self) -> Vec<[f64; 3]> {
+        match self {
+            Self::Borrowed(s) => s.to_vec(),
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl Deref for PointsRef<'_> {
+    type Target = [[f64; 3]];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v,
+        }
     }
 }
 
 /// Points given as an array-like, a `PointSet` or a `Mesh` (its vertices).
-pub(crate) fn points_arg(obj: &Bound<PyAny>, what: &str, allow2: bool) -> PyResult<Vec<[f64; 3]>> {
+pub(crate) fn points_arg<'a, 'py>(
+    obj: &'a Bound<'py, PyAny>,
+    what: &str,
+    allow2: bool,
+) -> PyResult<PointsRef<'a>> {
     if let Ok(m) = obj.cast::<PyMesh>() {
-        return Ok(m.get().inner.vertices().to_vec());
+        return Ok(PointsRef::Borrowed(m.get().inner.vertices()));
     }
     if let Ok(p) = obj.cast::<PyPointSet>() {
-        return Ok(p.get().inner.coords().to_vec());
+        return Ok(PointsRef::Borrowed(p.get().inner.coords()));
     }
-    rows3(obj, what, allow2)
+    Ok(PointsRef::Owned(rows3(obj, what, allow2)?))
 }
 
 /// `(crs, length_unit)` of a `PointSet` or `Mesh`, none for anything else.
@@ -184,12 +303,103 @@ pub(crate) fn labels_of(obj: &Bound<PyAny>) -> (Option<String>, Option<String>) 
     }
 }
 
+fn extract_plan_f64(
+    arr: &PyReadonlyArray2<f64>,
+    what: &str,
+    bad: impl FnOnce() -> PyErr,
+) -> PyResult<Vec<[f64; 2]>> {
+    let shape = arr.shape();
+    let (nrows, ncols) = (shape[0], shape[1]);
+    if nrows == 0 {
+        return Ok(vec![]);
+    }
+    match ncols {
+        2 => {
+            let mut out = Vec::with_capacity(nrows);
+            if let Some(slice) = c_slice2(arr) {
+                for (i, c) in slice.chunks_exact(2).enumerate() {
+                    if !c[0].is_finite() || !c[1].is_finite() {
+                        return Err(invalid(format!(
+                            "{what} must be finite: row {i} is {:?}",
+                            [c[0], c[1], 0.0]
+                        )));
+                    }
+                    out.push([c[0], c[1]]);
+                }
+            } else {
+                for (i, r) in arr.as_array().rows().into_iter().enumerate() {
+                    if !r[0].is_finite() || !r[1].is_finite() {
+                        return Err(invalid(format!(
+                            "{what} must be finite: row {i} is {:?}",
+                            [r[0], r[1], 0.0]
+                        )));
+                    }
+                    out.push([r[0], r[1]]);
+                }
+            }
+            Ok(out)
+        }
+        3 => {
+            let mut out = Vec::with_capacity(nrows);
+            if let Some(slice) = c_slice2(arr) {
+                for (i, c) in slice.chunks_exact(3).enumerate() {
+                    if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+                        return Err(invalid(format!(
+                            "{what} must be finite: row {i} is {:?}",
+                            [c[0], c[1], c[2]]
+                        )));
+                    }
+                    out.push([c[0], c[1]]);
+                }
+            } else {
+                for (i, r) in arr.as_array().rows().into_iter().enumerate() {
+                    if !r[0].is_finite() || !r[1].is_finite() || !r[2].is_finite() {
+                        return Err(invalid(format!(
+                            "{what} must be finite: row {i} is {:?}",
+                            [r[0], r[1], r[2]]
+                        )));
+                    }
+                    out.push([r[0], r[1]]);
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(bad()),
+    }
+}
+
 /// Plan coordinates of points given as `(n, 2)` or `(n, 3)` (z ignored).
 pub(crate) fn plan_arg(obj: &Bound<PyAny>, what: &str) -> PyResult<Vec<[f64; 2]>> {
-    Ok(crate::query::finite_points(obj, what, true)?
-        .into_iter()
-        .map(|p| [p[0], p[1]])
-        .collect())
+    if let Ok(m) = obj.cast::<PyMesh>() {
+        return Ok(m
+            .get()
+            .inner
+            .vertices()
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect());
+    }
+    if let Ok(p) = obj.cast::<PyPointSet>() {
+        return Ok(p
+            .get()
+            .inner
+            .coords()
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect());
+    }
+    let bad = || {
+        invalid(format!(
+            "{what} must be a (n, 3) or (n, 2) array of numbers"
+        ))
+    };
+    if let Ok(arr) = obj.cast::<PyArray2<f64>>()
+        && is_exact_ndarray(obj)
+    {
+        return extract_plan_f64(&arr.readonly(), what, bad);
+    }
+    let arr = read_array2::<f64>(obj, "float64").map_err(|_| bad())?;
+    extract_plan_f64(&arr, what, bad)
 }
 
 pub(crate) fn vec3(obj: &Bound<PyAny>, what: &str) -> PyResult<[f64; 3]> {
@@ -197,8 +407,8 @@ pub(crate) fn vec3(obj: &Bound<PyAny>, what: &str) -> PyResult<[f64; 3]> {
         .map_err(|_| invalid(format!("{what} must have 3 values")))
 }
 
-/// `a` with numpy's writeable flag cleared: it is a copy of immutable state, so
-/// a write would be lost.
+/// `a` with numpy's writeable flag cleared: it is a view or copy of immutable
+/// state, so a write would be rejected or lost.
 pub(crate) fn frozen_array<'py, T: Element, D: Dimension>(
     a: Bound<'py, PyArray<T, D>>,
 ) -> Bound<'py, PyArray<T, D>> {
@@ -212,6 +422,37 @@ pub(crate) fn frozen<'py>(a: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     Ok(a)
 }
 
+pub(crate) fn view1<'py, T: Element>(
+    data: &[T],
+    owner: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<T>>> {
+    let view = ArrayView1::from_shape(data.len(), data).map_err(|e| invalid(e.to_string()))?;
+    // SAFETY: `data` is a field of the frozen object `owner`. That object does
+    // not reallocate the field, and the array holds `owner` for its lifetime.
+    Ok(frozen_array(unsafe {
+        PyArray1::borrow_from_array(&view, owner.clone())
+    }))
+}
+
+pub(crate) fn view_rows<'py, T: Element, const N: usize>(
+    rows: &[[T; N]],
+    owner: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
+    debug_assert_eq!(size_of::<[T; N]>(), N * size_of::<T>());
+    let len = rows
+        .len()
+        .checked_mul(N)
+        .ok_or_else(|| invalid("coords is too large to view"))?;
+    // SAFETY: `[T; N]` is `N` contiguous `T`s. `rows` lives in `owner`,
+    // which the array holds, and the frozen object does not reallocate it.
+    let slice = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<T>(), len) };
+    let view =
+        ArrayView2::from_shape((rows.len(), N), slice).map_err(|e| invalid(e.to_string()))?;
+    Ok(frozen_array(unsafe {
+        PyArray2::borrow_from_array(&view, owner.clone())
+    }))
+}
+
 pub(crate) fn array1<'py, T: Element>(py: Python<'py>, v: Vec<T>) -> Bound<'py, PyArray1<T>> {
     PyArray1::from_vec(py, v)
 }
@@ -220,18 +461,56 @@ pub(crate) fn array_n<'py, T: Element + Copy, const N: usize>(
     py: Python<'py>,
     rows: &[[T; N]],
 ) -> Bound<'py, PyArray2<T>> {
-    Array2::from_shape_vec((rows.len(), N), rows.concat())
-        .expect("rectangular rows")
-        .into_pyarray(py)
+    debug_assert_eq!(size_of::<[T; N]>(), N * size_of::<T>());
+    let total = rows.len() * N;
+    // SAFETY: `PyArray2::new` allocates `rows.len() * N` contiguous `T`s,
+    // immediately initialized via `copy_nonoverlapping` before returning.
+    unsafe {
+        let arr = PyArray2::<T>::new(py, [rows.len(), N], false);
+        if total > 0 {
+            std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<T>(), arr.data(), total);
+        }
+        arr
+    }
+}
+
+pub(crate) fn array_n_from_iter<'py, T: Element + Copy, const N: usize>(
+    py: Python<'py>,
+    len: usize,
+    iter: impl Iterator<Item = [T; N]>,
+) -> Bound<'py, PyArray2<T>> {
+    // SAFETY: `PyArray2::new` allocates `len * N` contiguous `T`s; every slot
+    // is written before returning and the written count is asserted equal to `len`.
+    unsafe {
+        let arr = PyArray2::<T>::new(py, [len, N], false);
+        let mut dst = arr.data();
+        let mut written = 0usize;
+        for row in iter {
+            debug_assert!(written < len);
+            for v in row {
+                dst.write(v);
+                dst = dst.add(1);
+            }
+            written += 1;
+        }
+        assert_eq!(written, len, "array_n_from_iter length mismatch");
+        arr
+    }
+}
+
+pub(crate) fn build_table_core(
+    rows: usize,
+    cols: impl IntoIterator<Item = (&'static str, Column)>,
+) -> wireframes_core::Result<Table> {
+    cols.into_iter()
+        .try_fold(Table::new(rows), |t, (name, c)| t.with_column(name, c))
 }
 
 pub(crate) fn build_table(
     rows: usize,
     cols: impl IntoIterator<Item = (&'static str, Column)>,
 ) -> PyResult<Table> {
-    cols.into_iter().try_fold(Table::new(rows), |t, (name, c)| {
-        t.with_column(name, c).map_err(to_py)
-    })
+    build_table_core(rows, cols).map_err(to_py)
 }
 
 pub(crate) fn missing(name: &str, available: &[String]) -> PyErr {
@@ -241,8 +520,56 @@ pub(crate) fn missing(name: &str, available: &[String]) -> PyErr {
     })
 }
 
-/// `values` as a column, typed by `wireframes._containers._column`.
+/// `values` as a column, fast-pathing 1-D NumPy float64/int64/bool arrays in
+/// Rust and falling back to `wireframes._containers._column`.
 pub(crate) fn column_arg(values: &Bound<PyAny>, unit: Option<String>) -> PyResult<Column> {
+    if let Ok(arr) = values.cast::<PyArray1<f64>>()
+        && is_exact_ndarray(values)
+    {
+        let ro = arr.readonly();
+        let data = match ro.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => ro.as_array().to_vec(),
+        };
+        let first_nan = data.iter().position(|x| x.is_nan());
+        let col = Column::f64(data);
+        let col = match first_nan {
+            None => col,
+            Some(first) => {
+                let mut valid = vec![true; col.len()];
+                valid[first] = false;
+                if let ColumnData::Float64(ref v) = col.data {
+                    for (ok, &x) in valid[first + 1..].iter_mut().zip(&v[first + 1..]) {
+                        if x.is_nan() {
+                            *ok = false;
+                        }
+                    }
+                }
+                col.with_valid(valid).map_err(to_py)?
+            }
+        };
+        return Ok(col.with_unit(unit));
+    }
+    if let Ok(arr) = values.cast::<PyArray1<i64>>()
+        && is_exact_ndarray(values)
+    {
+        let ro = arr.readonly();
+        let data = match ro.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => ro.as_array().to_vec(),
+        };
+        return Ok(Column::i64(data).with_unit(unit));
+    }
+    if let Ok(arr) = values.cast::<PyArray1<bool>>()
+        && is_exact_ndarray(values)
+    {
+        let ro = arr.readonly();
+        let data = match ro.as_slice() {
+            Ok(s) => s.to_vec(),
+            Err(_) => ro.as_array().to_vec(),
+        };
+        return Ok(Column::bool(data).with_unit(unit));
+    }
     let parsed = values
         .py()
         .import("wireframes._containers")?
@@ -261,35 +588,59 @@ pub(crate) fn column_arg(values: &Bound<PyAny>, unit: Option<String>) -> PyResul
     Ok(col.with_unit(unit))
 }
 
-/// The values of `c` as a numpy array: float64 (NaN null), int64, bool, or
-/// object (None null).
-pub(crate) fn column_py<'py>(py: Python<'py>, c: &Column) -> PyResult<Bound<'py, PyAny>> {
+/// The values of `c` as a read-only numpy array: zero-copy view when unmasked
+/// for float64/int64/bool, NaN-masked copy for masked float64, slice copy for
+/// masked int64/bool, or object array (None null) for utf8.
+pub(crate) fn column_py<'py>(owner: &Bound<'py, PyAny>, c: &Column) -> PyResult<Bound<'py, PyAny>> {
+    let py = owner.py();
     Ok(match &c.data {
-        ColumnData::Float64(v) => array1(
-            py,
-            (0..v.len())
-                .map(|i| if c.is_valid(i) { v[i] } else { f64::NAN })
-                .collect(),
-        )
-        .into_any(),
-        ColumnData::Int64(v) => PyArray1::from_slice(py, v).into_any(),
-        ColumnData::Bool(v) => PyArray1::from_slice(py, v).into_any(),
+        ColumnData::Float64(v) => {
+            if c.valid.is_none() {
+                view1(v, owner)?.into_any()
+            } else {
+                frozen_array(array1(
+                    py,
+                    (0..v.len())
+                        .map(|i| if c.is_valid(i) { v[i] } else { f64::NAN })
+                        .collect(),
+                ))
+                .into_any()
+            }
+        }
+        ColumnData::Int64(v) => {
+            if c.valid.is_none() {
+                view1(v, owner)?.into_any()
+            } else {
+                frozen_array(PyArray1::from_slice(py, v)).into_any()
+            }
+        }
+        ColumnData::Bool(v) => {
+            if c.valid.is_none() {
+                view1(v, owner)?.into_any()
+            } else {
+                frozen_array(PyArray1::from_slice(py, v)).into_any()
+            }
+        }
         ColumnData::Utf8(v) => {
             let items: Vec<Option<&str>> = (0..v.len())
                 .map(|i| c.is_valid(i).then_some(v[i].as_str()))
                 .collect();
             let out = numpy(py)?.call_method1("empty", (v.len(), "object"))?;
             out.set_item(pyo3::types::PySlice::full(py), PyList::new(py, items)?)?;
-            out
+            frozen(out)?
         }
     })
 }
 
-fn column_from<'py>(py: Python<'py>, table: &Table, name: &str) -> PyResult<Bound<'py, PyAny>> {
+fn column_from<'py>(
+    owner: &Bound<'py, PyAny>,
+    table: &Table,
+    name: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     let c = table
         .column(name)
         .ok_or_else(|| missing(name, table.names()))?;
-    frozen(column_py(py, c)?)
+    column_py(owner, c)
 }
 
 /// A table given as a `Table`, a mapping of name to values, or None (no
@@ -339,10 +690,6 @@ fn mapping_table(obj: &Bound<PyAny>, rows: Option<usize>, what: &str) -> PyResul
 
 macro_rules! spatial_common {
     ($ty:ty, $coords:ident, $len:ident, $coords_doc:literal, $bounds_doc:literal) => {
-        py_getters!($ty; <'py>;
-            #[doc = $coords_doc]
-            coords -> Bound<'py, PyArray2<f64>> : |self, py| frozen_array(array_n(py, self.inner.$coords()));
-        );
         py_getters!($ty;
             #[doc = $bounds_doc]
             bounds -> Option<(Vec<f64>, Vec<f64>)> : |self| self.inner.bounds().map(|b| (b.min.to_vec(), b.max.to_vec()));
@@ -353,7 +700,15 @@ macro_rules! spatial_common {
         );
         #[pymethods]
         impl $ty {
-            fn __len__(&self) -> usize { self.inner.$len() }
+            #[doc = $coords_doc]
+            #[getter]
+            fn coords<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+                view_rows::<f64, 3>(this.get().inner.$coords(), this.as_any())
+            }
+
+            fn __len__(&self) -> usize {
+                self.inner.$len()
+            }
         }
     };
 }
@@ -404,9 +759,9 @@ macro_rules! filter_method {
             /// Examples
             /// --------
             #[doc = concat!($example)]
-            fn $method(&self, mask: &Bound<PyAny>) -> PyResult<$ty> {
+            fn $method(&self, py: Python, mask: &Bound<PyAny>) -> PyResult<$ty> {
                 let keep = bools(mask, "mask")?;
-                Ok(self.inner.$method(&keep).map_err(to_py)?.into())
+                detach_into!(py, self.inner.$method(&keep))
             }
         }
     };
@@ -509,12 +864,12 @@ impl PyTable {
     /// >>> t = wf.Table({"hole": ["A", "B", "C"], "au": [1.0, None, 2.5]})
     /// >>> t.column("au").tolist()
     /// [1.0, nan, 2.5]
-    fn column<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-        column_from(py, &self.inner, name)
+    fn column<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        column_from(this.as_any(), &this.get().inner, name)
     }
 
-    fn __getitem__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-        column_from(py, &self.inner, name)
+    fn __getitem__<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        column_from(this.as_any(), &this.get().inner, name)
     }
 
     fn __contains__(&self, name: &str) -> bool {
@@ -533,12 +888,15 @@ impl PyTable {
     /// >>> t = wf.Table({"hole": ["A", "B", "C"], "au": [1.0, None, 2.5]})
     /// >>> t.mask("au").tolist()
     /// [True, False, True]
-    fn mask<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyArray1<bool>>> {
-        let c = self
-            .inner
+    fn mask<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyArray1<bool>>> {
+        let table = &this.get().inner;
+        let c = table
             .column(name)
-            .ok_or_else(|| missing(name, self.inner.names()))?;
-        Ok(array1(py, (0..c.len()).map(|i| c.is_valid(i)).collect()))
+            .ok_or_else(|| missing(name, table.names()))?;
+        match &c.valid {
+            Some(valid) => view1(valid, this.as_any()),
+            None => Ok(frozen_array(array1(this.py(), vec![true; c.len()]))),
+        }
     }
 
     /// A copy with column `name` added, or replaced in place.
@@ -616,6 +974,39 @@ impl PyTable {
         Ok(out.into())
     }
 
+    /// A table built in one pass from columns and optional units.
+    #[staticmethod]
+    #[pyo3(signature = (rows, data, units=None))]
+    fn _from_columns(
+        rows: usize,
+        data: &Bound<PyAny>,
+        units: Option<&Bound<PyDict>>,
+    ) -> PyResult<PyTable> {
+        let map = data
+            .cast::<PyMapping>()
+            .map_err(|_| invalid("data must be a mapping of name to values"))?;
+        let mut table = Table::new(rows);
+        for item in map.items()? {
+            let (name, values): (String, Bound<PyAny>) = item.extract()?;
+            let unit = match units {
+                Some(u) => u
+                    .get_item(&name)?
+                    .map(|v| v.extract::<String>())
+                    .transpose()?,
+                None => None,
+            };
+            let col = column_arg(&values, unit)?;
+            if col.len() != rows {
+                return Err(invalid(format!(
+                    "data: column {name:?} has {} values, expected {rows}",
+                    col.len()
+                )));
+            }
+            table = table.with_column(&name, col).map_err(to_py)?;
+        }
+        Ok(table.into())
+    }
+
     /// Column name to numpy values, as ``column`` gives them.
     ///
     /// Examples
@@ -623,10 +1014,12 @@ impl PyTable {
     /// >>> t = wf.Table({"hole": ["A", "B", "C"], "au": [1.0, None, 2.5]})
     /// >>> t.to_dict()["hole"].tolist()
     /// ['A', 'B', 'C']
-    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        for (name, c) in self.inner.names().iter().zip(self.inner.columns()) {
-            d.set_item(name, column_py(py, c)?)?;
+    fn to_dict<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyDict>> {
+        let table = &this.get().inner;
+        let owner = this.as_any();
+        let d = PyDict::new(this.py());
+        for (name, c) in table.names().iter().zip(table.columns()) {
+            d.set_item(name, column_py(owner, c)?)?;
         }
         Ok(d)
     }
@@ -711,53 +1104,163 @@ impl PyMesh {
     }
 }
 
+fn i64_tris_from_ro(
+    arr: &PyReadonlyArray2<i64>,
+    bad: impl FnOnce() -> PyErr,
+) -> PyResult<Vec<[u32; 3]>> {
+    let shape = arr.shape();
+    let (nrows, ncols) = (shape[0], shape[1]);
+    if nrows == 0 {
+        return Ok(vec![]);
+    }
+    if ncols != 3 {
+        return Err(bad());
+    }
+    let mut out = Vec::with_capacity(nrows);
+    let mut push_row = |f: usize, a: i64, b: i64, c: i64| -> PyResult<()> {
+        if ((a | b | c) as u64) <= u32::MAX as u64 {
+            out.push([a as u32, b as u32, c as u32]);
+            Ok(())
+        } else {
+            let bad_v = [a, b, c]
+                .into_iter()
+                .find(|&v| u32::try_from(v).is_err())
+                .expect("checked above");
+            Err(invalid(format!(
+                "triangles must index existing vertices: face {f} uses {bad_v}"
+            )))
+        }
+    };
+    if let Some(slice) = c_slice2(arr) {
+        for (f, r) in slice.chunks_exact(3).enumerate() {
+            push_row(f, r[0], r[1], r[2])?;
+        }
+    } else {
+        for (f, r) in arr.as_array().rows().into_iter().enumerate() {
+            push_row(f, r[0], r[1], r[2])?;
+        }
+    }
+    Ok(out)
+}
+
 fn triangles_arg(obj: &Bound<PyAny>) -> PyResult<Vec<[u32; 3]>> {
     let bad = || invalid("triangles must be an (m, 3) array of vertex indices");
+    if let Ok(arr) = obj.cast::<PyArray2<u32>>()
+        && is_exact_ndarray(obj)
+    {
+        let ro = arr.readonly();
+        let shape = ro.shape();
+        let (nrows, ncols) = (shape[0], shape[1]);
+        if nrows == 0 {
+            return Ok(vec![]);
+        }
+        if ncols != 3 {
+            return Err(bad());
+        }
+        if let Some(slice) = c_slice2(&ro) {
+            let mut out = Vec::<[u32; 3]>::with_capacity(nrows);
+            // SAFETY: `[u32; 3]` is 3 contiguous `u32`s; `slice` is C-contiguous with `nrows * 3` elements.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    out.as_mut_ptr().cast::<u32>(),
+                    nrows * 3,
+                );
+                out.set_len(nrows);
+            }
+            return Ok(out);
+        }
+        return Ok(ro
+            .as_array()
+            .rows()
+            .into_iter()
+            .map(|r| [r[0], r[1], r[2]])
+            .collect());
+    }
+    if let Ok(arr) = obj.cast::<PyArray2<i64>>()
+        && is_exact_ndarray(obj)
+    {
+        return i64_tris_from_ro(&arr.readonly(), bad);
+    }
+    if let Ok(arr) = obj.cast::<PyArray2<i32>>()
+        && is_exact_ndarray(obj)
+    {
+        let ro = arr.readonly();
+        let shape = ro.shape();
+        let (nrows, ncols) = (shape[0], shape[1]);
+        if nrows == 0 {
+            return Ok(vec![]);
+        }
+        if ncols != 3 {
+            return Err(bad());
+        }
+        let mut out = Vec::with_capacity(nrows);
+        let mut push_row = |f: usize, a: i32, b: i32, c: i32| -> PyResult<()> {
+            if (a | b | c) >= 0 {
+                out.push([a as u32, b as u32, c as u32]);
+                Ok(())
+            } else {
+                let bad_v = [a, b, c].into_iter().find(|&v| v < 0).expect("checked");
+                Err(invalid(format!(
+                    "triangles must index existing vertices: face {f} uses {bad_v}"
+                )))
+            }
+        };
+        if let Some(slice) = c_slice2(&ro) {
+            for (f, r) in slice.chunks_exact(3).enumerate() {
+                push_row(f, r[0], r[1], r[2])?;
+            }
+        } else {
+            for (f, r) in ro.as_array().rows().into_iter().enumerate() {
+                push_row(f, r[0], r[1], r[2])?;
+            }
+        }
+        return Ok(out);
+    }
     let dtype = numpy(obj.py())?
         .call_method1("asarray", (obj,))
         .and_then(|a| a.getattr("dtype"))
         .map_err(|_| bad())?;
-    let a: Array2<i64> = match dtype.getattr("kind")?.extract::<String>()?.as_str() {
-        "i" | "u" => read_array2::<i64>(obj, "int64")
-            .map_err(|_| bad())?
-            .as_array()
-            .to_owned(),
+    match dtype.getattr("kind")?.extract::<String>()?.as_str() {
+        "i" | "u" => {
+            let arr = read_array2::<i64>(obj, "int64").map_err(|_| bad())?;
+            i64_tris_from_ro(&arr, bad)
+        }
         "f" => {
-            let a = read_array2::<f64>(obj, "float64").map_err(|_| bad())?;
-            if let Some(x) = a.as_array().iter().find(|x| x.fract() != 0.0) {
+            let arr = read_array2::<f64>(obj, "float64").map_err(|_| bad())?;
+            let a = arr.as_array();
+            if let Some(x) = a.iter().find(|x| x.fract() != 0.0) {
                 return Err(invalid(format!(
                     "triangles must be whole vertex indices, but one is {x}"
                 )));
             }
-            a.as_array().mapv(|x| x as i64)
-        }
-        _ => {
-            return Err(invalid(format!(
-                "triangles must be integer vertex indices, not dtype {}",
-                dtype.str()?
-            )));
-        }
-    };
-    if a.nrows() == 0 {
-        return Ok(vec![]);
-    }
-    if a.ncols() != 3 {
-        return Err(bad());
-    }
-    a.rows()
-        .into_iter()
-        .enumerate()
-        .map(|(f, r)| {
-            let idx = |v| {
-                u32::try_from(v).map_err(|_| {
-                    invalid(format!(
-                        "triangles must index existing vertices: face {f} uses {v}"
-                    ))
+            if a.nrows() == 0 {
+                return Ok(vec![]);
+            }
+            if a.ncols() != 3 {
+                return Err(bad());
+            }
+            a.rows()
+                .into_iter()
+                .enumerate()
+                .map(|(f, r)| {
+                    let idx = |v: f64| {
+                        let v = v as i64;
+                        u32::try_from(v).map_err(|_| {
+                            invalid(format!(
+                                "triangles must index existing vertices: face {f} uses {v}"
+                            ))
+                        })
+                    };
+                    Ok([idx(r[0])?, idx(r[1])?, idx(r[2])?])
                 })
-            };
-            Ok([idx(r[0])?, idx(r[1])?, idx(r[2])?])
-        })
-        .collect()
+                .collect()
+        }
+        _ => Err(invalid(format!(
+            "triangles must be integer vertex indices, not dtype {}",
+            dtype.str()?
+        ))),
+    }
 }
 
 fn on_arg(on: &str) -> PyResult<bool> {
@@ -770,13 +1273,15 @@ fn on_arg(on: &str) -> PyResult<bool> {
     }
 }
 
-fn append(table: Table, more: &Table) -> PyResult<Table> {
+fn append_core(table: Table, more: &Table) -> wireframes_core::Result<Table> {
     more.names()
         .iter()
         .zip(more.columns())
-        .try_fold(table, |t, (n, c)| {
-            t.with_column(n, c.clone()).map_err(to_py)
-        })
+        .try_fold(table, |t, (n, c)| t.with_column(n, c.clone()))
+}
+
+fn append(table: Table, more: &Table) -> PyResult<Table> {
+    append_core(table, more).map_err(to_py)
 }
 
 fn combined_names(first: &Table, second: &Table) -> Vec<String> {
@@ -789,7 +1294,7 @@ fn combined_names(first: &Table, second: &Table) -> Vec<String> {
 }
 
 fn lookup_two<'py>(
-    py: Python<'py>,
+    owner: &Bound<'py, PyAny>,
     name: &str,
     first: (&Table, &str, &str),
     second: (&Table, &str, &str),
@@ -799,28 +1304,40 @@ fn lookup_two<'py>(
             "{name:?} is both a {} and a {} column; use {} or {}",
             first.1, second.1, first.2, second.2
         ))),
-        (Some(c), None) | (None, Some(c)) => frozen(column_py(py, c)?),
+        (Some(c), None) | (None, Some(c)) => column_py(owner, c),
         (None, None) => Err(missing(name, &combined_names(first.0, second.0))),
     }
 }
 
-fn triple_table<T: Copy, U>(
+fn triple_table_core<T: Copy, U>(
     rows: &[[T; 3]],
     names: [&'static str; 3],
     map: fn(T) -> U,
     col: fn(Vec<U>) -> Column,
-) -> PyResult<Table> {
-    build_table(
-        rows.len(),
-        names
-            .into_iter()
-            .enumerate()
-            .map(|(k, name)| (name, col(rows.iter().map(|r| map(r[k])).collect()))),
+) -> wireframes_core::Result<Table> {
+    let n = rows.len();
+    let (mut c0, mut c1, mut c2) = (
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+        Vec::with_capacity(n),
+    );
+    for r in rows {
+        c0.push(map(r[0]));
+        c1.push(map(r[1]));
+        c2.push(map(r[2]));
+    }
+    build_table_core(
+        n,
+        [
+            (names[0], col(c0)),
+            (names[1], col(c1)),
+            (names[2], col(c2)),
+        ],
     )
 }
 
-fn coord_table(points: &[[f64; 3]]) -> PyResult<Table> {
-    triple_table(points, ["x", "y", "z"], |x| x, Column::f64)
+fn coord_table_core(points: &[[f64; 3]]) -> wireframes_core::Result<Table> {
+    triple_table_core(points, ["x", "y", "z"], |x| x, Column::f64)
 }
 
 spatial_common!(
@@ -845,8 +1362,12 @@ py_getters!(PyMesh;
 py_getters!(PyMesh; <'py>;
     /// ``(m, 3)`` vertex indices of each triangle.
     triangles -> Bound<'py, PyArray2<i64>> : |self, py| {
-        let rows: Vec<[i64; 3]> = self.inner.triangles().iter().map(|t| t.map(i64::from)).collect();
-        frozen_array(array_n(py, &rows))
+        let tris = self.inner.triangles();
+        frozen_array(array_n_from_iter(
+            py,
+            tris.len(),
+            tris.iter().map(|t| [i64::from(t[0]), i64::from(t[1]), i64::from(t[2])]),
+        ))
     };
 );
 with_col_method!(
@@ -876,6 +1397,7 @@ impl PyMesh {
     #[new]
     #[pyo3(signature = (vertices, triangles, *, vertex_attributes=None, face_attributes=None, crs=None, length_unit=None))]
     fn new(
+        py: Python,
         vertices: &Bound<PyAny>,
         triangles: &Bound<PyAny>,
         vertex_attributes: Option<&Bound<PyAny>>,
@@ -889,24 +1411,21 @@ impl PyMesh {
         );
         let vt = table_arg(vertex_attributes, v.len(), "vertex_attributes")?;
         let ft = table_arg(face_attributes, t.len(), "face_attributes")?;
-        Ok(Mesh::new(v, t)
-            .and_then(|m| m.with_attributes(vt, ft))
-            .map_err(to_py)?
-            .with_crs(crs)
-            .with_length_unit(length_unit)
-            .into())
+        detach_into!(
+            py,
+            Mesh::new(v, t)
+                .and_then(|m| m.with_attributes(vt, ft))
+                .map(|m| m.with_crs(crs).with_length_unit(length_unit))
+        )
     }
 
-    fn __getitem__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    fn __getitem__<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        let inner = &this.get().inner;
         lookup_two(
-            py,
+            this.as_any(),
             name,
-            (
-                self.inner.vertex_attributes(),
-                "vertex",
-                "vertex_attributes",
-            ),
-            (self.inner.face_attributes(), "face", "face_attributes"),
+            (inner.vertex_attributes(), "vertex", "vertex_attributes"),
+            (inner.face_attributes(), "face", "face_attributes"),
         )
     }
 
@@ -964,9 +1483,9 @@ impl PyMesh {
     /// >>> m = wf.datasets.box([0, 0, 0], [2, 2, 2])
     /// >>> m.with_vertices(m.coords * 2).volume
     /// 64.0
-    fn with_vertices(&self, vertices: &Bound<PyAny>) -> PyResult<PyMesh> {
+    fn with_vertices(&self, py: Python, vertices: &Bound<PyAny>) -> PyResult<PyMesh> {
         let v = rows3(vertices, "vertices", false)?;
-        self.with(|m| m.with_vertices(v))
+        detach_into!(py, self.inner.clone().with_vertices(v))
     }
 
     /// Vertices (``x``, ``y``, ``z`` and the vertex columns) or faces (``v0``,
@@ -983,17 +1502,20 @@ impl PyMesh {
     /// >>> m.to_table().column_names, m.to_table(on="faces").num_rows
     /// (['x', 'y', 'z'], 12)
     #[pyo3(signature = (*, on="vertices"))]
-    fn to_table(&self, on: &str) -> PyResult<PyTable> {
+    fn to_table(&self, py: Python, on: &str) -> PyResult<PyTable> {
+        let on_verts = on_arg(on)?;
         let m = &self.inner;
-        let (base, attrs) = if on_arg(on)? {
-            (coord_table(m.vertices())?, m.vertex_attributes())
-        } else {
-            (
-                triple_table(m.triangles(), ["v0", "v1", "v2"], i64::from, Column::i64)?,
-                m.face_attributes(),
-            )
-        };
-        Ok(append(base, attrs)?.into())
+        detach_into!(py, {
+            let (base, attrs) = if on_verts {
+                (coord_table_core(m.vertices())?, m.vertex_attributes())
+            } else {
+                (
+                    triple_table_core(m.triangles(), ["v0", "v1", "v2"], i64::from, Column::i64)?,
+                    m.face_attributes(),
+                )
+            };
+            append_core(base, attrs)
+        })
     }
 }
 
@@ -1059,12 +1581,6 @@ py_getters!(PyPolylines;
     column_names -> Vec<String> : |self| combined_names(self.inner.attributes(), self.inner.vertex_attributes());
 );
 py_getters!(PyPolylines; <'py>;
-    /// Whether each part is a ring.
-    closed -> Bound<'py, PyArray1<bool>> : |self, py| frozen_array(PyArray1::from_slice(py, self.inner.closed()));
-    /// ``(k, 3)`` vertices of each part.
-    parts -> Vec<Bound<'py, PyArray2<f64>>> : |self, py| {
-        (0..self.inner.n_parts()).map(|p| frozen_array(array_n(py, self.inner.part(p)))).collect()
-    };
     /// Feature index of each part.
     feature -> Bound<'py, PyArray1<i64>> : |self, py| {
         let out: Vec<i64> = (0..self.inner.len())
@@ -1073,6 +1589,24 @@ py_getters!(PyPolylines; <'py>;
         frozen_array(array1(py, out))
     };
 );
+#[pymethods]
+impl PyPolylines {
+    /// Whether each part is a ring.
+    #[getter]
+    fn closed<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray1<bool>>> {
+        view1(this.get().inner.closed(), this.as_any())
+    }
+
+    /// ``(k, 3)`` vertices of each part.
+    #[getter]
+    fn parts<'py>(this: Bound<'py, Self>) -> PyResult<Vec<Bound<'py, PyArray2<f64>>>> {
+        let lines = &this.get().inner;
+        let owner = this.as_any();
+        (0..lines.n_parts())
+            .map(|p| view_rows::<f64, 3>(lines.part(p), owner))
+            .collect()
+    }
+}
 with_col_method!(
     PyPolylines,
     with_column,
@@ -1134,17 +1668,44 @@ impl PyPolylines {
             .into())
     }
 
-    /// The feature or vertex column `name`, as on Mesh and PointSet.
-    fn __getitem__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-        lookup_two(
+    /// Build polylines directly from contiguous vertex and offset buffers.
+    #[staticmethod]
+    #[pyo3(signature = (coords, part_offsets, feature_offsets, closed, *, attributes=None, vertex_attributes=None, crs=None, length_unit=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn _from_buffers(
+        py: Python,
+        coords: &Bound<PyAny>,
+        part_offsets: &Bound<PyAny>,
+        feature_offsets: &Bound<PyAny>,
+        closed: &Bound<PyAny>,
+        attributes: Option<&Bound<PyAny>>,
+        vertex_attributes: Option<&Bound<PyAny>>,
+        crs: Option<String>,
+        length_unit: Option<String>,
+    ) -> PyResult<PyPolylines> {
+        let verts = rows3(coords, "coords", false)?;
+        let parts = u32s(part_offsets, "part_offsets")?;
+        let features = u32s(feature_offsets, "feature_offsets")?;
+        let closed = bools(closed, "closed")?;
+        let n_features = features.len().saturating_sub(1);
+        let at = table_arg(attributes, n_features, "attributes")?;
+        let vt = table_arg(vertex_attributes, verts.len(), "vertex_attributes")?;
+        detach_into!(
             py,
+            Polylines::new(verts, parts, features, closed, at)
+                .and_then(|p| p.with_vertex_attributes(vt))
+                .map(|p| p.with_crs(crs).with_length_unit(length_unit))
+        )
+    }
+
+    /// The feature or vertex column `name`, as on Mesh and PointSet.
+    fn __getitem__<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        let inner = &this.get().inner;
+        lookup_two(
+            this.as_any(),
             name,
-            (self.inner.attributes(), "feature", "attributes"),
-            (
-                self.inner.vertex_attributes(),
-                "vertex",
-                "vertex_attributes",
-            ),
+            (inner.attributes(), "feature", "attributes"),
+            (inner.vertex_attributes(), "vertex", "vertex_attributes"),
         )
     }
 
@@ -1166,7 +1727,7 @@ impl PyPolylines {
     /// >>> ring.length().tolist()
     /// [14.0]
     fn length<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        array1(py, self.inner.length())
+        array1(py, py.detach(|| self.inner.length()))
     }
 
     /// Plan area of each feature, even-odd over its rings.
@@ -1177,7 +1738,7 @@ impl PyPolylines {
     /// >>> ring.area().tolist()
     /// [12.0]
     fn area<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
-        array1(py, self.inner.area())
+        array1(py, py.detach(|| self.inner.area()))
     }
 
     /// Whether each point lies inside, in plan.
@@ -1292,44 +1853,46 @@ impl PyPolylines {
     /// >>> ring = wf.Polylines([[[0, 0, 0], [4, 0, 0], [4, 3, 0], [0, 3, 0]]], closed=[True])
     /// >>> ring.to_table().num_rows
     /// 4
-    fn to_table(&self) -> PyResult<PyTable> {
+    fn to_table(&self, py: Python) -> PyResult<PyTable> {
         let p = &self.inner;
-        let n = p.n_vertices();
-        let (mut feature, mut part, mut vertex, mut closed, mut rows) = (
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-            Vec::with_capacity(n),
-        );
-        for f in 0..p.len() {
-            for q in p.feature_parts(f) {
-                for (k, _) in p.part_range(q).enumerate() {
-                    feature.push(f as i64);
-                    part.push(q as i64);
-                    vertex.push(k as i64);
-                    closed.push(p.closed()[q]);
-                    rows.push(f as u32);
+        detach_into!(py, {
+            let n = p.n_vertices();
+            let (mut feature, mut part, mut vertex, mut closed, mut rows) = (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            );
+            for f in 0..p.len() {
+                for q in p.feature_parts(f) {
+                    for (k, _) in p.part_range(q).enumerate() {
+                        feature.push(f as i64);
+                        part.push(q as i64);
+                        vertex.push(k as i64);
+                        closed.push(p.closed()[q]);
+                        rows.push(f as u32);
+                    }
                 }
             }
-        }
-        let mut t = build_table(
-            n,
-            [
-                ("feature", Column::i64(feature)),
-                ("part", Column::i64(part)),
-                ("vertex", Column::i64(vertex)),
-            ],
-        )?;
-        let (coords, closed_t, feat) = (
-            coord_table(p.vertices())?,
-            build_table(n, [("closed", Column::bool(closed))])?,
-            p.attributes().take(&rows),
-        );
-        for extra in [&coords, &closed_t, p.vertex_attributes(), &feat] {
-            t = append(t, extra)?;
-        }
-        Ok(t.into())
+            let mut t = build_table_core(
+                n,
+                [
+                    ("feature", Column::i64(feature)),
+                    ("part", Column::i64(part)),
+                    ("vertex", Column::i64(vertex)),
+                ],
+            )?;
+            let (coords, closed_t, feat) = (
+                coord_table_core(p.vertices())?,
+                build_table_core(n, [("closed", Column::bool(closed))])?,
+                p.attributes().take(&rows),
+            );
+            for extra in [&coords, &closed_t, p.vertex_attributes(), &feat] {
+                t = append_core(t, extra)?;
+            }
+            Ok(t)
+        })
     }
 }
 
@@ -1387,6 +1950,7 @@ impl PyPointSet {
     #[new]
     #[pyo3(signature = (coords, attributes=None, *, crs=None, length_unit=None))]
     fn new(
+        py: Python,
         coords: &Bound<PyAny>,
         attributes: Option<&Bound<PyAny>>,
         crs: Option<String>,
@@ -1394,16 +1958,16 @@ impl PyPointSet {
     ) -> PyResult<PyPointSet> {
         let c = rows3(coords, "coords", false)?;
         let at = table_arg(attributes, c.len(), "attributes")?;
-        Ok(PointSet::new(c)
-            .and_then(|p| p.with_attributes(at))
-            .map_err(to_py)?
-            .with_crs(crs)
-            .with_length_unit(length_unit)
-            .into())
+        detach_into!(
+            py,
+            PointSet::new(c)
+                .and_then(|p| p.with_attributes(at))
+                .map(|p| p.with_crs(crs).with_length_unit(length_unit))
+        )
     }
 
-    fn __getitem__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-        column_from(py, self.inner.attributes(), name)
+    fn __getitem__<'py>(this: Bound<'py, Self>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        column_from(this.as_any(), this.get().inner.attributes(), name)
     }
 
     fn __repr__(&self) -> String {
@@ -1421,8 +1985,12 @@ impl PyPointSet {
     /// >>> p = wf.PointSet([[0, 0, 0], [1, 1, 1]], {"au": [1.5, 2.0]})
     /// >>> p.to_table().column_names
     /// ['x', 'y', 'z', 'au']
-    fn to_table(&self) -> PyResult<PyTable> {
-        Ok(append(coord_table(self.inner.coords())?, self.inner.attributes())?.into())
+    fn to_table(&self, py: Python) -> PyResult<PyTable> {
+        let p = &self.inner;
+        detach_into!(
+            py,
+            append_core(coord_table_core(p.coords())?, p.attributes())
+        )
     }
 }
 
@@ -1441,19 +2009,33 @@ py_getters!(PyUnstructuredGrid;
     /// Number of cells.
     n_cells -> usize : |self| self.inner.n_cells();
 );
-py_getters!(PyUnstructuredGrid; <'py>;
-    /// ``(n, 3)`` point coordinates.
-    points -> Bound<'py, PyArray2<f64>> : |self, py| frozen_array(array_n(py, &self.inner.points));
-    /// VTK cell type id of each cell.
-    cell_types -> Bound<'py, PyArray1<u8>> : |self, py| frozen_array(PyArray1::from_slice(py, &self.inner.cell_types));
-    /// ``n_cells + 1`` offsets into ``connectivity``.
-    offsets -> Bound<'py, PyArray1<i64>> : |self, py| frozen_array(PyArray1::from_slice(py, &self.inner.offsets));
-    /// Point ids of every cell, cell after cell.
-    connectivity -> Bound<'py, PyArray1<i64>> : |self, py| frozen_array(PyArray1::from_slice(py, &self.inner.connectivity));
-);
 
 #[pymethods]
 impl PyUnstructuredGrid {
+    /// ``(n, 3)`` point coordinates.
+    #[getter]
+    fn points<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        view_rows::<f64, 3>(&this.get().inner.points, this.as_any())
+    }
+
+    /// VTK cell type id of each cell.
+    #[getter]
+    fn cell_types<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray1<u8>>> {
+        view1(&this.get().inner.cell_types, this.as_any())
+    }
+
+    /// ``n_cells + 1`` offsets into ``connectivity``.
+    #[getter]
+    fn offsets<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        view1(&this.get().inner.offsets, this.as_any())
+    }
+
+    /// Point ids of every cell, cell after cell.
+    #[getter]
+    fn connectivity<'py>(this: Bound<'py, Self>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        view1(&this.get().inner.connectivity, this.as_any())
+    }
+
     /// Triangles of the surface cells (VTK types 5 to 9), with every point and
     /// the cell data of each triangle's cell.
     ///
@@ -1466,8 +2048,8 @@ impl PyUnstructuredGrid {
     /// >>> grid = wf.read(folder / "cells.vtk").grid
     /// >>> grid.n_cells, grid.surface().n_faces
     /// (2, 1)
-    fn surface(&self) -> PyResult<PyMesh> {
-        Ok(self.inner.surface().map_err(to_py)?.into())
+    fn surface(&self, py: Python) -> PyResult<PyMesh> {
+        detach_into!(py, self.inner.surface())
     }
 
     fn __repr__(&self) -> String {
@@ -1498,14 +2080,14 @@ impl PyUnstructuredGrid {
 /// >>> wf.concat([a, b]).n_faces
 /// 24
 #[pyfunction]
-pub(crate) fn concat(meshes: &Bound<PyAny>) -> PyResult<PyMesh> {
+pub(crate) fn concat(py: Python, meshes: &Bound<PyAny>) -> PyResult<PyMesh> {
     let items: Vec<Bound<PyAny>> = meshes.try_iter()?.collect::<PyResult<_>>()?;
     let refs: Vec<&Bound<PyMesh>> = items
         .iter()
         .map(|m| m.cast::<PyMesh>())
         .collect::<Result<_, _>>()?;
     let inner: Vec<&Mesh> = refs.iter().map(|m| &m.get().inner).collect();
-    Ok(Mesh::concat(&inner).map_err(to_py)?.into())
+    detach_into!(py, Mesh::concat(&inner))
 }
 
 pub(crate) fn register(m: &Bound<PyModule>) -> PyResult<()> {

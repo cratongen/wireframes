@@ -5,7 +5,8 @@ use wireframes_core::Column;
 use wireframes_ops::{HoleFill, RepairAction, RepairOptions, RepairReport, ThicknessMode};
 
 use crate::containers::{
-    PyMesh, PyTable, array_n, array1, build_table, floats, impl_from, plan_arg, py_getters, vec3,
+    PyMesh, PyTable, array_n, array_n_from_iter, array1, build_table, detach_into, floats,
+    impl_from, plan_arg, py_getters, vec3,
 };
 use crate::errors::{invalid, to_py};
 use crate::query::finite_points;
@@ -157,9 +158,9 @@ fn hole_fill(name: Option<&str>) -> PyResult<Option<HoleFill>> {
     }
 }
 
-py_getters!(PyMesh;
+py_getters!(PyMesh; <'py>;
     /// Total triangle area.
-    area -> f64 : |self| wireframes_ops::area(&self.inner);
+    area -> f64 : |self, py| py.detach(|| wireframes_ops::area(&self.inner));
     /// Signed enclosed volume, positive for an outward solid.
     ///
     /// Self-intersections are not checked: shells that overlap count the
@@ -169,26 +170,33 @@ py_getters!(PyMesh;
     /// ------
     /// InvalidMesh
     ///     When the mesh is not closed and consistently wound.
-    volume -> PyResult<f64> : |self| wireframes_ops::volume(&self.inner).map_err(to_py);
-);
-py_getters!(PyMesh; <'py>;
+    volume -> PyResult<f64> : |self, py| py.detach(|| wireframes_ops::volume(&self.inner)).map_err(to_py);
     /// Volume centroid, under the same rule as ``volume``.
     centroid -> PyResult<Bound<'py, PyArray1<f64>>> : |self, py| {
-        Ok(array1(py, wireframes_ops::centroid(&self.inner).map_err(to_py)?.to_vec()))
+        let c = py.detach(|| wireframes_ops::centroid(&self.inner)).map_err(to_py)?;
+        Ok(array1(py, c.to_vec()))
     };
     /// Area of each triangle.
-    face_areas -> Bound<'py, PyArray1<f64>> : |self, py| array1(py, wireframes_ops::face_areas(&self.inner));
+    face_areas -> Bound<'py, PyArray1<f64>> : |self, py| {
+        array1(py, py.detach(|| wireframes_ops::face_areas(&self.inner)))
+    };
     /// ``(m, 3)`` unit normal of each triangle, zero for degenerate ones.
-    face_normals -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::face_normals(&self.inner));
+    face_normals -> Bound<'py, PyArray2<f64>> : |self, py| {
+        array_n(py, &py.detach(|| wireframes_ops::face_normals(&self.inner)))
+    };
     /// ``(m, 3)`` centroid of each triangle.
-    face_centroids -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::face_centroids(&self.inner));
+    face_centroids -> Bound<'py, PyArray2<f64>> : |self, py| {
+        array_n(py, &py.detach(|| wireframes_ops::face_centroids(&self.inner)))
+    };
     /// ``(n, 3)`` angle-weighted unit normal of each vertex, zero for isolated ones.
-    vertex_normals -> Bound<'py, PyArray2<f64>> : |self, py| array_n(py, &wireframes_ops::vertex_normals(&self.inner));
+    vertex_normals -> Bound<'py, PyArray2<f64>> : |self, py| {
+        array_n(py, &py.detach(|| wireframes_ops::vertex_normals(&self.inner)))
+    };
     /// ``(m, 2)`` dip (0 to 90 degrees) and dip direction (0 to 360 degrees
     /// clockwise from +y) of each triangle; NaN dip direction when horizontal.
     dip -> Bound<'py, PyArray2<f64>> : |self, py| {
-        let d: Vec<[f64; 2]> = wireframes_ops::dip(&self.inner).into_iter().map(|(a, b)| [a, b]).collect();
-        array_n(py, &d)
+        let d = py.detach(|| wireframes_ops::dip(&self.inner));
+        array_n_from_iter(py, d.len(), d.into_iter().map(|(a, b)| [a, b]))
     };
 );
 
@@ -207,11 +215,9 @@ impl PyMesh {
     /// >>> m = wf.datasets.box([0, 0, 0], [2, 2, 2])
     /// >>> m.transform(np.diag([2.0, 2.0, 2.0, 1.0])).volume
     /// 64.0
-    fn transform(&self, matrix: &Bound<PyAny>) -> PyResult<PyMesh> {
+    fn transform(&self, py: Python, matrix: &Bound<PyAny>) -> PyResult<PyMesh> {
         let m = crate::containers::matrix::<4>(matrix, "matrix")?;
-        Ok(wireframes_ops::transform(&self.inner, m)
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_ops::transform(&self.inner, m))
     }
 
     /// A copy moved by `offset`.
@@ -226,11 +232,9 @@ impl PyMesh {
     /// >>> m = wf.datasets.box([0, 0, 0], [2, 2, 2])
     /// >>> m.translate([100, 0, 0]).bounds
     /// ([100.0, 0.0, 0.0], [102.0, 2.0, 2.0])
-    fn translate(&self, offset: &Bound<PyAny>) -> PyResult<PyMesh> {
+    fn translate(&self, py: Python, offset: &Bound<PyAny>) -> PyResult<PyMesh> {
         let d = vec3(offset, "offset")?;
-        Ok(wireframes_ops::translate(&self.inner, d)
-            .map_err(to_py)?
-            .into())
+        detach_into!(py, wireframes_ops::translate(&self.inner, d))
     }
 
     /// A copy with every triangle wound the other way.
@@ -240,8 +244,8 @@ impl PyMesh {
     /// >>> m = wf.datasets.box([0, 0, 0], [2, 2, 2])
     /// >>> m.flip().validate().summary["inward_shells"]
     /// 1
-    fn flip(&self) -> PyMesh {
-        wireframes_ops::flip(&self.inner).into()
+    fn flip(&self, py: Python) -> PyMesh {
+        py.detach(|| wireframes_ops::flip(&self.inner)).into()
     }
 
     /// A copy with coordinates rescaled to `unit`.
@@ -262,10 +266,8 @@ impl PyMesh {
     /// >>> cm = m.to_length_unit("cm")
     /// >>> cm.length_unit, cm.bounds[1]
     /// ('cm', [100.0, 100.0, 100.0])
-    fn to_length_unit(&self, unit: &str) -> PyResult<PyMesh> {
-        Ok(wireframes_ops::to_length_unit(&self.inner, unit)
-            .map_err(to_py)?
-            .into())
+    fn to_length_unit(&self, py: Python, unit: &str) -> PyResult<PyMesh> {
+        detach_into!(py, wireframes_ops::to_length_unit(&self.inner, unit))
     }
 
     /// A repaired copy and the report of every change made.
@@ -350,12 +352,11 @@ impl PyMesh {
     /// >>> a, b = wf.datasets.box([0, 0, 0], [2, 2, 2]), wf.datasets.box([5, 0, 0], [6, 1, 1])
     /// >>> [c.volume for c in wf.concat([a, b]).components()]
     /// [8.0, 1.0]
-    fn components(&self) -> PyResult<Vec<PyMesh>> {
-        Ok(wireframes_ops::components(&self.inner)
-            .map_err(to_py)?
-            .into_iter()
-            .map(PyMesh::from)
-            .collect())
+    fn components(&self, py: Python) -> PyResult<Vec<PyMesh>> {
+        let parts = py
+            .detach(|| wireframes_ops::components(&self.inner))
+            .map_err(to_py)?;
+        Ok(parts.into_iter().map(PyMesh::from).collect())
     }
 
     /// Edge-connected component of each triangle, numbered by first face.
@@ -366,13 +367,13 @@ impl PyMesh {
     /// >>> np.bincount(wf.concat([a, b]).component_labels()).tolist()
     /// [12, 12]
     fn component_labels<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
-        array1(
-            py,
+        let labels = py.detach(|| {
             wireframes_ops::component_labels(&self.inner)
                 .into_iter()
                 .map(i64::from)
-                .collect(),
-        )
+                .collect()
+        });
+        array1(py, labels)
     }
 
     /// Solid volume between consecutive elevations, by exact clamped-column

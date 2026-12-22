@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from itertools import pairwise
 from os import PathLike
 from typing import Any, NamedTuple
 
@@ -279,31 +278,54 @@ def _from_table(
     """
     if not isinstance(table, Table):
         table = Table(dict(table))
-    ids = table[feature]
-    xs, ys = table[x].astype(float), table[y].astype(float)
-    zs = table[z].astype(float) if z is not None else np.zeros(len(xs))
-    parts_of = table[part] if part is not None else np.zeros(len(xs), dtype=np.int64)
-    coords = np.column_stack([xs, ys, zs])
-    breaks, features, first_rows = [0], [], []
-    for i in range(len(xs)):
-        new_f = i == 0 or ids[i] != ids[i - 1]
-        if new_f or parts_of[i] != parts_of[i - 1]:
-            if i > 0:
-                breaks.append(i)
-            if new_f:
-                first_rows.append(i)
-            features.append(len(first_rows) - 1)
-    breaks.append(len(xs))
-    pieces = [coords[a:b] for a, b in pairwise(breaks)] if len(xs) else []
-    first_mask = np.zeros(len(xs), dtype=bool)
-    first_mask[first_rows] = True
+    n = table.num_rows
+    coords = np.empty((n, 3), dtype=np.float64)
+    coords[:, 0] = table[x]
+    coords[:, 1] = table[y]
+    coords[:, 2] = table[z] if z is not None else 0.0
+    if n == 0:
+        part_offsets = np.zeros(1, dtype=np.uint32)
+        feature_offsets = np.zeros(1, dtype=np.uint32)
+        closed_arr = np.zeros(0, dtype=bool)
+        first_mask = np.zeros(0, dtype=bool)
+    else:
+        ids = table[feature]
+        new_f_tail = ids[1:] != ids[:-1]
+        first_mask = np.empty(n, dtype=bool)
+        first_mask[0] = True
+        first_mask[1:] = new_f_tail
+        if part is not None:
+            parts_of = table[part]
+            new_p_tail = new_f_tail | (parts_of[1:] != parts_of[:-1])
+            p_breaks = np.flatnonzero(new_p_tail) + 1
+            n_parts = len(p_breaks) + 1
+            part_offsets = np.empty(n_parts + 1, dtype=np.uint32)
+            part_offsets[0] = 0
+            part_offsets[1:-1] = p_breaks
+            part_offsets[-1] = n
+            f_breaks = np.flatnonzero(new_f_tail[p_breaks - 1]) + 1
+            n_features = len(f_breaks) + 1
+            feature_offsets = np.empty(n_features + 1, dtype=np.uint32)
+            feature_offsets[0] = 0
+            feature_offsets[1:-1] = f_breaks
+            feature_offsets[-1] = n_parts
+        else:
+            p_breaks = np.flatnonzero(new_f_tail) + 1
+            n_parts = len(p_breaks) + 1
+            part_offsets = np.empty(n_parts + 1, dtype=np.uint32)
+            part_offsets[0] = 0
+            part_offsets[1:-1] = p_breaks
+            part_offsets[-1] = n
+            feature_offsets = np.arange(n_parts + 1, dtype=np.uint32)
+        closed_arr = np.full(n_parts, bool(closed), dtype=bool)
     skip = {feature, x, y, z, part}
-    return Polylines(
-        pieces,
-        closed=closed,
-        features=features,
+    return Polylines._from_buffers(
+        coords,
+        part_offsets,
+        feature_offsets,
+        closed_arr,
         attributes=table.filter(first_mask)._select([feature]),
-        vertex_attributes=table._select([n for n in table.column_names if n not in skip]),
+        vertex_attributes=table._select([col for col in table.column_names if col not in skip]),
         crs=crs,
         length_unit=length_unit,
     )
