@@ -4,7 +4,7 @@ All notable changes to wireframes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.0a2] - 2026-12-22
 
 ### Added
 
@@ -14,6 +14,35 @@ All notable changes to wireframes are listed here. The format follows
   numeric columns travel as node and element data. Medit references become the
   vertex and face columns `ref`. Both readers keep triangles and quadrangles and
   count other elements in `warnings`.
+- `__minetypes__` protocol production and consumption for zero-dependency
+  exchange of meshes, strings, points, grids, block models, and drillholes with
+  `boitata`.
+- Portable agent plugin (`packaging/plugin`) for Claude Code, Codex/ChatGPT, and
+  Antigravity.
+- PyPI project URLs (`Homepage`, `Repository`, `Documentation`) in
+  `pyproject.toml`.
+
+### Changed
+
+- Kernel performance across `core`, `query`, `boolean`, `io`, `ops`, `build`,
+  and `py`: SAH BVH4 with AVX2+FMA, small-buffer expansions, parallel CSR
+  validation, packed BVH4 queries, exact fast-sign signed distance, column-sweep
+  block fractions, interval filters, AVX2 slicing/STL/VTK/transforms/Neumaier
+  sums, zero-copy frozen NumPy views, GIL release, and batch drillhole tracing.
+
+### Fixed
+
+- Hardened the drillhole vertex-grazing oracle in
+  `test_acceptance_underground_deep.py` to prefer clean interior crossings when
+  a shallow-angle grazing chord's midpoint rounds within a few ulps of the
+  surface at UTM coordinates.
+- Removed `aarch64` unused-import and unused-variable warnings in
+  `crates/boolean/src/round.rs` and `crates/boolean/src/slice.rs`.
+- Set `OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1` in the Linux `RLIMIT_AS`
+  subprocess test so OpenBLAS thread pools do not exhaust the 2 GiB address
+  space cap.
+- Set `PYTHONUTF8=1` in `.github/workflows/release.yml` and explicit
+  `encoding="utf-8"` / `Path.resolve()` in tests for Windows compatibility.
 
 ## [0.1.0a1] - 2026-11-21
 

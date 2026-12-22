@@ -3,7 +3,7 @@
 `wireframes` reads, writes, plots, measures and combines 3D solids, surfaces and strings for mining, geology and
 petroleum. A Rust core does the geometry with exact predicates; you call it from Python as `import wireframes as wf`.
 
-The pre-release `0.1.0a1` is on PyPI. pip installs a pre-release only when you ask for one:
+The pre-release `0.1.0a2` is on PyPI. pip installs a pre-release only when you ask for one:
 
 ```sh
 pip install --pre wireframes           # numpy is the only required dependency
