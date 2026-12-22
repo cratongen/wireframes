@@ -1,13 +1,71 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use rayon::prelude::*;
 use wireframes_core::exact::shell_volume_sign;
-use wireframes_core::predicates::{Sign, collinear3};
+use wireframes_core::predicates::{Sign, collinear3, coords_in_robust_range};
 use wireframes_core::topology::{Shells, UnionFind, shell_depths};
 use wireframes_core::validate::{degenerate_mask, earliest_within, for_each_pair_within};
 use wireframes_core::{
-    Aabb, EdgeMap, Mesh, MeshProblemKind, MeshSummary, Result, tolerance, validate, vec3,
+    EdgeMap, Mesh, MeshProblemKind, MeshSummary, Result, tolerance, validate, vec3,
 };
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517cc1b727220a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
+
+const NONDEGEN_FACTOR: f64 = 1e-24;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HoleFill {
@@ -236,34 +294,48 @@ fn fill(v: &[[f64; 3]], p: &[u32], how: HoleFill) -> Vec<[u32; 3]> {
     if how == HoleFill::Fan || n > 256 {
         return (1..n - 1).map(|i| [p[0], p[i], p[i + 1]]).collect();
     }
-    let o = Aabb::from_points(&p.iter().map(|&i| v[i as usize]).collect::<Vec<_>>()).min;
+    let mut o = v[p[0] as usize];
+    for &idx in &p[1..] {
+        let pt = v[idx as usize];
+        o[0] = o[0].min(pt[0]);
+        o[1] = o[1].min(pt[1]);
+        o[2] = o[2].min(pt[2]);
+    }
     let local: Vec<[f64; 3]> = p.iter().map(|&i| vec3::sub(v[i as usize], o)).collect();
-    let cost = |i: usize, m: usize, j: usize| {
-        let degenerate = collinear3(local[i], local[m], local[j]) as usize;
-        (
-            degenerate,
-            vec3::norm(vec3::face_normal([local[i], local[m], local[j]])),
-        )
-    };
+    let robust_all = coords_in_robust_range(&local);
     let mut w = vec![(0usize, 0.0f64); n * n];
     let mut choice = vec![0usize; n * n];
     for len in 2..n {
         for i in 0..n - len {
             let j = i + len;
+            let li = local[i];
+            let lj = local[j];
+            let e2 = vec3::sub(lj, li);
+            let n2_e2 = vec3::norm2(e2);
+            let row_i = i * n;
             let mut best: Option<((usize, f64), usize)> = None;
             for m in i + 1..j {
-                let (a, b, c) = (w[i * n + m], w[m * n + j], cost(i, m, j));
-                let total = (a.0 + b.0 + c.0, a.1 + b.1 + c.1);
+                let lm = local[m];
+                let e1 = vec3::sub(lm, li);
+                let cr = vec3::cross(e1, e2);
+                let len2 = vec3::dot(cr, cr);
+                let degenerate = if robust_all && len2 > NONDEGEN_FACTOR * vec3::norm2(e1) * n2_e2 {
+                    0usize
+                } else {
+                    collinear3(li, lm, lj) as usize
+                };
+                let (a, b) = (w[row_i + m], w[m * n + j]);
+                let total = (a.0 + b.0 + degenerate, a.1 + b.1 + len2.sqrt());
                 if best.is_none_or(|(b, _)| total < b) {
                     best = Some((total, m));
                 }
             }
             let (total, m) = best.expect("len >= 2");
-            w[i * n + j] = total;
-            choice[i * n + j] = m;
+            w[row_i + j] = total;
+            choice[row_i + j] = m;
         }
     }
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(n - 2);
     let mut stack = vec![(0, n - 1)];
     while let Some((i, j)) = stack.pop() {
         if j - i < 2 {
@@ -277,8 +349,15 @@ fn fill(v: &[[f64; 3]], p: &[u32], how: HoleFill) -> Vec<[u32; 3]> {
     out
 }
 
+const MULTI: u32 = u32::MAX - 2;
 const OPEN: u32 = u32::MAX - 1;
 const UNUSED: u32 = u32::MAX;
+
+struct ShellBucketResult {
+    bucket: Vec<u32>,
+    welded_flip: Option<Vec<bool>>,
+    welded_loops: Option<Vec<(Vec<u32>, bool)>>,
+}
 
 /// Per face, the closed shell of `welded` it lies in when `split`, so each
 /// closed shell keeps its own vertices where it touches another; `OPEN` for
@@ -289,21 +368,29 @@ fn shell_buckets(
     degenerate: &[bool],
     split: bool,
     orient_faces: bool,
-) -> Vec<u32> {
+) -> ShellBucketResult {
     let nf = welded.n_faces();
     if !split {
-        return vec![OPEN; nf];
+        return ShellBucketResult {
+            bucket: vec![OPEN; nf],
+            welded_flip: None,
+            welded_loops: None,
+        };
     }
     let skip: Vec<bool> = (0..nf).map(|f| !keep[f] || degenerate[f]).collect();
     let edges = EdgeMap::new(welded, Some(&skip));
     let oriented;
+    let mut welded_flip = None;
     let (m, edges) = if orient_faces {
         let flip = orient_with(welded, &skip, &edges);
-        if flip.iter().any(|&f| f) {
+        let any_flip = flip.iter().any(|&f| f);
+        welded_flip = Some(flip);
+        if any_flip {
+            let flip_ref = welded_flip.as_ref().expect("set above");
             let tris = welded
                 .triangles()
                 .iter()
-                .zip(&flip)
+                .zip(flip_ref)
                 .map(|(&t, &f)| if f { [t[0], t[2], t[1]] } else { t })
                 .collect();
             oriented =
@@ -318,12 +405,18 @@ fn shell_buckets(
     };
     let shells = Shells::new(m, &edges);
     let closed = shells.closed_oriented(m, &edges);
-    (0..nf)
+    let welded_loops = Some(edges.boundary_loops(m));
+    let bucket = (0..nf)
         .map(|f| match shells.of[f] {
             s if s != u32::MAX && closed[s as usize] => s,
             _ => OPEN,
         })
-        .collect()
+        .collect();
+    ShellBucketResult {
+        bucket,
+        welded_flip,
+        welded_loops,
+    }
 }
 
 pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)> {
@@ -338,16 +431,23 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         Some(t) => clusters(mesh.vertices(), t),
         None => (0..nv as u32).collect(),
     };
-    let welded = Mesh::new(
-        mesh.vertices().to_vec(),
-        mesh.triangles()
-            .iter()
-            .map(|t| t.map(|i| rep[i as usize]))
-            .collect(),
-    )?;
+    let rep_is_identity = weld.is_none() || rep.iter().enumerate().all(|(i, &r)| r == i as u32);
+    let welded_owned;
+    let welded: &Mesh = if rep_is_identity {
+        mesh
+    } else {
+        welded_owned = Mesh::new(
+            mesh.vertices().to_vec(),
+            mesh.triangles()
+                .iter()
+                .map(|t| t.map(|i| rep[i as usize]))
+                .collect(),
+        )?;
+        &welded_owned
+    };
     let tris = welded.triangles();
 
-    let degenerate = degenerate_mask(&welded);
+    let degenerate = degenerate_mask(welded);
     let mut keep = vec![true; nf];
     if opts.remove_degenerate {
         for f in (0..nf).filter(|&f| degenerate[f]) {
@@ -359,7 +459,8 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         }
     }
     if opts.remove_duplicate_faces {
-        let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+        let mut seen: FxHashMap<[u32; 3], u32> =
+            FxHashMap::with_capacity_and_hasher(nf, FxBuildHasher);
         for f in 0..nf {
             if !keep[f] || degenerate[f] {
                 continue;
@@ -376,77 +477,134 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         }
     }
 
-    let bucket = shell_buckets(
-        &welded,
-        &keep,
-        &degenerate,
-        weld.is_some() && !opts.weld_touching_shells,
-        opts.orient,
-    );
+    let split = weld.is_some() && !opts.weld_touching_shells;
+    let ShellBucketResult {
+        bucket,
+        welded_flip,
+        welded_loops,
+    } = shell_buckets(welded, &keep, &degenerate, split, opts.orient);
+
     let orig = mesh.triangles();
     let kept_faces: Vec<u32> = (0..nf as u32).filter(|&f| keep[f as usize]).collect();
-    let mut first_row: HashMap<(u32, u32), u32> = HashMap::new();
+
+    // Flat cluster->(bucket, first_row) mapping; overflow map is only used for
+    // clusters shared by multiple buckets (touching closed shells).
+    let mut single_bucket = vec![UNUSED; nv];
+    let mut single_row = vec![u32::MAX; nv];
+    let mut first_face = vec![u32::MAX; nv];
+    let mut overflow: FxHashMap<(u32, u32), u32> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut multi_clusters: Vec<u32> = vec![];
     for &f in &kept_faces {
+        let b = bucket[f as usize];
         for &j in &orig[f as usize] {
-            let row = first_row
-                .entry((rep[j as usize], bucket[f as usize]))
-                .or_insert(j);
-            *row = (*row).min(j);
+            let ju = j as usize;
+            if first_face[ju] == u32::MAX {
+                first_face[ju] = f;
+            }
+            let c = rep[ju];
+            let cu = c as usize;
+            let sb = single_bucket[cu];
+            if sb == b {
+                if j < single_row[cu] {
+                    single_row[cu] = j;
+                }
+            } else if sb == UNUSED {
+                single_bucket[cu] = b;
+                single_row[cu] = j;
+            } else {
+                if sb != MULTI {
+                    overflow.insert((c, sb), single_row[cu]);
+                    multi_clusters.push(c);
+                    single_bucket[cu] = MULTI;
+                }
+                let entry = overflow.entry((c, b)).or_insert(j);
+                *entry = (*entry).min(j);
+            }
         }
     }
-    let mut by_cluster: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-    for (&(c, b), &row) in &first_row {
-        by_cluster.entry(c).or_default().push((row, b));
-    }
-    let mut idents: Vec<(u32, u32, u32)> = vec![];
-    for (&c, list) in by_cluster.iter_mut() {
-        list.sort_unstable();
-        for (k, &(row, b)) in list.iter().enumerate() {
-            idents.push((if k == 0 { c } else { row }, b, c));
+
+    let mut idents: Vec<(u32, u32, u32)> = Vec::with_capacity(nv + multi_clusters.len());
+    for c in 0..nv as u32 {
+        let sb = single_bucket[c as usize];
+        if sb == UNUSED {
+            if rep[c as usize] == c && !opts.remove_unused_vertices {
+                idents.push((c, UNUSED, c));
+            }
+        } else if sb != MULTI {
+            idents.push((c, sb, c));
         }
     }
-    for c in (0..nv as u32).filter(|&c| rep[c as usize] == c && !by_cluster.contains_key(&c)) {
-        if opts.remove_unused_vertices {
-            continue;
+    if !multi_clusters.is_empty() {
+        let mut by_multi: FxHashMap<u32, Vec<(u32, u32)>> =
+            FxHashMap::with_capacity_and_hasher(multi_clusters.len(), FxBuildHasher);
+        for (&(c, b), &row) in &overflow {
+            by_multi.entry(c).or_default().push((row, b));
         }
-        idents.push((c, UNUSED, c));
+        for (&c, list) in by_multi.iter_mut() {
+            list.sort_unstable();
+            for (k, &(row, b)) in list.iter().enumerate() {
+                idents.push((if k == 0 { c } else { row }, b, c));
+            }
+        }
+        idents.sort_unstable();
     }
-    idents.sort_unstable();
-    let mut out_of: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut first_of_cluster: HashMap<u32, u32> = HashMap::new();
-    let mut kept_vertices = vec![];
+
+    let mut out_single = vec![u32::MAX; nv];
+    let mut out_multi: FxHashMap<(u32, u32), u32> = if multi_clusters.is_empty() {
+        FxHashMap::with_hasher(FxBuildHasher)
+    } else {
+        FxHashMap::with_capacity_and_hasher(overflow.len(), FxBuildHasher)
+    };
+    let mut first_of_cluster = vec![u32::MAX; nv];
+    let mut seen_row = vec![u32::MAX; nv];
+    let mut kept_vertices = Vec::with_capacity(idents.len());
     let mut splits = vec![];
-    let mut seen_row: HashMap<u32, u32> = HashMap::new();
     for (k, &(row, b, c)) in idents.iter().enumerate() {
-        out_of.insert((c, b), k as u32);
-        first_of_cluster.entry(c).or_insert(k as u32);
+        let ku = k as u32;
+        if single_bucket[c as usize] == MULTI {
+            out_multi.insert((c, b), ku);
+        } else {
+            out_single[c as usize] = ku;
+        }
+        if first_of_cluster[c as usize] == u32::MAX {
+            first_of_cluster[c as usize] = ku;
+        }
         kept_vertices.push(row);
-        if seen_row.insert(row, k as u32).is_some() {
+        if seen_row[row as usize] != u32::MAX {
             splits.push(RepairAction::VertexSplit {
                 vertex: row,
-                copy: k as u32,
+                copy: ku,
             });
+        } else {
+            seen_row[row as usize] = ku;
         }
     }
-    let mut first_face: Vec<Option<u32>> = vec![None; nv];
-    for &f in &kept_faces {
-        for &j in &orig[f as usize] {
-            first_face[j as usize].get_or_insert(f);
+
+    let has_multi = !multi_clusters.is_empty();
+    let out_idx = |c: u32, b: u32| -> u32 {
+        if has_multi && single_bucket[c as usize] == MULTI {
+            out_multi[&(c, b)]
+        } else {
+            out_single[c as usize]
         }
-    }
+    };
+
     let vertex_map: Vec<Option<u32>> = (0..nv)
         .map(|i| {
             let c = rep[i];
-            match first_face[i] {
-                Some(f) => Some(out_of[&(c, bucket[f as usize])]),
-                None => first_of_cluster.get(&c).copied(),
+            let f = first_face[i];
+            if f != u32::MAX {
+                Some(out_idx(c, bucket[f as usize]))
+            } else {
+                let k = first_of_cluster[c as usize];
+                (k != u32::MAX).then_some(k)
             }
         })
         .collect();
     let mut weld_actions = vec![];
     for i in 0..nv {
         let into = match vertex_map[i] {
-            Some(k) if first_face[i].is_some() => kept_vertices[k as usize],
+            Some(k) if first_face[i] != u32::MAX => kept_vertices[k as usize],
             _ => rep[i],
         };
         if into != i as u32 {
@@ -458,9 +616,10 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
     }
     weld_actions.extend(splits);
     actions.splice(0..0, weld_actions);
-    for c in (0..nv as u32).filter(|&c| rep[c as usize] == c && !first_of_cluster.contains_key(&c))
-    {
-        actions.push(RepairAction::VertexRemoved { vertex: c });
+    for c in 0..nv as u32 {
+        if rep[c as usize] == c && first_of_cluster[c as usize] == u32::MAX {
+            actions.push(RepairAction::VertexRemoved { vertex: c });
+        }
     }
     let mut face_map = vec![None; nf];
     for (k, &f) in kept_faces.iter().enumerate() {
@@ -470,68 +629,128 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
         .iter()
         .map(|&i| mesh.vertices()[i as usize])
         .collect();
-    let mut out_tris: Vec<[u32; 3]> = kept_faces
-        .iter()
-        .map(|&f| orig[f as usize].map(|j| out_of[&(rep[j as usize], bucket[f as usize])]))
-        .collect();
+    let mut out_tris: Vec<[u32; 3]> = if !has_multi {
+        kept_faces
+            .iter()
+            .map(|&f| orig[f as usize].map(|j| out_single[rep[j as usize] as usize]))
+            .collect()
+    } else {
+        kept_faces
+            .iter()
+            .map(|&f| {
+                let b = bucket[f as usize];
+                orig[f as usize].map(|j| out_idx(rep[j as usize], b))
+            })
+            .collect()
+    };
 
     let reverse = |t: &mut [u32; 3]| *t = [t[0], t[2], t[1]];
-    let mut flipped = vec![false; out_tris.len()];
-    if opts.orient {
-        flipped = orient(&Mesh::new(vertices.clone(), out_tris.clone())?);
-        for (t, _) in out_tris.iter_mut().zip(&flipped).filter(|(_, f)| **f) {
-            reverse(t);
-        }
-    }
-
-    let loops = {
+    // When `shell_buckets` ran and no cluster was split across multiple buckets,
+    // `(vertices, out_tris)` is strictly order-preserving isomorphic to the kept
+    // faces of `welded`, so orientation and boundary loops can be reused directly.
+    let (mut flipped, loops) = if !has_multi && split {
+        let flipped = if let Some(wf) = welded_flip {
+            let f_out: Vec<bool> = kept_faces.iter().map(|&f| wf[f as usize]).collect();
+            for (t, &fl) in out_tris.iter_mut().zip(&f_out) {
+                if fl {
+                    reverse(t);
+                }
+            }
+            f_out
+        } else {
+            vec![false; out_tris.len()]
+        };
+        let loops = welded_loops
+            .expect("computed when split")
+            .into_iter()
+            .map(|(mut ring, ok)| {
+                for v in &mut ring {
+                    *v = out_single[*v as usize];
+                }
+                (ring, ok)
+            })
+            .collect();
+        (flipped, loops)
+    } else if opts.orient {
         let cur = Mesh::new(vertices.clone(), out_tris.clone())?;
         let skip = degenerate_mask(&cur);
-        EdgeMap::new(&cur, Some(&skip)).boundary_loops(&cur)
+        let edges = EdgeMap::new(&cur, Some(&skip));
+        let fl = orient_with(&cur, &skip, &edges);
+        let loops = if fl.iter().any(|&f| f) {
+            for (t, &f) in out_tris.iter_mut().zip(&fl) {
+                if f {
+                    reverse(t);
+                }
+            }
+            let cur2 = Mesh::new(vertices.clone(), out_tris.clone())?;
+            EdgeMap::new(&cur2, Some(&skip)).boundary_loops(&cur2)
+        } else {
+            edges.boundary_loops(&cur)
+        };
+        (fl, loops)
+    } else {
+        let cur = Mesh::new(vertices.clone(), out_tris.clone())?;
+        let skip = degenerate_mask(&cur);
+        let loops = EdgeMap::new(&cur, Some(&skip)).boundary_loops(&cur);
+        (vec![false; out_tris.len()], loops)
     };
-    let edge = |a: u32, b: u32| [a.min(b), a.max(b)];
-    let sorted = |mut t: [u32; 3]| {
-        t.sort_unstable();
-        t
-    };
-    let mut edges: HashSet<[u32; 2]> = out_tris
-        .iter()
-        .flat_map(|t| (0..3).map(move |k| edge(t[k], t[(k + 1) % 3])))
-        .collect();
-    let mut faces: HashSet<[u32; 3]> = out_tris.iter().map(|&t| sorted(t)).collect();
+
     let mut holes_left = 0;
     let mut added = vec![];
-    for (hole, (ring, ok)) in loops.iter().enumerate() {
-        let Some(how) = opts.fill_holes.filter(|_| *ok) else {
-            holes_left += 1;
-            continue;
+    let can_fill = opts.fill_holes.is_some() && loops.iter().any(|(_, ok)| *ok);
+    if !can_fill {
+        holes_left = loops.len();
+    } else {
+        let how = opts.fill_holes.expect("checked above");
+        let edge = |a: u32, b: u32| [a.min(b), a.max(b)];
+        let sorted = |mut t: [u32; 3]| {
+            t.sort_unstable();
+            t
         };
-        let mut p = ring.clone();
-        p[1..].reverse();
-        let new = fill(&vertices, &p, how);
-        let rim: HashSet<[u32; 2]> = (0..p.len())
-            .map(|k| edge(p[k], p[(k + 1) % p.len()]))
-            .collect();
-        let valid = new.iter().all(|&t| {
-            let [a, b, c] = t.map(|i| vertices[i as usize]);
-            !collinear3(a, b, c)
-                && !faces.contains(&sorted(t))
-                && (0..3)
-                    .map(|k| edge(t[k], t[(k + 1) % 3]))
-                    .all(|e| rim.contains(&e) || !edges.contains(&e))
-        });
-        if !valid {
-            holes_left += 1;
-            continue;
-        }
-        for t in new {
-            edges.extend((0..3).map(|k| edge(t[k], t[(k + 1) % 3])));
+        let mut edges: FxHashSet<[u32; 2]> =
+            FxHashSet::with_capacity_and_hasher(out_tris.len() * 3 / 2 + 16, FxBuildHasher);
+        let mut faces: FxHashSet<[u32; 3]> =
+            FxHashSet::with_capacity_and_hasher(out_tris.len(), FxBuildHasher);
+        for &t in &out_tris {
+            edges.insert(edge(t[0], t[1]));
+            edges.insert(edge(t[1], t[2]));
+            edges.insert(edge(t[2], t[0]));
             faces.insert(sorted(t));
-            added.push(RepairAction::FaceAdded {
-                face: out_tris.len() as u32,
-                hole: hole as u32,
+        }
+        for (hole, (ring, ok)) in loops.iter().enumerate() {
+            if !*ok {
+                holes_left += 1;
+                continue;
+            }
+            let mut p = ring.clone();
+            p[1..].reverse();
+            let new = fill(&vertices, &p, how);
+            let rim: FxHashSet<[u32; 2]> = (0..p.len())
+                .map(|k| edge(p[k], p[(k + 1) % p.len()]))
+                .collect();
+            let valid = new.iter().all(|&t| {
+                let [a, b, c] = t.map(|i| vertices[i as usize]);
+                !collinear3(a, b, c)
+                    && !faces.contains(&sorted(t))
+                    && (0..3)
+                        .map(|k| edge(t[k], t[(k + 1) % 3]))
+                        .all(|e| rim.contains(&e) || !edges.contains(&e))
             });
-            out_tris.push(t);
+            if !valid {
+                holes_left += 1;
+                continue;
+            }
+            for t in new {
+                edges.insert(edge(t[0], t[1]));
+                edges.insert(edge(t[1], t[2]));
+                edges.insert(edge(t[2], t[0]));
+                faces.insert(sorted(t));
+                added.push(RepairAction::FaceAdded {
+                    face: out_tris.len() as u32,
+                    hole: hole as u32,
+                });
+                out_tris.push(t);
+            }
         }
     }
     // A fill can close a shell or change nesting, so orient again to keep
@@ -553,6 +772,20 @@ pub fn repair(mesh: &Mesh, opts: &RepairOptions) -> Result<(Mesh, RepairReport)>
             }),
     );
     actions.extend(added);
+
+    if actions.is_empty() {
+        return Ok((
+            mesh.clone(),
+            RepairReport {
+                actions,
+                vertex_map,
+                face_map,
+                before: before.clone(),
+                after: before,
+                holes_left,
+            },
+        ));
+    }
 
     let n_out = out_tris.len();
     let out = Mesh::new(vertices, out_tris)?

@@ -10,7 +10,7 @@ pub mod transform;
 pub use components::{component_labels, components};
 pub use measure::{
     area, area_centroid, centroid, dip, face_areas, face_centroids, face_normals, vertex_normals,
-    volume,
+    volume, volume_and_centroid,
 };
 pub use repair::{HoleFill, RepairAction, RepairOptions, RepairReport, repair};
 pub use slices::{box_meets, box_volume, volume_by_elevation};
