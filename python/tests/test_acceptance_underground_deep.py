@@ -86,19 +86,38 @@ def lofted_vein(sections=40, thick=0.1, dip=70.0, seed=7):
 
 def brute_inside_length(m, a, b):
     """Inside length of segment a-b from its exact crossings. A piece takes the label of its midpoint, unless the
-    midpoint rounds to within a few ulps of the surface: a hole grazing a vertex can cut a sliver thinner than that
-    rounding, so such a piece takes the direction of the crossing that opens it."""
+    midpoint rounds to within a few ulps of the surface: a hole grazing a vertex at a shallow angle theta can cut
+    an inside chord of length ~ ulp / tan(theta) whose midpoint still lies < 1 ulp from the surface at UTM scale,
+    so locate(mid) rounds it outside. Such a piece takes the direction of a clean interior crossing bounding it
+    (or, failing that, any crossing with an entering direction)."""
     length = np.linalg.norm(b - a)
     hits = m.segment_hits([a], [b])
-    at, entering = np.array(hits["t"]), hits["entering"].tolist()
+    at = np.array(hits["t"])
+    entering = hits["entering"].tolist()
+    kinds = hits["kind"].tolist()
     t = np.unique(np.concatenate([[0.0], at, [1.0]]))
     mid = a + ((t[:-1] + t[1:]) / 2)[:, None] * (b - a)
     inside = m.locate(mid) <= 0
     near = np.abs(m.signed_distance(mid)) <= 8 * np.spacing(np.abs(mid).max())
     for i in np.flatnonzero(near):
-        opening = [e for s, e in zip(at, entering, strict=True) if s == t[i] and e is not None]
-        if opening:
-            inside[i] = opening[0]
+        open_int = [
+            e
+            for s, e, k in zip(at, entering, kinds, strict=True)
+            if s == t[i] and k == "interior" and e is not None
+        ]
+        close_int = [
+            not e
+            for s, e, k in zip(at, entering, kinds, strict=True)
+            if s == t[i + 1] and k == "interior" and e is not None
+        ]
+        if open_int:
+            inside[i] = open_int[0]
+        elif close_int:
+            inside[i] = close_int[0]
+        else:
+            opening = [e for s, e in zip(at, entering, strict=True) if s == t[i] and e is not None]
+            if opening:
+                inside[i] = opening[0]
     return (np.diff(t) * length)[inside].sum()
 
 

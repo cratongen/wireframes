@@ -17,6 +17,7 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: "1.97.1"
+  PYTHONUTF8: "1"
 
 jobs:
   sdist:

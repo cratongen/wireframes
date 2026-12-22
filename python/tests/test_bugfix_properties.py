@@ -843,8 +843,8 @@ def test_prop_io_diagnostics_and_datamine_roundtrip(tmp_path):
                 f"{int(trisol_vals[k])},{a + 1},{b + 1},{c + 1},{k + 1},"
                 for k, (a, b, c) in enumerate(tet_f.tolist())
             ]
-            (d / "trail_pt.csv").write_text("\n".join(pt_rows) + "\n")
-            (d / "trail_tr.csv").write_text("\n".join(tr_rows) + "\n")
+            (d / "trail_pt.csv").write_text("\n".join(pt_rows) + "\n", encoding="utf-8")
+            (d / "trail_tr.csv").write_text("\n".join(tr_rows) + "\n", encoding="utf-8")
             trail_back = wf.read_mesh(d / "trail_tr.csv")
             assert trail_back.column_names == ["TRISOL"]
             assert trail_back["TRISOL"].tolist() == trisol_vals.astype(float).tolist()
@@ -854,7 +854,7 @@ def test_prop_io_diagnostics_and_datamine_roundtrip(tmp_path):
                 f"{bad_token if i == bad_row else repr(p[0])},{p[1]!r},{p[2]!r},{i + 1}"
                 for i, p in enumerate(tet_v.tolist())
             ]
-            (d / "trail_pt.csv").write_text("\n".join(bad_pt_rows) + "\n")
+            (d / "trail_pt.csv").write_text("\n".join(bad_pt_rows) + "\n", encoding="utf-8")
             with pytest.raises(wf.FileError) as exc_dm:
                 wf.read_mesh(d / "trail_tr.csv")
             dm_err_msg = str(exc_dm.value)
@@ -866,7 +866,7 @@ def test_prop_io_diagnostics_and_datamine_roundtrip(tmp_path):
             # 3433c07: Unknown or missing extension lists all supported formats and Datamine rule.
             bad_ext = "" if trial % 6 == 0 else f".u{int(rng.integers(10, 99))}"
             unk_path = d / f"sample{bad_ext}"
-            unk_path.write_text("dummy\n")
+            unk_path.write_text("dummy\n", encoding="utf-8")
             with pytest.raises(wf.InvalidInput) as exc_unk:
                 wf.read(unk_path)
             unk_msg = str(exc_unk.value)
@@ -918,9 +918,9 @@ def test_prop_io_diagnostics_and_datamine_roundtrip(tmp_path):
             # reads the full mesh with a trailing-bytes warning.
             stl_ascii = d / "cut.stl"
             wf.write(stl_ascii, tet, ascii=True)
-            ascii_text = stl_ascii.read_text()
+            ascii_text = stl_ascii.read_text(encoding="utf-8")
             cut_pos = ascii_text.rindex("endfacet") + len("endfacet\n")
-            stl_ascii.write_text(ascii_text[:cut_pos])
+            stl_ascii.write_text(ascii_text[:cut_pos], encoding="utf-8")
             with pytest.raises(wf.FileError, match=r"cut\.stl"):
                 wf.read_mesh(stl_ascii)
 
@@ -940,9 +940,9 @@ def test_prop_io_diagnostics_and_datamine_roundtrip(tmp_path):
             # 4284d69 (OFF): Truncated OFF names the line where it ends.
             off_path = d / "trunc.off"
             wf.write(off_path, tet)
-            off_lines = off_path.read_text().splitlines()
+            off_lines = off_path.read_text(encoding="utf-8").splitlines()
             keep_lines = int(rng.integers(3, len(off_lines)))
-            off_path.write_text("\n".join(off_lines[:keep_lines]) + "\n")
+            off_path.write_text("\n".join(off_lines[:keep_lines]) + "\n", encoding="utf-8")
             with pytest.raises(wf.FileError, match=r"trunc\.off:\d+: "):
                 wf.read(off_path)
 

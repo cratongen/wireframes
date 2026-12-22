@@ -13,7 +13,7 @@ STUB = Path(wf.__file__).with_name("_wireframes.pyi")
 
 
 def stub_names():
-    tree = ast.parse(STUB.read_text())
+    tree = ast.parse(STUB.read_text(encoding="utf-8"))
     top, members = set(), {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
@@ -79,7 +79,7 @@ def test_each_rust_error_maps_to_its_class(tmp_path, box):
     with pytest.raises(wf.FileError):
         wf.read(tmp_path / "missing.obj")
     bad = tmp_path / "bad.off"
-    bad.write_text("OFF\n3 1 0\n0 0 0\n1 0 0\n")
+    bad.write_text("OFF\n3 1 0\n0 0 0\n1 0 0\n", encoding="utf-8")
     with pytest.raises(wf.FileError):
         wf.read(bad)
     with pytest.raises(wf.InvalidInput, match="unknown file extension"):

@@ -27,7 +27,9 @@ def frontmatter():
 
 
 def test_manifests_carry_the_library_version():
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"][
+        "version"
+    ]
     assert {load(CLAUDE)["version"], load(PORTABLE)["version"]} == {version}
 
 
@@ -42,8 +44,8 @@ def test_both_marketplaces_point_at_the_plugin_folder():
     claude = load(CLAUDE_MARKETPLACE)["plugins"]
     codex = load(CODEX_MARKETPLACE)["plugins"]
     assert [entry["name"] for entry in claude] == [entry["name"] for entry in codex] == ["wireframes"]
-    assert (ROOT / claude[0]["source"]).resolve() == PLUGIN
-    assert (ROOT / codex[0]["source"]["path"]).resolve() == PLUGIN
+    assert (ROOT / claude[0]["source"]).resolve() == PLUGIN.resolve()
+    assert (ROOT / codex[0]["source"]["path"]).resolve() == PLUGIN.resolve()
     assert {"installation", "authentication"} <= set(codex[0]["policy"])
     assert codex[0]["category"]
 

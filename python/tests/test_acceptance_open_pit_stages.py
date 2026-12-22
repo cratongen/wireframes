@@ -406,7 +406,13 @@ def intersect_runaway_pair():
     if resource is None or sys.platform == "darwin":
         pytest.skip("the address-space limit needs RLIMIT_AS, which Windows lacks and macOS refuses")
     code = RUNAWAY.format(path=str(DATA / "pushback_pair_runaway.npz"))
-    env = dict(os.environ, RAYON_NUM_THREADS="2", MALLOC_ARENA_MAX="2")
+    env = dict(
+        os.environ,
+        RAYON_NUM_THREADS="2",
+        MALLOC_ARENA_MAX="2",
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+    )
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300, check=False,
                          preexec_fn=limit_memory)  # fmt: skip
     assert out.returncode == 0, out.stderr[-2000:]

@@ -159,8 +159,6 @@ fn project_vertices(
     let mut hi = vec![0.0f64; n];
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
 
     const CHUNK: usize = 4096;
     verts

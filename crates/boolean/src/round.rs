@@ -8,9 +8,10 @@ use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 use wireframes_core::exact::{self, Expansion, V3, shell_volume_sign};
+#[cfg(target_arch = "x86_64")]
+use wireframes_core::predicates::coords_in_robust_range;
 use wireframes_core::predicates::{
-    Sign, collinear3, coords_in_robust_range, orient2d_axis, orient3d, point_in_robust_range,
-    projection_axis,
+    Sign, collinear3, orient2d_axis, orient3d, point_in_robust_range, projection_axis,
 };
 use wireframes_core::topology::Shells;
 use wireframes_core::{
@@ -352,8 +353,6 @@ fn has_flat_or_turned(v: &[[f64; 3]], tris: &[[u32; 3]], nrm: &[[f64; 3]]) -> bo
         && is_x86_feature_detected!("fma")
         && coords_in_robust_range(v)
         && coords_in_robust_range(nrm);
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
 
     const CHUNK: usize = 2048;
     tris.par_chunks(CHUNK)
