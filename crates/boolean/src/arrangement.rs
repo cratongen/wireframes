@@ -3,17 +3,17 @@
 //! triangulation of every intersected face.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use wireframes_core::exact;
-use wireframes_core::predicates::{Sign, projection_axis, side_of_plane};
+use wireframes_core::predicates::{Sign, kept_axes, projection_axis, side_of_plane};
 use wireframes_core::tolerance::{canonical, key3};
 use wireframes_core::{Bvh, Error, Mesh, Result};
 
 use crate::hp::{self, Plane, Pt};
 use crate::triangulate::{PtGeom, cdt};
-use crate::util::{ekey, sort_dedup};
+use crate::util::{FxHashMap, ekey, pack_edge, sort_dedup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loc {
@@ -41,10 +41,14 @@ pub(crate) struct Arrangement {
     /// Vertex count of each input; point ids `0..n0` are mesh 0's vertices,
     /// `n0..n0 + n1` mesh 1's, later ids are intersection points.
     pub n_vert: [usize; 2],
+    /// Face count of each input; face ids `0..f0` are mesh 0's faces,
+    /// `f0..f0 + f1` mesh 1's.
+    pub n_face: [usize; 2],
     /// The point lies on both inputs.
     pub touched: Vec<bool>,
     pub faces: Vec<Face>,
-    pub planes: Vec<Plane>,
+    planes: Vec<OnceLock<Box<Plane>>>,
+    pub bvhs: [Bvh; 2],
     /// Per face, the faces of the other mesh that are coplanar with it and meet it.
     pub coplanar: Vec<Vec<u32>>,
     pub subs: Vec<Sub>,
@@ -86,7 +90,7 @@ fn orient_of(c: &[[f64; 3]; 3], drop: usize) -> Sign {
 /// Points of triangle `c` on the plane of the other triangle, given the signs
 /// of its corners against that plane.
 fn plane_section(c: &[[f64; 3]; 3], s: [Sign; 3], other: &Plane) -> Vec<(Pt, Loc)> {
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(2);
     for i in 0..3 {
         if s[i] == Sign::Zero {
             out.push((Pt::E(c[i]), Loc::V(i as u8)));
@@ -99,7 +103,55 @@ fn plane_section(c: &[[f64; 3]; 3], s: [Sign; 3], other: &Plane) -> Vec<(Pt, Loc
     out
 }
 
-fn pair(t: &Face, g: &Face, pt: &Plane, pg: &Plane) -> Option<PairOut> {
+/// An axis along which the intersection line `(pt.n x pg.n)` is provably
+/// nonzero, preferring the largest component. Uses an `f64` interval bound on
+/// `pt.n_f64 x pg.n_f64` and falls back to `exact::cross` only if all three
+/// components are uncertain.
+#[inline]
+fn intersection_axis(pt: &Plane, pg: &Plane) -> usize {
+    let mut vals = [0.0f64; 3];
+    let mut bounds = [f64::INFINITY; 3];
+    let mut ok = [false; 3];
+    for k in 0..3 {
+        let (i, j) = kept_axes(k);
+        let p1 = pt.n_f64[i] * pg.n_f64[j];
+        let p2 = pt.n_f64[j] * pg.n_f64[i];
+        let d = p1 - p2;
+        let e1 = pt.n_f64[i].abs() * pg.n_err[j]
+            + pg.n_f64[j].abs() * pt.n_err[i]
+            + pt.n_err[i] * pg.n_err[j];
+        let e2 = pt.n_f64[j].abs() * pg.n_err[i]
+            + pg.n_f64[i].abs() * pt.n_err[j]
+            + pt.n_err[j] * pg.n_err[i];
+        let bound = ((e1 + e2) + f64::EPSILON * (p1.abs() + p2.abs() + d.abs()))
+            * (1.0 + 32.0 * f64::EPSILON)
+            + 12.0 * f64::MIN_POSITIVE;
+        vals[k] = d.abs();
+        bounds[k] = bound;
+        ok[k] = bound.is_finite() && vals[k] > bound;
+    }
+    if let Some(bk) = (0..3)
+        .filter(|&k| ok[k])
+        .max_by(|&a, &b| vals[a].total_cmp(&vals[b]))
+    {
+        let win_lo = vals[bk] - bounds[bk];
+        if (0..3).all(|k| k == bk || (bounds[k].is_finite() && vals[k] + bounds[k] < win_lo)) {
+            return bk;
+        }
+    }
+    let dir = exact::cross(pt.normal_exp(), pg.normal_exp());
+    (0..3)
+        .filter(|&k| dir[k].sign() != Sign::Zero)
+        .max_by(|&a, &b| dir[a].estimate().abs().total_cmp(&dir[b].estimate().abs()))
+        .expect("planes are not parallel")
+}
+
+fn pair(
+    t: &Face,
+    g: &Face,
+    plane_t: &OnceLock<Box<Plane>>,
+    plane_g: &OnceLock<Box<Plane>>,
+) -> Option<PairOut> {
     let st = t.c.map(|p| side_of_plane(p, g.c[0], g.c[1], g.c[2]));
     if st.iter().all(|s| *s == Sign::Zero) {
         return coplanar_pair(t, g);
@@ -111,11 +163,9 @@ fn pair(t: &Face, g: &Face, pt: &Plane, pg: &Plane) -> Option<PairOut> {
     if sg[0] != Sign::Zero && sg.iter().all(|s| *s == sg[0]) {
         return None;
     }
-    let dir = exact::cross(pt.normal_exp(), pg.normal_exp());
-    let k = (0..3)
-        .filter(|&k| dir[k].sign() != Sign::Zero)
-        .max_by(|&a, &b| dir[a].estimate().abs().total_cmp(&dir[b].estimate().abs()))
-        .expect("planes are not parallel");
+    let pt = plane_t.get_or_init(|| Box::new(Plane::new(t.c)));
+    let pg = plane_g.get_or_init(|| Box::new(Plane::new(g.c)));
+    let k = intersection_axis(pt, pg);
     let sort = |mut v: Vec<(Pt, Loc)>| {
         v.sort_by(|a, b| hp::cmp_axis(&a.0, &b.0, k));
         v
@@ -230,54 +280,69 @@ fn cmp_pts(a: &Pt, b: &Pt) -> Ordering {
 /// Both meshes must have no degenerate faces.
 pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
     let n_vert = [a.n_vertices(), b.n_vertices()];
-    let mut pts: Vec<Pt> = a
-        .vertices()
-        .iter()
-        .chain(b.vertices())
-        .map(|p| Pt::E(*p))
-        .collect();
-    let mut canon: Vec<u32> = (0..pts.len() as u32).collect();
-    let mut first: HashMap<[u64; 3], u32> = HashMap::new();
+    let n_face = [a.n_faces(), b.n_faces()];
+    let n_input = n_vert[0] + n_vert[1];
+    let mut pts: Vec<Pt> = Vec::with_capacity(n_input);
+    pts.extend(a.vertices().iter().chain(b.vertices()).map(|p| Pt::E(*p)));
+    let mut canon: Vec<u32> = vec![0; n_input];
+    let mut first: FxHashMap<[u64; 3], u32> =
+        FxHashMap::with_capacity_and_hasher(n_input, Default::default());
     for (i, p) in a.vertices().iter().chain(b.vertices()).enumerate() {
         canon[i] = *first.entry(key3(*p)).or_insert(i as u32);
     }
-    let mut touched = vec![false; pts.len()];
-    for i in n_vert[0]..pts.len() {
+    let mut touched = vec![false; n_input];
+    for i in n_vert[0]..n_input {
         if (canon[i] as usize) < n_vert[0] {
             touched[i] = true;
             touched[canon[i] as usize] = true;
         }
     }
-    let mut faces = vec![];
-    for (m, mesh) in [a, b].into_iter().enumerate() {
-        let off = if m == 0 { 0 } else { n_vert[0] as u32 };
-        for (f, t) in mesh.triangles().iter().enumerate() {
-            let c = mesh.corners(f as u32);
-            let drop = projection_axis(c).ok_or_else(|| {
-                Error::invalid(format!(
-                    "{} face {f} is degenerate",
-                    if m == 0 { "a" } else { "b" }
-                ))
-            })?;
-            faces.push(Face {
-                c,
-                v: t.map(|i| canon[(i + off) as usize]),
-                drop,
-                mesh: m as u8,
-                index: f as u32,
-            });
-        }
-    }
-    let fa = a.n_faces();
-    let planes: Vec<Plane> = faces.par_iter().map(|f| Plane::new(f.c)).collect();
-    let mut cand = vec![];
-    Bvh::new(&a.face_aabbs()).pairs(&Bvh::new(&b.face_aabbs()), |i, j| {
-        cand.push((i as usize, fa + j as usize))
+
+    let build_faces = |m: usize, mesh: &Mesh, off: u32| -> Result<Vec<Face>> {
+        let label = if m == 0 { "a" } else { "b" };
+        mesh.triangles()
+            .par_iter()
+            .enumerate()
+            .map(|(f, t)| {
+                let c = mesh.corners(f as u32);
+                let drop = projection_axis(c)
+                    .ok_or_else(|| Error::invalid(format!("{label} face {f} is degenerate")))?;
+                Ok(Face {
+                    c,
+                    v: t.map(|i| canon[(i + off) as usize]),
+                    drop,
+                    mesh: m as u8,
+                    index: f as u32,
+                })
+            })
+            .collect()
+    };
+    let ((faces_a, faces_b), (bvh_a, bvh_b)) = rayon::join(
+        || {
+            rayon::join(
+                || build_faces(0, a, 0),
+                || build_faces(1, b, n_vert[0] as u32),
+            )
+        },
+        || {
+            rayon::join(
+                || Bvh::from_owned(a.face_aabbs()),
+                || Bvh::from_owned(b.face_aabbs()),
+            )
+        },
+    );
+    let mut faces = faces_a?;
+    faces.extend(faces_b?);
+
+    let fa = n_face[0];
+    let nf = faces.len();
+    let planes: Vec<OnceLock<Box<Plane>>> = (0..nf).map(|_| OnceLock::new()).collect();
+    let mut outs: Vec<(usize, usize, PairOut)> = bvh_a.par_pairs(&bvh_b, |i, j| {
+        let i = i as usize;
+        let j = fa + j as usize;
+        pair(&faces[i], &faces[j], &planes[i], &planes[j]).map(|o| (i, j, o))
     });
-    let outs: Vec<(usize, usize, PairOut)> = cand
-        .par_iter()
-        .filter_map(|&(i, j)| pair(&faces[i], &faces[j], &planes[i], &planes[j]).map(|o| (i, j, o)))
-        .collect();
+    outs.par_sort_unstable_by_key(|&(i, j, _)| (i, j));
 
     let mut ids: Vec<Vec<u32>> = Vec::with_capacity(outs.len());
     for (t, g, o) in &outs {
@@ -297,12 +362,20 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
             .collect();
         ids.push(v);
     }
-    let n_input = n_vert[0] + n_vert[1];
+
     if pts.len() > n_input {
-        let mut order: Vec<u32> = (0..n_input as u32)
-            .filter(|&i| canon[i as usize] == i)
-            .chain(n_input as u32..pts.len() as u32)
-            .collect();
+        let rounded: Vec<[f64; 3]> = pts[n_input..].par_iter().map(Pt::to_f64).collect();
+        let mut order: Vec<u32> = Vec::with_capacity(pts.len() - n_input);
+        for (k, r) in rounded.iter().enumerate() {
+            let idx = n_input + k;
+            if let Some(&j) = first.get(&key3(*r))
+                && cmp_pts(&pts[idx], &pts[j as usize]) == Ordering::Equal
+            {
+                canon[idx] = j;
+                continue;
+            }
+            order.push(idx as u32);
+        }
         order.par_sort_by(|&x, &y| cmp_pts(&pts[x as usize], &pts[y as usize]).then(x.cmp(&y)));
         for w in order.windows(2) {
             if cmp_pts(&pts[w[0] as usize], &pts[w[1] as usize]) == Ordering::Equal {
@@ -317,8 +390,7 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
         }
     }
 
-    let nf = faces.len();
-    let mut on_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut on_edge: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
     let mut extras: Vec<Vec<u32>> = vec![vec![]; nf];
     let mut segs: Vec<Vec<[u32; 2]>> = vec![vec![]; nf];
     let mut coplanar: Vec<Vec<u32>> = vec![vec![]; nf];
@@ -331,7 +403,7 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
                         let fv = faces[f].v;
                         let e = *e as usize;
                         on_edge
-                            .entry(ekey(fv[e], fv[(e + 1) % 3]))
+                            .entry(pack_edge(fv[e], fv[(e + 1) % 3]))
                             .or_default()
                             .push(v[k]);
                     }
@@ -351,42 +423,70 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
             coplanar[*g].push(*t as u32);
         }
     }
-    for (f, face) in faces.iter().enumerate() {
-        for e in 0..3 {
-            if let Some(list) = on_edge.get(&ekey(face.v[e], face.v[(e + 1) % 3])) {
-                extras[f].extend_from_slice(list);
-            }
-        }
-        sort_dedup(&mut extras[f]);
-        extras[f].retain(|p| !face.v.contains(p));
-        for s in segs[f].iter_mut() {
-            let (a, b) = ekey(s[0], s[1]);
-            *s = [a, b];
-        }
-        sort_dedup(&mut segs[f]);
-    }
 
-    let per_face: Vec<Result<Vec<Sub>>> = (0..nf)
-        .into_par_iter()
-        .map(|f| {
+    let active_faces: Vec<usize> = if on_edge.is_empty() {
+        (0..nf)
+            .filter(|&f| !extras[f].is_empty() || !segs[f].is_empty())
+            .collect()
+    } else {
+        (0..nf)
+            .into_par_iter()
+            .filter(|&f| {
+                !extras[f].is_empty() || !segs[f].is_empty() || {
+                    let fv = faces[f].v;
+                    on_edge.contains_key(&pack_edge(fv[0], fv[1]))
+                        || on_edge.contains_key(&pack_edge(fv[1], fv[2]))
+                        || on_edge.contains_key(&pack_edge(fv[2], fv[0]))
+                }
+            })
+            .collect()
+    };
+
+    let active_subs: Vec<Option<Vec<Sub>>> = active_faces
+        .par_iter()
+        .map(|&f| {
             let face = &faces[f];
-            let interior_seg = segs[f]
+            let mut f_extras = extras[f].clone();
+            for e in 0..3 {
+                if let Some(list) = on_edge.get(&pack_edge(face.v[e], face.v[(e + 1) % 3])) {
+                    f_extras.extend_from_slice(list);
+                }
+            }
+            sort_dedup(&mut f_extras);
+            f_extras.retain(|p| !face.v.contains(p));
+            let mut f_segs = segs[f].clone();
+            for s in f_segs.iter_mut() {
+                let (a, b) = ekey(s[0], s[1]);
+                *s = [a, b];
+            }
+            sort_dedup(&mut f_segs);
+            let interior_seg = f_segs
                 .iter()
                 .any(|s| !(0..3).any(|e| ekey(face.v[e], face.v[(e + 1) % 3]) == (s[0], s[1])));
-            if extras[f].is_empty() && !interior_seg {
-                return Ok(vec![Sub {
-                    v: face.v,
-                    face: f as u32,
-                }]);
+            if f_extras.is_empty() && !interior_seg {
+                return Ok(None);
             }
-            let mut local: Vec<u32> = face.v.to_vec();
-            local.extend_from_slice(&extras[f]);
-            let pos: HashMap<u32, u32> = local
-                .iter()
-                .enumerate()
-                .map(|(i, &g)| (g, i as u32))
-                .collect();
-            let lsegs: Vec<[u32; 2]> = segs[f].iter().map(|s| [pos[&s[0]], pos[&s[1]]]).collect();
+            let mut local: Vec<u32> = Vec::with_capacity(3 + f_extras.len());
+            local.extend_from_slice(&face.v);
+            local.extend_from_slice(&f_extras);
+            let lsegs: Vec<[u32; 2]> = if local.len() <= 16 {
+                f_segs
+                    .iter()
+                    .map(|s| {
+                        [
+                            local.iter().position(|&g| g == s[0]).expect("local") as u32,
+                            local.iter().position(|&g| g == s[1]).expect("local") as u32,
+                        ]
+                    })
+                    .collect()
+            } else {
+                let mut pos: FxHashMap<u32, u32> =
+                    FxHashMap::with_capacity_and_hasher(local.len(), Default::default());
+                for (i, &g) in local.iter().enumerate() {
+                    pos.insert(g, i as u32);
+                }
+                f_segs.iter().map(|s| [pos[&s[0]], pos[&s[1]]]).collect()
+            };
             let geom = PtGeom {
                 pts: &pts,
                 ids: Some(&local),
@@ -400,39 +500,85 @@ pub(crate) fn build(a: &Mesh, b: &Mesh) -> Result<Arrangement> {
                 ))
             })?;
             let flip = orient_of(&face.c, face.drop) == Sign::Negative;
-            Ok(c.tris
-                .iter()
-                .map(|t| {
-                    let g = t.map(|i| local[i as usize]);
-                    Sub {
-                        v: if flip { [g[0], g[2], g[1]] } else { g },
-                        face: f as u32,
-                    }
-                })
-                .collect())
+            Ok(Some(
+                c.tris
+                    .iter()
+                    .map(|t| {
+                        let g = t.map(|i| local[i as usize]);
+                        Sub {
+                            v: if flip { [g[0], g[2], g[1]] } else { g },
+                            face: f as u32,
+                        }
+                    })
+                    .collect(),
+            ))
         })
-        .collect();
-    let mut subs = vec![];
-    for s in per_face {
-        subs.extend(s?);
+        .collect::<Result<_>>()?;
+
+    let extra_subs: usize = active_subs
+        .iter()
+        .filter_map(|o| o.as_ref().map(|v| v.len().saturating_sub(1)))
+        .sum();
+    let mut subs = Vec::with_capacity(nf + extra_subs);
+    let mut ai = 0usize;
+    for (f, face) in faces.iter().enumerate() {
+        if ai < active_faces.len() && active_faces[ai] == f {
+            if let Some(list) = &active_subs[ai] {
+                subs.extend_from_slice(list);
+            } else {
+                subs.push(Sub {
+                    v: face.v,
+                    face: f as u32,
+                });
+            }
+            ai += 1;
+        } else {
+            subs.push(Sub {
+                v: face.v,
+                face: f as u32,
+            });
+        }
     }
     Ok(Arrangement {
         pts,
         n_vert,
+        n_face,
         touched,
         faces,
         planes,
+        bvhs: [bvh_a, bvh_b],
         coplanar,
         subs,
     })
 }
 
 impl Arrangement {
+    /// Exact plane of face `f`, built lazily on first demand.
+    #[inline]
+    pub(crate) fn plane(&self, f: usize) -> &Plane {
+        self.planes[f].get_or_init(|| Box::new(Plane::new(self.faces[f].c)))
+    }
+
+    /// Outward `f64` normal of face `f` without forcing `Plane::new` on
+    /// untouched faces.
+    #[inline]
+    pub(crate) fn face_normal_f64(&self, f: usize) -> [f64; 3] {
+        if let Some(pl) = self.planes[f].get() {
+            pl.normal_f64()
+        } else {
+            hp::face_normal_f64(self.faces[f].c)
+        }
+    }
+
     /// Whether sub-triangle `s` lies inside a coplanar face of the other mesh,
     /// and if so whether that face has the same orientation.
     pub(crate) fn on_other(&self, s: &Sub) -> Option<bool> {
+        let coplanar = &self.coplanar[s.face as usize];
+        if coplanar.is_empty() {
+            return None;
+        }
         let f = &self.faces[s.face as usize];
-        for &g in &self.coplanar[s.face as usize] {
+        for &g in coplanar {
             let g = &self.faces[g as usize];
             let sg = orient_of(&g.c, f.drop);
             if s.v

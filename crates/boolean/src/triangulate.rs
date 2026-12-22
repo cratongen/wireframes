@@ -8,15 +8,14 @@
 //! triangulation valid.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 
 use wireframes_core::predicates::{Sign, incircle, kept_axes, orient2d};
 use wireframes_core::{Error, Result};
 
 use crate::hp::{self, Pt};
-use crate::util::ekey;
 #[cfg(test)]
 use crate::util::ekey as key;
+use crate::util::{FxHashMap, FxHashSet, ekey};
 
 pub(crate) trait Geom {
     /// Counter-clockwise orientation of points `a, b, c`.
@@ -58,13 +57,13 @@ impl Geom for PtGeom<'_> {
 
 pub(crate) struct Cdt {
     pub tris: Vec<[u32; 3]>,
-    pub constrained: HashSet<(u32, u32)>,
+    pub constrained: FxHashSet<(u32, u32)>,
 }
 
 struct Tm {
     t: Vec<[u32; 3]>,
     alive: Vec<bool>,
-    e: HashMap<(u32, u32), u32>,
+    e: FxHashMap<(u32, u32), u32>,
     vt: Vec<u32>,
 }
 
@@ -166,7 +165,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
     let mut tm = Tm {
         t: vec![],
         alive: vec![],
-        e: HashMap::new(),
+        e: FxHashMap::with_capacity_and_hasher(6 * n as usize, Default::default()),
         vt: vec![u32::MAX; n as usize],
     };
     let mut order: Vec<u32> = (0..n).collect();
@@ -177,7 +176,7 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
     {
         return Err(Error::kernel("duplicate point in triangulation"));
     }
-    let mut constrained = HashSet::new();
+    let mut constrained = FxHashSet::default();
     if n < 3 {
         return Ok(Cdt {
             tris: vec![],
@@ -338,7 +337,8 @@ pub(crate) fn cdt<G: Geom>(g: &G, n: u32, segments: &[[u32; 2]]) -> Result<Cdt> 
 
 /// Triangles inside the constraints by even-odd parity, counted from the hull.
 pub(crate) fn even_odd(c: &Cdt) -> Vec<[u32; 3]> {
-    let mut e: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut e: FxHashMap<(u32, u32), usize> =
+        FxHashMap::with_capacity_and_hasher(3 * c.tris.len(), Default::default());
     for (i, t) in c.tris.iter().enumerate() {
         for k in 0..3 {
             e.insert((t[k], t[(k + 1) % 3]), i);
@@ -377,6 +377,8 @@ pub(crate) fn even_odd(c: &Cdt) -> Vec<[u32; 3]> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use super::*;
     use proptest::prelude::*;
 

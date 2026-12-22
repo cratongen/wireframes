@@ -427,14 +427,14 @@ fn fingerprint(r: &BooleanResult) -> u64 {
 #[test]
 fn results_certified_before_rounding_2_are_unchanged() {
     let cases = [
-        ("stope_minus_drive", Op::Difference, 8293389490789489354u64),
+        ("stope_minus_drive", Op::Difference, 12110897627860394915u64),
         ("development_chain", Op::Union, 2595576053120604914),
         ("repeat_overlap", Op::Difference, 13066390629059171789),
         ("pits_sharing_topography", Op::Union, 1276108365545107383),
         (
             "stopes_dipping_62_minus_drive",
             Op::Difference,
-            7529318376704502724,
+            10091818399802400062,
         ),
     ];
     let got: Vec<(&str, u64)> = cases

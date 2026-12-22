@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use rayon::prelude::*;
 use wireframes_core::predicates::Sign;
 use wireframes_core::topology::{Radial, radial_pairs};
 use wireframes_core::{Error, Mesh, MeshReport, Result, Table, units};
@@ -10,7 +12,7 @@ use crate::classify::{self, Status};
 use crate::conform::retry_with_conform;
 use crate::hp;
 use crate::round::{self, Assembled, Draft, RoundingReport};
-use crate::util::{UnionFind, ekey};
+use crate::util::{FxHashMap, UnionFind, pack_edge, unpack_edge};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -36,17 +38,17 @@ pub struct BooleanResult {
     pub rounding: RoundingReport,
 }
 
-pub(crate) fn prepare_checked(
-    mesh: &Mesh,
+pub(crate) fn prepare_checked<'a>(
+    mesh: &'a Mesh,
     context: &str,
     fix: bool,
     ok: impl FnOnce(&Mesh, &MeshReport) -> bool,
-) -> Result<(Mesh, Option<RepairReport>)> {
+) -> Result<(Cow<'a, Mesh>, Option<RepairReport>)> {
     let (m, r) = if fix {
         let (m, r) = repair(mesh, &RepairOptions::default())?;
-        (m, Some(r))
+        (Cow::Owned(m), Some(r))
     } else {
-        (mesh.clone(), None)
+        (Cow::Borrowed(mesh), None)
     };
     let report = m.validate(0.0)?;
     if !ok(&m, &report) {
@@ -60,11 +62,11 @@ pub(crate) fn prepare_checked(
 
 /// Repairs `mesh` when asked, then refuses it unless it is a valid solid or
 /// has no faces (the empty solid a boolean returns).
-pub(crate) fn prepare(
-    mesh: &Mesh,
+pub(crate) fn prepare<'a>(
+    mesh: &'a Mesh,
     context: &str,
     fix: bool,
-) -> Result<(Mesh, Option<RepairReport>)> {
+) -> Result<(Cow<'a, Mesh>, Option<RepairReport>)> {
     prepare_checked(mesh, context, fix, |m, r| {
         m.n_faces() == 0 || r.summary.is_solid()
     })
@@ -94,10 +96,18 @@ pub(crate) fn assemble(
 /// The exact result of `pieces`: a vertex copy per exact point and umbrella
 /// of each shell.
 pub(crate) fn draft(arr: &Arrangement, pieces: &[Shell]) -> Draft {
-    let mut d = Draft::new(true);
+    let n_input = arr.n_vert[0] + arr.n_vert[1];
+    if arr.pts.len() > n_input {
+        arr.pts[n_input..].par_iter().for_each(|pt| {
+            let _ = pt.to_f64();
+        });
+    }
+    let total_faces: usize = pieces.iter().map(Vec::len).sum();
+    let mut d = Draft::with_capacity(true, total_faces);
     for piece in pieces {
-        let mut map: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut faces = vec![];
+        let mut map: FxHashMap<(u32, u32), u32> =
+            FxHashMap::with_capacity_and_hasher(piece.len() / 2 + 4, Default::default());
+        let mut faces = Vec::with_capacity(piece.len());
         for &(s, flip, umbrella) in piece {
             let sub = &arr.subs[s as usize];
             let v = [0, 1, 2].map(|c| {
@@ -111,7 +121,7 @@ pub(crate) fn draft(arr: &Arrangement, pieces: &[Shell]) -> Draft {
             d.triangles.push(if flip { [v[0], v[2], v[1]] } else { v });
             let f = &arr.faces[sub.face as usize];
             d.face_source.push((f.mesh, f.index));
-            let n = arr.planes[sub.face as usize].normal_f64();
+            let n = arr.face_normal_f64(sub.face as usize);
             d.normal.push(if flip { n.map(|x| -x) } else { n });
         }
         d.shells.push(faces);
@@ -130,15 +140,20 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
         let v = arr.subs[s as usize].v;
         if flip { [v[0], v[2], v[1]] } else { v }
     };
-    let mut at: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-    for k in 0..piece.len() {
-        let t = tri(k);
-        for e in 0..3 {
-            at.entry(ekey(t[e], t[(e + 1) % 3]))
-                .or_default()
-                .push(k as u32);
-        }
-    }
+    let mut edge_list: Vec<(u64, u32)> = vec![(0, 0); 3 * piece.len()];
+    edge_list
+        .par_chunks_mut(3)
+        .enumerate()
+        .for_each(|(k, slot)| {
+            let (s, flip) = piece[k];
+            let v = arr.subs[s as usize].v;
+            let t = if flip { [v[0], v[2], v[1]] } else { v };
+            slot[0] = (pack_edge(t[0], t[1]), k as u32);
+            slot[1] = (pack_edge(t[1], t[2]), k as u32);
+            slot[2] = (pack_edge(t[2], t[0]), k as u32);
+        });
+    edge_list.par_sort_unstable();
+
     let mut parent = UnionFind::new(piece.len());
     let mut corners = UnionFind::new(3 * piece.len());
     let corner = |k: u32, p: u32| {
@@ -150,17 +165,34 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
         corners.union(corner(f, p), corner(g, p));
         corners.union(corner(f, q), corner(g, q));
     };
-    let mut keys: Vec<(u32, u32)> = at.keys().copied().collect();
-    keys.sort_unstable();
-    for (p, q) in keys {
-        let ks = &at[&(p, q)];
-        if ks.len() == 2 {
-            link(&mut parent, &mut corners, ks[0], ks[1], p, q);
+
+    let mut i = 0usize;
+    let mut ks: Vec<u32> = vec![];
+    while i < edge_list.len() {
+        let key = edge_list[i].0;
+        let start = i;
+        i += 1;
+        while i < edge_list.len() && edge_list[i].0 == key {
+            i += 1;
+        }
+        let run_len = i - start;
+        if run_len < 2 {
             continue;
         }
-        if ks.len() < 2 {
+        let (p, q) = unpack_edge(key);
+        if run_len == 2 {
+            link(
+                &mut parent,
+                &mut corners,
+                edge_list[start].1,
+                edge_list[start + 1].1,
+                p,
+                q,
+            );
             continue;
         }
+        ks.clear();
+        ks.extend(edge_list[start..i].iter().map(|&(_, k)| k));
         let d = hp::direction(&arr.pts[p as usize], &arr.pts[q as usize]);
         let forward: Vec<bool> = ks
             .iter()
@@ -174,7 +206,8 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
             .zip(&forward)
             .map(|(&k, &fwd)| {
                 let (s, flip) = piece[k as usize];
-                let n = arr.planes[arr.subs[s as usize].face as usize]
+                let n = arr
+                    .plane(arr.subs[s as usize].face as usize)
                     .normal_exp()
                     .clone();
                 if flip == fwd { n.map(|x| x.neg()) } else { n }
@@ -195,17 +228,21 @@ pub(crate) fn shells(arr: &Arrangement, piece: &Piece) -> Result<Vec<Shell>> {
             }
         }
     }
-    let mut index: HashMap<u32, usize> = HashMap::new();
+
+    let mut index = vec![u32::MAX; piece.len()];
     let mut out: Vec<Shell> = vec![];
     for (k, &(s, flip)) in piece.iter().enumerate() {
-        let r = parent.find(k as u32);
-        let next = out.len();
-        let i = *index.entry(r).or_insert(next);
-        if i == out.len() {
+        let r = parent.find(k as u32) as usize;
+        let slot = if index[r] == u32::MAX {
+            let id = out.len() as u32;
+            index[r] = id;
             out.push(vec![]);
-        }
+            id as usize
+        } else {
+            index[r] as usize
+        };
         let umbrella = [0, 1, 2].map(|c| corners.find(3 * k as u32 + c));
-        out[i].push((s, flip, umbrella));
+        out[slot].push((s, flip, umbrella));
     }
     Ok(out)
 }
@@ -280,8 +317,15 @@ pub(crate) fn is_closed_result(mesh: &Mesh) -> Result<bool> {
 /// `mesh` when the rounding certified it as a solid. Exact results of solids
 /// are solids; a rounded result that the rounding operations could not
 /// certify is an error that carries the report and the mesh, never a return.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn solid_result(mesh: Mesh, certified: bool, what: &str) -> Result<Mesh> {
     round::certify(mesh, certified, what)
+}
+
+/// Like [`solid_result`] when `certified` already came from [`round::materialize`]
+/// on a closed draft, so `mesh`'s geometry has already passed `validate(0.0)`.
+pub(crate) fn solid_result_validated(mesh: Mesh, certified: bool, what: &str) -> Result<Mesh> {
+    round::certify_validated(mesh, certified, what)
 }
 
 fn keep_rule(op: Op, mesh: usize, st: Status) -> Option<bool> {
@@ -313,8 +357,12 @@ pub(crate) fn kept(arr: &Arrangement, op: Op) -> Result<Piece> {
 
 pub fn boolean(a: &Mesh, b: &Mesh, op: Op, opts: &BooleanOptions) -> Result<BooleanResult> {
     let labels = units::check_same("b", (&a.crs, &a.length_unit), (&b.crs, &b.length_unit))?;
-    let (a, ra) = prepare(a, "a", opts.repair)?;
-    let (b, rb) = prepare(b, "b", opts.repair)?;
+    let (a_res, b_res) = rayon::join(
+        || prepare(a, "a", opts.repair),
+        || prepare(b, "b", opts.repair),
+    );
+    let (a, ra) = a_res?;
+    let (b, rb) = b_res?;
     let (mesh, face_source, rounding, certified) = retry_with_conform(
         &a,
         &b,
@@ -338,7 +386,7 @@ pub fn boolean(a: &Mesh, b: &Mesh, op: Op, opts: &BooleanOptions) -> Result<Bool
             }
         },
     )?;
-    let mesh = solid_result(mesh, certified, "the exact result")?;
+    let mesh = solid_result_validated(mesh, certified, "the exact result")?;
     Ok(BooleanResult {
         mesh,
         face_source,

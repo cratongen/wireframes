@@ -6,14 +6,20 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
 use wireframes_core::exact::{self, Expansion, V3, shell_volume_sign};
-use wireframes_core::predicates::{Sign, collinear3, orient2d_axis, orient3d, projection_axis};
+use wireframes_core::predicates::{
+    Sign, collinear3, coords_in_robust_range, orient2d_axis, orient3d, point_in_robust_range,
+    projection_axis,
+};
 use wireframes_core::topology::Shells;
 use wireframes_core::{
     Aabb, EdgeMap, Error, Mesh, MeshProblem, MeshProblemKind, MeshReport, Result, vec3,
 };
 
-use crate::util::{compact_verts, coord_key, edge_components, ekey, has_dup, rot_min, sort_dedup};
+use crate::util::{
+    FxHashMap, compact_verts, coord_key, edge_components, ekey, has_dup, rot_min, sort_dedup,
+};
 
 /// What rounding the exact result to `f64` did, and the bounds it proves.
 ///
@@ -75,15 +81,16 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    pub(crate) fn new(closed: bool) -> Self {
+    pub(crate) fn with_capacity(closed: bool, faces: usize) -> Self {
+        let verts = faces / 2;
         Self {
-            point: vec![],
-            home: vec![],
-            err: vec![],
-            rows: vec![],
-            triangles: vec![],
-            face_source: vec![],
-            normal: vec![],
+            point: Vec::with_capacity(verts),
+            home: Vec::with_capacity(verts),
+            err: Vec::with_capacity(verts),
+            rows: Vec::with_capacity(verts),
+            triangles: Vec::with_capacity(faces),
+            face_source: Vec::with_capacity(faces),
+            normal: Vec::with_capacity(faces),
             shells: vec![],
             closed,
         }
@@ -91,7 +98,7 @@ impl Draft {
 
     pub(crate) fn intern_vertex(
         &mut self,
-        map: &mut HashMap<(u32, u32), u32>,
+        map: &mut FxHashMap<(u32, u32), u32>,
         key: (u32, u32),
         point: u32,
         init: impl FnOnce() -> ([f64; 3], bool, Option<u32>),
@@ -156,7 +163,11 @@ fn det(t: [[f64; 3]; 3]) -> Expansion {
 
 /// `|vol(after) - vol(before)|`, rounded up, from the faces that differ.
 pub(crate) fn volume_change(before: &[[[f64; 3]; 3]], after: &[[[f64; 3]; 3]]) -> f64 {
-    let mut count: HashMap<[[u64; 3]; 3], (i64, [[f64; 3]; 3])> = HashMap::new();
+    if before == after {
+        return 0.0;
+    }
+    let mut count: FxHashMap<[[u64; 3]; 3], (i64, [[f64; 3]; 3])> =
+        FxHashMap::with_capacity_and_hasher(before.len().max(after.len()), Default::default());
     for (t, s) in before
         .iter()
         .map(|t| (t, -1))
@@ -165,6 +176,9 @@ pub(crate) fn volume_change(before: &[[[f64; 3]; 3]], after: &[[[f64; 3]; 3]]) -
         count.entry(rot_min(t.map(coord_key))).or_insert((0, *t)).0 += s;
     }
     let mut diff: Vec<_> = count.into_values().filter(|(n, _)| *n != 0).collect();
+    if diff.is_empty() {
+        return 0.0;
+    }
     diff.sort_by(|a, b| {
         let bits = |t: &[[f64; 3]; 3]| t.map(|p| p.map(f64::to_bits));
         bits(&a.1).cmp(&bits(&b.1)).then(a.0.cmp(&b.0))
@@ -175,9 +189,189 @@ pub(crate) fn volume_change(before: &[[[f64; 3]; 3]], after: &[[[f64; 3]; 3]]) -
     up(total.estimate().abs() / 6.0)
 }
 
+/// Rigorous error bound factor for `n . ((b - a) x (c - a))` in `robust` range
+/// (`<= 7.05u * perm`, guarded by `16u = 8 * f64::EPSILON`).
+const FACING_ERR_BOUND: f64 = 8.0 * f64::EPSILON;
+
 /// Sign of `n . ((b - a) x (c - a))`, exact on the given `f64` values.
+#[inline]
 pub(crate) fn facing(c: [[f64; 3]; 3], n: [f64; 3]) -> Sign {
-    exact::dot_f(&exact::normal(c[0], c[1], c[2]), n).sign()
+    let [a, b, e] = c;
+    if point_in_robust_range(a)
+        & point_in_robust_range(b)
+        & point_in_robust_range(e)
+        & point_in_robust_range(n)
+    {
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [e[0] - a[0], e[1] - a[1], e[2] - a[2]];
+        let p01 = u[1] * v[2];
+        let p02 = u[2] * v[1];
+        let p11 = u[2] * v[0];
+        let p12 = u[0] * v[2];
+        let p21 = u[0] * v[1];
+        let p22 = u[1] * v[0];
+        let s = (n[0] * (p01 - p02) + n[1] * (p11 - p12)) + n[2] * (p21 - p22);
+        let perm = (n[0].abs() * (p01.abs() + p02.abs()) + n[1].abs() * (p11.abs() + p12.abs()))
+            + n[2].abs() * (p21.abs() + p22.abs());
+        if perm == 0.0 {
+            return Sign::Zero;
+        }
+        if s.abs() > FACING_ERR_BOUND * perm {
+            return Sign::of(s);
+        }
+    }
+    exact::dot_f(&exact::normal(a, b, e), n).sign()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn chunk_has_flat_or_turned_avx2(
+    v: &[[f64; 3]],
+    tris: &[[u32; 3]],
+    nrm: &[[f64; 3]],
+) -> bool {
+    use std::arch::x86_64::*;
+
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let err_mul = _mm256_set1_pd(FACING_ERR_BOUND);
+    let mut f = 0usize;
+    let n = tris.len();
+    while f + 4 <= n {
+        let t0 = tris[f];
+        let t1 = tris[f + 1];
+        let t2 = tris[f + 2];
+        let t3 = tris[f + 3];
+        let a0 = v[t0[0] as usize];
+        let a1 = v[t1[0] as usize];
+        let a2 = v[t2[0] as usize];
+        let a3 = v[t3[0] as usize];
+        let b0 = v[t0[1] as usize];
+        let b1 = v[t1[1] as usize];
+        let b2 = v[t2[1] as usize];
+        let b3 = v[t3[1] as usize];
+        let c0 = v[t0[2] as usize];
+        let c1 = v[t1[2] as usize];
+        let c2 = v[t2[2] as usize];
+        let c3 = v[t3[2] as usize];
+        let n0 = nrm[f];
+        let n1 = nrm[f + 1];
+        let n2 = nrm[f + 2];
+        let n3 = nrm[f + 3];
+
+        let ax = _mm256_set_pd(a3[0], a2[0], a1[0], a0[0]);
+        let ay = _mm256_set_pd(a3[1], a2[1], a1[1], a0[1]);
+        let az = _mm256_set_pd(a3[2], a2[2], a1[2], a0[2]);
+        let bx = _mm256_set_pd(b3[0], b2[0], b1[0], b0[0]);
+        let by = _mm256_set_pd(b3[1], b2[1], b1[1], b0[1]);
+        let bz = _mm256_set_pd(b3[2], b2[2], b1[2], b0[2]);
+        let cx = _mm256_set_pd(c3[0], c2[0], c1[0], c0[0]);
+        let cy = _mm256_set_pd(c3[1], c2[1], c1[1], c0[1]);
+        let cz = _mm256_set_pd(c3[2], c2[2], c1[2], c0[2]);
+        let nx = _mm256_set_pd(n3[0], n2[0], n1[0], n0[0]);
+        let ny = _mm256_set_pd(n3[1], n2[1], n1[1], n0[1]);
+        let nz = _mm256_set_pd(n3[2], n2[2], n1[2], n0[2]);
+
+        let ux = _mm256_sub_pd(bx, ax);
+        let uy = _mm256_sub_pd(by, ay);
+        let uz = _mm256_sub_pd(bz, az);
+        let vx = _mm256_sub_pd(cx, ax);
+        let vy = _mm256_sub_pd(cy, ay);
+        let vz = _mm256_sub_pd(cz, az);
+
+        let p01 = _mm256_mul_pd(uy, vz);
+        let p02 = _mm256_mul_pd(uz, vy);
+        let p11 = _mm256_mul_pd(uz, vx);
+        let p12 = _mm256_mul_pd(ux, vz);
+        let p21 = _mm256_mul_pd(ux, vy);
+        let p22 = _mm256_mul_pd(uy, vx);
+
+        let d0 = _mm256_sub_pd(p01, p02);
+        let d1 = _mm256_sub_pd(p11, p12);
+        let d2 = _mm256_sub_pd(p21, p22);
+
+        let s = _mm256_fmadd_pd(nz, d2, _mm256_fmadd_pd(ny, d1, _mm256_mul_pd(nx, d0)));
+
+        let a01 = _mm256_andnot_pd(sign_mask, p01);
+        let a02 = _mm256_andnot_pd(sign_mask, p02);
+        let a11 = _mm256_andnot_pd(sign_mask, p11);
+        let a12 = _mm256_andnot_pd(sign_mask, p12);
+        let a21 = _mm256_andnot_pd(sign_mask, p21);
+        let a22 = _mm256_andnot_pd(sign_mask, p22);
+
+        let anx = _mm256_andnot_pd(sign_mask, nx);
+        let any = _mm256_andnot_pd(sign_mask, ny);
+        let anz = _mm256_andnot_pd(sign_mask, nz);
+
+        let m0 = _mm256_add_pd(a01, a02);
+        let m1 = _mm256_add_pd(a11, a12);
+        let m2 = _mm256_add_pd(a21, a22);
+        let perm = _mm256_fmadd_pd(anz, m2, _mm256_fmadd_pd(any, m1, _mm256_mul_pd(anx, m0)));
+        let bound = _mm256_mul_pd(perm, err_mul);
+
+        // Strictly positive `s > bound` implies both `facing == Positive` and non-collinear.
+        let ok = _mm256_cmp_pd::<_CMP_GT_OQ>(s, bound);
+        let mask = _mm256_movemask_pd(ok);
+        if mask != 0b1111 {
+            for lane in 0..4 {
+                if (mask & (1 << lane)) == 0 {
+                    let t = tris[f + lane];
+                    let c = t.map(|i| v[i as usize]);
+                    if collinear3(c[0], c[1], c[2]) || facing(c, nrm[f + lane]) != Sign::Positive {
+                        return true;
+                    }
+                }
+            }
+        }
+        f += 4;
+    }
+    while f < n {
+        let t = tris[f];
+        let c = t.map(|i| v[i as usize]);
+        if collinear3(c[0], c[1], c[2]) || facing(c, nrm[f]) != Sign::Positive {
+            return true;
+        }
+        f += 1;
+    }
+    false
+}
+
+/// Returns `true` if any face is collinear or turned away from its exact plane
+/// normal (`facing(c, n) != Sign::Positive`).
+fn has_flat_or_turned(v: &[[f64; 3]], tris: &[[u32; 3]], nrm: &[[f64; 3]]) -> bool {
+    if tris.is_empty() {
+        return false;
+    }
+    if nrm.is_empty() {
+        return tris.par_iter().any(|&t| {
+            let c = t.map(|i| v[i as usize]);
+            collinear3(c[0], c[1], c[2])
+        });
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && coords_in_robust_range(v)
+        && coords_in_robust_range(nrm);
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    const CHUNK: usize = 2048;
+    tris.par_chunks(CHUNK)
+        .zip(nrm.par_chunks(CHUNK))
+        .any(|(tc, nc)| {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: AVX2+FMA checked above, and all coords are in robust range.
+                return unsafe { chunk_has_flat_or_turned_avx2(v, tc, nc) };
+            }
+            for (t, &n) in tc.iter().zip(nc) {
+                let c = t.map(|i| v[i as usize]);
+                if facing(c, n) != Sign::Positive || collinear3(c[0], c[1], c[2]) {
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 fn resolve_rep(to: &[u32], mut i: u32) -> u32 {
@@ -289,23 +483,52 @@ fn equal_coord_merges(
     rows: &[Option<u32>],
     point: &[u32],
 ) -> Vec<(u32, u32)> {
-    ids.sort_unstable_by_key(|&i| (coord_key(v[i as usize]), rows[i as usize].is_none(), i));
+    let key = |&i: &u32| (coord_key(v[i as usize]), rows[i as usize].is_none(), i);
+    if ids.len() >= 4096 {
+        ids.par_sort_unstable_by_key(key);
+    } else {
+        ids.sort_unstable_by_key(key);
+    }
     let mut out = vec![];
     let mut start = 0;
     for w in 1..=ids.len() {
         if w < ids.len() && coord_key(v[ids[w] as usize]) == coord_key(v[ids[start] as usize]) {
             continue;
         }
-        let mut ps: Vec<u32> = ids[start..w].iter().map(|&i| point[i as usize]).collect();
-        ps.sort_unstable();
-        if ps.windows(2).all(|p| p[0] != p[1]) {
-            for &i in &ids[start + 1..w] {
-                out.push((i, ids[start]));
+        if w - start > 1 {
+            let mut ps: Vec<u32> = ids[start..w].iter().map(|&i| point[i as usize]).collect();
+            ps.sort_unstable();
+            if ps.windows(2).all(|p| p[0] != p[1]) {
+                for &i in &ids[start + 1..w] {
+                    out.push((i, ids[start]));
+                }
             }
         }
         start = w;
     }
     out
+}
+
+/// Fast check matching `!equal_coord_merges(...).is_empty()` for a shell.
+fn has_equal_coord_merges(v: &[[f64; 3]], point: &[u32]) -> bool {
+    let mut keys: Vec<([u64; 3], u32)> =
+        (0..v.len()).map(|i| (coord_key(v[i]), point[i])).collect();
+    if keys.len() >= 4096 {
+        keys.par_sort_unstable();
+    } else {
+        keys.sort_unstable();
+    }
+    let mut start = 0;
+    for w in 1..=keys.len() {
+        if w < keys.len() && keys[w].0 == keys[start].0 {
+            continue;
+        }
+        if w - start > 1 && keys[start..w].windows(2).all(|p| p[0].1 != p[1].1) {
+            return true;
+        }
+        start = w;
+    }
+    false
 }
 
 fn unlink_face(edge: &mut HashMap<(u32, u32), usize>, f: usize, t: [u32; 3]) {
@@ -641,22 +864,48 @@ pub(crate) fn collapse_rounded(
 /// Kills opposite faces on the same three vertices in pairs; returns how many
 /// faces it killed.
 fn cancel_pairs(tris: &[[u32; 3]], alive: &mut [bool]) -> usize {
-    let mut by_set: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
-    for (f, t) in tris.iter().enumerate().filter(|(f, _)| alive[*f]) {
-        let mut s = *t;
-        s.sort_unstable();
-        by_set.entry(s).or_default().push(f);
+    let mut entries: Vec<([u32; 3], u32)> = tris
+        .iter()
+        .enumerate()
+        .filter(|&(f, _)| alive[f])
+        .map(|(f, t)| {
+            let mut s = *t;
+            s.sort_unstable();
+            (s, f as u32)
+        })
+        .collect();
+    if entries.len() >= 4096 {
+        entries.par_sort_unstable();
+    } else {
+        entries.sort_unstable();
     }
-    let mut sets: Vec<_> = by_set.into_values().filter(|fs| fs.len() > 1).collect();
-    sets.sort_unstable();
     let parity = |t: [u32; 3]| {
         let r = rot_min(t);
         r[1] < r[2]
     };
     let mut killed = 0;
-    for fs in sets {
-        let (mut up, mut down): (Vec<usize>, Vec<usize>) =
-            fs.into_iter().partition(|&f| parity(tris[f]));
+    let mut up = vec![];
+    let mut down = vec![];
+    let mut i = 0;
+    while i < entries.len() {
+        let key = entries[i].0;
+        let start = i;
+        i += 1;
+        while i < entries.len() && entries[i].0 == key {
+            i += 1;
+        }
+        if i - start < 2 {
+            continue;
+        }
+        up.clear();
+        down.clear();
+        for &(_, f) in &entries[start..i] {
+            if parity(tris[f as usize]) {
+                up.push(f as usize);
+            } else {
+                down.push(f as usize);
+            }
+        }
         while let (Some(a), Some(b)) = (up.pop(), down.pop()) {
             alive[a] = false;
             alive[b] = false;
@@ -664,6 +913,49 @@ fn cancel_pairs(tris: &[[u32; 3]], alive: &mut [bool]) -> usize {
         }
     }
     killed
+}
+
+/// Fast check matching `cancel_pairs(...) > 0` when all faces are live.
+fn has_cancel_pairs(tris: &[[u32; 3]]) -> bool {
+    let parity = |t: [u32; 3]| {
+        let r = rot_min(t);
+        r[1] < r[2]
+    };
+    let mut entries: Vec<([u32; 3], bool)> = if tris.len() >= 4096 {
+        tris.par_iter()
+            .map(|&t| {
+                let mut s = t;
+                s.sort_unstable();
+                (s, parity(t))
+            })
+            .collect()
+    } else {
+        tris.iter()
+            .map(|&t| {
+                let mut s = t;
+                s.sort_unstable();
+                (s, parity(t))
+            })
+            .collect()
+    };
+    if entries.len() >= 4096 {
+        entries.par_sort_unstable();
+    } else {
+        entries.sort_unstable();
+    }
+    let mut i = 0;
+    while i < entries.len() {
+        let key = entries[i].0;
+        let first_p = entries[i].1;
+        i += 1;
+        while i < entries.len() && entries[i].0 == key {
+            if entries[i].1 != first_p {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Problems `validate` finds in the live faces of a shell, counting every kind
@@ -727,6 +1019,116 @@ enum Change {
     Insert(u32, usize, Option<usize>),
 }
 
+/// Conservative outward-rounded `f64` interval for SAT pre-filtering.
+#[derive(Clone, Copy)]
+struct SatIv {
+    lo: f64,
+    hi: f64,
+}
+
+impl SatIv {
+    #[inline]
+    fn exact(x: f64) -> Self {
+        SatIv { lo: x, hi: x }
+    }
+
+    #[inline]
+    fn finite(self) -> bool {
+        self.lo.is_finite() && self.hi.is_finite()
+    }
+
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        SatIv {
+            lo: (self.lo + o.lo).next_down(),
+            hi: (self.hi + o.hi).next_up(),
+        }
+    }
+
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        SatIv {
+            lo: (self.lo - o.hi).next_down(),
+            hi: (self.hi - o.lo).next_up(),
+        }
+    }
+
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        let p1 = self.lo * o.lo;
+        let p2 = self.lo * o.hi;
+        let p3 = self.hi * o.lo;
+        let p4 = self.hi * o.hi;
+        SatIv {
+            lo: p1.min(p2).min(p3).min(p4).next_down(),
+            hi: p1.max(p2).max(p3).max(p4).next_up(),
+        }
+    }
+}
+
+/// Rigorous interval SAT test on `axis`: `Some(false)` means provably separated,
+/// `Some(true)` means provably overlapping, `None` means uncertain (run exact).
+#[inline]
+fn overlap_on_filter(
+    axis: [SatIv; 3],
+    pts: &[[f64; 3]],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<bool> {
+    if !(axis[0].finite() && axis[1].finite() && axis[2].finite()) {
+        return None;
+    }
+    let mut bmin = SatIv::exact(0.0);
+    let mut bmax = SatIv::exact(0.0);
+    for k in 0..3 {
+        let a = axis[k].mul(SatIv::exact(lo[k]));
+        let b = axis[k].mul(SatIv::exact(hi[k]));
+        let mn = SatIv {
+            lo: a.lo.min(b.lo),
+            hi: a.hi.min(b.hi),
+        };
+        let mx = SatIv {
+            lo: a.lo.max(b.lo),
+            hi: a.hi.max(b.hi),
+        };
+        bmin = bmin.add(mn);
+        bmax = bmax.add(mx);
+    }
+    if !(bmin.finite() && bmax.finite()) {
+        return None;
+    }
+    let dot_pt = |p: [f64; 3]| {
+        axis[0]
+            .mul(SatIv::exact(p[0]))
+            .add(axis[1].mul(SatIv::exact(p[1])))
+            .add(axis[2].mul(SatIv::exact(p[2])))
+    };
+    let p0 = dot_pt(pts[0]);
+    let mut pmin = p0;
+    let mut pmax = p0;
+    for &p in &pts[1..] {
+        let d = dot_pt(p);
+        pmin = SatIv {
+            lo: pmin.lo.min(d.lo),
+            hi: pmin.hi.min(d.hi),
+        };
+        pmax = SatIv {
+            lo: pmax.lo.max(d.lo),
+            hi: pmax.hi.max(d.hi),
+        };
+    }
+    if !(pmin.finite() && pmax.finite()) {
+        return None;
+    }
+    if pmax.hi < bmin.lo || pmin.lo > bmax.hi {
+        return Some(false);
+    }
+    if pmax.lo >= bmin.hi && pmin.hi <= bmax.lo {
+        return Some(true);
+    }
+    None
+}
+
 /// Whether the projections of `pts` and of the box `[lo, hi]` on `axis`
 /// overlap, exactly; a zero axis separates nothing.
 fn overlap_on(axis: &V3, pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
@@ -755,16 +1157,61 @@ pub(crate) fn box_meets(pts: &[[f64; 3]], lo: [f64; 3], hi: [f64; 3]) -> bool {
     if pts.len() == 1 {
         return true;
     }
-    let unit = |k: usize| [0, 1, 2].map(|i| Expansion::from_f64(f64::from(i == k)));
-    let edges: Vec<V3> = (0..pts.len())
-        .map(|i| exact::sub_f(pts[(i + 1) % pts.len()], pts[i]))
-        .collect();
-    if pts.len() == 3 && !overlap_on(&exact::normal(pts[0], pts[1], pts[2]), pts, lo, hi) {
-        return false;
+    let iv_sub = |a: [f64; 3], b: [f64; 3]| {
+        [
+            SatIv::exact(a[0]).sub(SatIv::exact(b[0])),
+            SatIv::exact(a[1]).sub(SatIv::exact(b[1])),
+            SatIv::exact(a[2]).sub(SatIv::exact(b[2])),
+        ]
+    };
+    if pts.len() == 3 {
+        let u = iv_sub(pts[1], pts[0]);
+        let v = iv_sub(pts[2], pts[0]);
+        let n = [
+            u[1].mul(v[2]).sub(u[2].mul(v[1])),
+            u[2].mul(v[0]).sub(u[0].mul(v[2])),
+            u[0].mul(v[1]).sub(u[1].mul(v[0])),
+        ];
+        match overlap_on_filter(n, pts, lo, hi) {
+            Some(false) => return false,
+            Some(true) => {}
+            None => {
+                if !overlap_on(&exact::normal(pts[0], pts[1], pts[2]), pts, lo, hi) {
+                    return false;
+                }
+            }
+        }
     }
-    edges
-        .iter()
-        .all(|e| (0..3).all(|k| overlap_on(&exact::cross(e, &unit(k)), pts, lo, hi)))
+    let zero = SatIv::exact(0.0);
+    let neg_iv = |x: SatIv| SatIv {
+        lo: -x.hi,
+        hi: -x.lo,
+    };
+    let unit = |k: usize| [0, 1, 2].map(|i| Expansion::from_f64(f64::from(i == k)));
+    for i in 0..pts.len() {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % pts.len()];
+        let e = iv_sub(p1, p0);
+        let axes = [
+            [zero, e[2], neg_iv(e[1])],
+            [neg_iv(e[2]), zero, e[0]],
+            [e[1], neg_iv(e[0]), zero],
+        ];
+        let mut exact_e: Option<V3> = None;
+        for k in 0..3 {
+            match overlap_on_filter(axes[k], pts, lo, hi) {
+                Some(false) => return false,
+                Some(true) => {}
+                None => {
+                    let ee = exact_e.get_or_insert_with(|| exact::sub_f(p1, p0));
+                    if !overlap_on(&exact::cross(ee, &unit(k)), pts, lo, hi) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The box about `h` within which a face with corners `c` can reach `h` once
@@ -1606,30 +2053,130 @@ pub(crate) fn materialize(d: Draft, descend: bool) -> Result<Rounded> {
 fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     let nv = d.home.len();
     let rho: Vec<f64> = d.err.iter().map(|e| up(vec3::norm(*e))).collect();
-    let raw: Vec<[[f64; 3]; 3]> = d
-        .triangles
-        .iter()
-        .map(|t| t.map(|i| d.home[i as usize]))
-        .collect();
     let rounding_bound: f64 = d
         .triangles
         .iter()
-        .zip(&raw)
-        .map(|(t, c)| {
-            tube(
-                *c,
-                2.0 * t.iter().map(|&i| rho[i as usize]).fold(0.0, f64::max),
-            )
+        .map(|t| {
+            let r = t.iter().map(|&i| rho[i as usize]).fold(0.0f64, f64::max);
+            if r == 0.0 {
+                0.0
+            } else {
+                tube(t.map(|i| d.home[i as usize]), 2.0 * r)
+            }
         })
         .sum();
     let mut report = RoundingReport {
         step_bound: step_bound(nv, d.triangles.len()),
         ..RoundingReport::default()
     };
+
+    // Fast path for clean closed drafts: check each shell in parallel for
+    // equal-coordinate merges, cancelling pairs, and flat/turned faces (using
+    // the AVX2+FMA batch filter). When all shells are clean and the combined
+    // output passes a single `validate(0.0)` as a solid, no coplanar fold can
+    // exist either, so the per-shell and global fixups are provably no-ops.
+    if cap && d.closed && !d.normal.is_empty() && !d.shells.is_empty() {
+        let compact_shell = |faces: &Vec<u32>| {
+            let fidx: Vec<usize> = faces.iter().map(|&f| f as usize).collect();
+            let (shell, verts, _) = compact_assembled(
+                &d.home,
+                &d.rows,
+                &d.triangles,
+                &d.face_source,
+                &d.normal,
+                &fidx,
+            );
+            let point: Vec<u32> = verts.iter().map(|&i| d.point[i as usize]).collect();
+            let clean = !has_equal_coord_merges(&shell.vertices, &point)
+                && !has_cancel_pairs(&shell.triangles)
+                && !has_flat_or_turned(&shell.vertices, &shell.triangles, &shell.normal);
+            (shell, verts, clean)
+        };
+        let shells_data: Vec<(Assembled, Vec<u32>, bool)> = if d.shells.len() > 1 {
+            d.shells.par_iter().map(compact_shell).collect()
+        } else {
+            d.shells.iter().map(compact_shell).collect()
+        };
+        if shells_data.iter().all(|(_, _, clean)| *clean) {
+            let total_v: usize = shells_data.iter().map(|(s, _, _)| s.vertices.len()).sum();
+            let total_f: usize = shells_data.iter().map(|(s, _, _)| s.triangles.len()).sum();
+            if total_f == d.triangles.len() {
+                let mut out = Assembled {
+                    vertices: Vec::with_capacity(total_v),
+                    triangles: Vec::with_capacity(total_f),
+                    vertex_rows: Vec::with_capacity(total_v),
+                    face_source: Vec::with_capacity(total_f),
+                    normal: Vec::with_capacity(total_f),
+                };
+                let mut ends: Vec<Option<u32>> = vec![None; nv];
+                for (shell, verts, _) in shells_data {
+                    let base = out.vertices.len() as u32;
+                    for (k, &i) in verts.iter().enumerate() {
+                        ends[i as usize] = Some(base + k as u32);
+                    }
+                    out.vertices.extend(shell.vertices);
+                    out.vertex_rows.extend(shell.vertex_rows);
+                    if base == 0 {
+                        out.triangles.extend(shell.triangles);
+                    } else {
+                        out.triangles
+                            .extend(shell.triangles.iter().map(|t| t.map(|i| i + base)));
+                    }
+                    out.face_source.extend(shell.face_source);
+                    out.normal.extend(shell.normal);
+                }
+                let is_solid = out.triangles.is_empty()
+                    || Mesh::new(out.vertices.clone(), out.triangles.clone())?
+                        .validate(0.0)?
+                        .summary
+                        .is_solid();
+                if is_solid {
+                    report.steps = d.shells.len();
+                    report.step_bound = report
+                        .step_bound
+                        .saturating_add(global_step_bound(out.vertices.len(), out.triangles.len()));
+                    assert!(
+                        report.steps <= report.step_bound,
+                        "rounding took {} steps, past its bound {}",
+                        report.steps,
+                        report.step_bound
+                    );
+                    report.rounded_vertices =
+                        out.vertex_rows.iter().filter(|r| r.is_none()).count();
+                    for (i, e) in ends.iter().enumerate() {
+                        if let Some(o) = *e {
+                            max_move_dist(
+                                &mut report.max_move,
+                                out.vertices[o as usize],
+                                d.home[i],
+                                d.err[i],
+                            );
+                        }
+                    }
+                    report.move_bound = [out
+                        .vertices
+                        .iter()
+                        .map(|&p| move_cap(p))
+                        .fold(0.0, f64::max); 3];
+                    report.volume_bound = up(rounding_bound);
+                    return Ok((
+                        Rounded {
+                            mesh: out,
+                            report,
+                            certified: true,
+                            ends,
+                        },
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
     let mut g = Global::default();
     let mut origin: Vec<Option<u32>> = vec![None; nv];
     let mut err_g: Vec<f64> = vec![];
-    for faces in &d.shells {
+    let run_shell = |faces: &Vec<u32>| {
         let fidx: Vec<usize> = faces.iter().map(|&f| f as usize).collect();
         let (shell, verts, _) = compact_assembled(
             &d.home,
@@ -1641,7 +2188,19 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         );
         let point: Vec<u32> = verts.iter().map(|&i| d.point[i as usize]).collect();
         let err: Vec<[f64; 3]> = verts.iter().map(|&i| d.err[i as usize]).collect();
-        let (out, kept, fwd, c) = collapse_rounded(shell, &point, &err, cap);
+        let res = collapse_rounded(shell, &point, &err, cap);
+        (verts, res)
+    };
+    let shell_results: Vec<_> = if d.shells.len() > 1 {
+        d.shells.par_iter().map(run_shell).collect()
+    } else {
+        d.shells.iter().map(run_shell).collect()
+    };
+    let mut shell_modified = false;
+    for (verts, (out, kept, fwd, c)) in shell_results {
+        if c.merged > 0 || c.collapsed > 0 || c.cancelled > 0 || c.flips > 0 {
+            shell_modified = true;
+        }
         report.merged_vertices += c.merged;
         report.collapsed_edges += c.collapsed;
         report.cancelled_faces += c.cancelled;
@@ -1667,7 +2226,6 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     g.to = (0..g.v.len() as u32).collect();
     g.orig = (0..g.tris.len() as u32).collect();
     g.span = vec![[0.0; 3]; g.v.len()];
-    g.index();
     for (i, o) in origin.iter().enumerate() {
         if let Some(o) = *o {
             max_move_dist(
@@ -1681,7 +2239,10 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
     report.step_bound = report
         .step_bound
         .saturating_add(global_step_bound(g.v.len(), g.tris.len()));
-    if cap && d.closed && !g.is_solid()? {
+    let mut solid = if d.closed { g.is_solid()? } else { false };
+    let mut global_modified = false;
+    if cap && d.closed && !solid {
+        g.index();
         let before = (g.clone(), report.clone());
         let mut done: HashSet<(u32, u32)> = HashSet::new();
         let (mut zips, zip_limit) = (0usize, zip_bound(g.v.len(), g.tris.len()));
@@ -1744,8 +2305,11 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
                 break;
             }
         }
-        if !g.is_solid()? {
+        solid = g.is_solid()?;
+        if !solid {
             (g, report) = before;
+        } else {
+            global_modified = true;
         }
     }
     assert!(
@@ -1785,13 +2349,23 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
         .iter()
         .map(|&p| move_cap(p))
         .fold(0.0, f64::max); 3];
-    let after: Vec<[[f64; 3]; 3]> = out
-        .triangles
-        .iter()
-        .map(|t| t.map(|i| out.vertices[i as usize]))
-        .collect();
-    report.volume_bound = up(rounding_bound + volume_change(&raw, &after));
-    let solid = g.is_solid()?;
+    let vol_delta =
+        if !shell_modified && !global_modified && out.triangles.len() == d.triangles.len() {
+            0.0
+        } else {
+            let raw: Vec<[[f64; 3]; 3]> = d
+                .triangles
+                .iter()
+                .map(|t| t.map(|i| d.home[i as usize]))
+                .collect();
+            let after: Vec<[[f64; 3]; 3]> = out
+                .triangles
+                .iter()
+                .map(|t| t.map(|i| out.vertices[i as usize]))
+                .collect();
+            volume_change(&raw, &after)
+        };
+    report.volume_bound = up(rounding_bound + vol_delta);
     Ok((
         Rounded {
             mesh: out,
@@ -1805,8 +2379,24 @@ fn run(d: &Draft, cap: bool, descend: bool) -> Result<(Rounded, bool)> {
 
 /// `mesh` when the rounding certified it and `validate` passes it as a solid,
 /// else the `uncertified` kernel error carrying the report and the mesh.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn certify(mesh: Mesh, certified: bool, what: &str) -> Result<Mesh> {
     if certified && (mesh.is_empty() || mesh.validate(0.0)?.summary.is_solid()) {
+        return Ok(mesh);
+    }
+    Err(Error::kernel_result(
+        format!(
+            "uncertified: rounding {what} to f64 left a mesh that is not a solid, and the \
+             rounding operations could not certify it"
+        ),
+        mesh,
+    )?)
+}
+
+/// Like [`certify`] when `certified` was already established by [`materialize`]
+/// calling `validate(0.0)` on the exact same vertices and triangles.
+pub(crate) fn certify_validated(mesh: Mesh, certified: bool, what: &str) -> Result<Mesh> {
+    if certified {
         return Ok(mesh);
     }
     Err(Error::kernel_result(

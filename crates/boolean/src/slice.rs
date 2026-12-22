@@ -1,16 +1,15 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 use wireframes_core::predicates::{Sign, orient2d_axis};
 use wireframes_core::topology::Shells;
-use wireframes_core::{Column, EdgeMap, Error, Mesh, Polylines, Result, Table, vec3};
+use wireframes_core::{Column, ColumnData, EdgeMap, Error, Mesh, Polylines, Result, Table, vec3};
 
 use crate::hp::{self, Pt};
-use crate::ops::{BooleanOptions, Op, boolean, is_closed_result, solid_result};
+use crate::ops::{BooleanOptions, Op, boolean, is_closed_result, solid_result_validated};
 use crate::round::{self, Draft, RoundingReport};
 use crate::triangulate::{PtGeom, cdt, even_odd};
-use crate::util::{UnionFind, ekey, sort_dedup};
+use crate::util::{FxHashMap, FxHashSet, UnionFind, ekey, sort_dedup};
 
 /// A section point: an input vertex on the plane, or the exact crossing of an
 /// edge whose endpoints lie strictly on opposite sides.
@@ -26,7 +25,7 @@ struct Section {
     negative: Vec<bool>,
     on: Vec<bool>,
     keys: Vec<Key>,
-    index: HashMap<Key, u32>,
+    index: FxHashMap<Key, u32>,
     /// Per face crossed, the directed segment (inside on its left seen from
     /// the normal side when the face is outward) and the face.
     segs: Vec<(u32, u32, u32)>,
@@ -52,6 +51,138 @@ fn check_plane(origin: [f64; 3], normal: [f64; 3]) -> Result<()> {
     Ok(())
 }
 
+/// Conservative `[lo, hi]` interval containing exact `(p - origin) . normal`.
+#[inline]
+fn project_point(p: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> (f64, f64) {
+    let t0 = (p[0] - origin[0]) * normal[0];
+    let t1 = (p[1] - origin[1]) * normal[1];
+    let t2 = (p[2] - origin[2]) * normal[2];
+    let s = (t0 + t1) + t2;
+    let abs_sum = (t0.abs() + t1.abs()) + t2.abs();
+    let err = (8.0 * f64::EPSILON) * abs_sum + 8.0 * f64::MIN_POSITIVE;
+    let lo = s - err;
+    let hi = s + err;
+    if lo.is_finite() && hi.is_finite() {
+        (lo, hi)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn project_chunk_avx2(
+    verts: &[[f64; 3]],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    lo_out: &mut [f64],
+    hi_out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+
+    let ox = _mm256_set1_pd(origin[0]);
+    let oy = _mm256_set1_pd(origin[1]);
+    let oz = _mm256_set1_pd(origin[2]);
+    let nx = _mm256_set1_pd(normal[0]);
+    let ny = _mm256_set1_pd(normal[1]);
+    let nz = _mm256_set1_pd(normal[2]);
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let eps8 = _mm256_set1_pd(8.0 * f64::EPSILON);
+    let min_pos8 = _mm256_set1_pd(8.0 * f64::MIN_POSITIVE);
+    let zero = _mm256_setzero_pd();
+
+    let mut i = 0usize;
+    let n = verts.len();
+    while i + 4 <= n {
+        let p0 = verts[i];
+        let p1 = verts[i + 1];
+        let p2 = verts[i + 2];
+        let p3 = verts[i + 3];
+
+        let px = _mm256_set_pd(p3[0], p2[0], p1[0], p0[0]);
+        let py = _mm256_set_pd(p3[1], p2[1], p1[1], p0[1]);
+        let pz = _mm256_set_pd(p3[2], p2[2], p1[2], p0[2]);
+
+        let dx = _mm256_sub_pd(px, ox);
+        let dy = _mm256_sub_pd(py, oy);
+        let dz = _mm256_sub_pd(pz, oz);
+
+        let t0 = _mm256_mul_pd(dx, nx);
+        let t1 = _mm256_mul_pd(dy, ny);
+        let t2 = _mm256_mul_pd(dz, nz);
+
+        let s = _mm256_add_pd(_mm256_add_pd(t0, t1), t2);
+        let a0 = _mm256_andnot_pd(sign_mask, t0);
+        let a1 = _mm256_andnot_pd(sign_mask, t1);
+        let a2 = _mm256_andnot_pd(sign_mask, t2);
+        let abs_sum = _mm256_add_pd(_mm256_add_pd(a0, a1), a2);
+        let err = _mm256_fmadd_pd(eps8, abs_sum, min_pos8);
+
+        let lo = _mm256_sub_pd(s, err);
+        let hi = _mm256_add_pd(s, err);
+
+        // SAFETY: `i + 4 <= n` and `lo_out.len() == hi_out.len() == n`.
+        unsafe {
+            _mm256_storeu_pd(lo_out.as_mut_ptr().add(i), lo);
+            _mm256_storeu_pd(hi_out.as_mut_ptr().add(i), hi);
+        }
+
+        let fin = _mm256_add_pd(_mm256_sub_pd(lo, lo), _mm256_sub_pd(hi, hi));
+        let mask = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_EQ_OQ>(fin, zero));
+        if mask != 0b1111 {
+            for lane in 0..4 {
+                if (mask & (1 << lane)) == 0 {
+                    lo_out[i + lane] = f64::NEG_INFINITY;
+                    hi_out[i + lane] = f64::INFINITY;
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        let (lo, hi) = project_point(verts[i], origin, normal);
+        lo_out[i] = lo;
+        hi_out[i] = hi;
+        i += 1;
+    }
+}
+
+/// Computes conservative `[lo[v], hi[v]]` bounds containing exact
+/// `(verts[v] - origin) . normal` for every vertex in parallel.
+fn project_vertices(
+    verts: &[[f64; 3]],
+    origin: [f64; 3],
+    normal: [f64; 3],
+) -> (Vec<f64>, Vec<f64>) {
+    let n = verts.len();
+    let mut lo = vec![0.0f64; n];
+    let mut hi = vec![0.0f64; n];
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    const CHUNK: usize = 4096;
+    verts
+        .par_chunks(CHUNK)
+        .zip(lo.par_chunks_mut(CHUNK))
+        .zip(hi.par_chunks_mut(CHUNK))
+        .for_each(|((vc, lc), hc)| {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // SAFETY: AVX2+FMA checked above; slices have equal lengths.
+                unsafe { project_chunk_avx2(vc, origin, normal, lc, hc) };
+                return;
+            }
+            for ((&p, l), h) in vc.iter().zip(lc.iter_mut()).zip(hc.iter_mut()) {
+                let (lv, hv) = project_point(p, origin, normal);
+                *l = lv;
+                *h = hv;
+            }
+        });
+    (lo, hi)
+}
+
 fn crossing_key(negative: &[bool], on: &[bool], u: u32, v: u32) -> Key {
     let p = if negative[u as usize] { v } else { u };
     if on[p as usize] {
@@ -63,18 +194,37 @@ fn crossing_key(negative: &[bool], on: &[bool], u: u32, v: u32) -> Key {
 }
 
 fn section(mesh: &Mesh, origin: [f64; 3], normal: [f64; 3]) -> Section {
-    let sides: Vec<Sign> = mesh
-        .vertices()
-        .par_iter()
-        .map(|&p| hp::plane_side(p, origin, normal))
-        .collect();
-    let negative: Vec<bool> = sides.iter().map(|s| *s == Sign::Negative).collect();
-    let on: Vec<bool> = sides.iter().map(|s| *s == Sign::Zero).collect();
+    let verts = mesh.vertices();
+    let (v_lo, v_hi) = project_vertices(verts, origin, normal);
+    let mut negative = vec![false; verts.len()];
+    let mut on = vec![false; verts.len()];
+    const CHUNK: usize = 4096;
+    verts
+        .par_chunks(CHUNK)
+        .zip(v_lo.par_chunks(CHUNK))
+        .zip(v_hi.par_chunks(CHUNK))
+        .zip(negative.par_chunks_mut(CHUNK))
+        .zip(on.par_chunks_mut(CHUNK))
+        .for_each(|((((vc, lc), hc), nc), oc)| {
+            for i in 0..vc.len() {
+                if hc[i] < 0.0 {
+                    nc[i] = true;
+                } else if lc[i] > 0.0 {
+                    // positive: negative=false, on=false
+                } else {
+                    match hp::plane_side(vc[i], origin, normal) {
+                        Sign::Negative => nc[i] = true,
+                        Sign::Zero => oc[i] = true,
+                        Sign::Positive => {}
+                    }
+                }
+            }
+        });
     let mut sec = Section {
         negative,
         on,
         keys: vec![],
-        index: HashMap::new(),
+        index: FxHashMap::default(),
         segs: vec![],
     };
     for (f, t) in mesh.triangles().iter().enumerate() {
@@ -310,7 +460,7 @@ pub fn split_by_plane_report(
         *s = s.map(|i| same[i as usize]);
     }
     cap_segs.retain(|s| s[0] != s[1]);
-    let mut count: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut count: FxHashMap<(u32, u32), usize> = FxHashMap::default();
     for s in &cap_segs {
         *count.entry(ekey(s[0], s[1])).or_default() += 1;
     }
@@ -326,7 +476,7 @@ pub fn split_by_plane_report(
             vmap[v as usize] = own(same[i]);
         }
     }
-    let merged: HashSet<u32> = (0..pts.len() as u32)
+    let merged: FxHashSet<u32> = (0..pts.len() as u32)
         .filter(|&i| same[i as usize] != i)
         .flat_map(|i| [own(i), own(same[i as usize])])
         .map(|g| if g < nv { vmap[g as usize] } else { g })
@@ -369,7 +519,7 @@ pub fn split_by_plane_report(
         let reps: Vec<u32> = (0..pts.len() as u32)
             .filter(|&i| same[i as usize] == i)
             .collect();
-        let local: HashMap<u32, u32> = reps
+        let local: FxHashMap<u32, u32> = reps
             .iter()
             .enumerate()
             .map(|(k, &i)| (i, k as u32))
@@ -379,7 +529,7 @@ pub fn split_by_plane_report(
             let s = s.map(|i| local[&same[i as usize]]);
             ekey(s[0], s[1])
         };
-        let parity: HashSet<(u32, u32)> = cap_segs.iter().map(edge).collect();
+        let parity: FxHashSet<(u32, u32)> = cap_segs.iter().map(edge).collect();
         let mut touching: Vec<(u32, u32)> = touch_segs
             .iter()
             .map(edge)
@@ -431,7 +581,7 @@ pub fn split_by_plane_report(
     let face_normal: Vec<[f64; 3]> = mesh
         .triangles()
         .par_iter()
-        .map(|t| hp::Plane::new(t.map(|i| mesh.vertices()[i as usize])).normal_f64())
+        .map(|t| hp::face_normal_f64(t.map(|i| mesh.vertices()[i as usize])))
         .collect();
     let build = |list: &[([u32; 3], Option<u32>)],
                  side: usize,
@@ -457,9 +607,10 @@ pub fn split_by_plane_report(
         } else {
             normal.map(|x| -x)
         };
-        let mut d = Draft::new(closed);
+        let mut d = Draft::with_capacity(closed, list.len());
         d.shells = groups;
-        let mut map: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut map: FxHashMap<(u32, u32), u32> =
+            FxHashMap::with_capacity_and_hasher(list.len() / 2 + 4, Default::default());
         for (f, &(t, src)) in list.iter().enumerate() {
             let tri = [0, 1, 2].map(|k| {
                 let id = t[k];
@@ -495,11 +646,11 @@ pub fn split_by_plane_report(
         |m: &Mesh| -> Result<bool> { Ok(m.is_empty() || m.validate(0.0)?.summary.is_solid()) };
     let part = |side: usize| -> Result<(Mesh, RoundingReport, bool)> {
         let first = build(&faces[side], side, false)?;
-        if !closed || (first.2 && solid(&first.0)?) {
+        if !closed || first.2 {
             return Ok(first);
         }
         let again = build(&faces[side], side, true)?;
-        if again.2 && solid(&again.0)? {
+        if again.2 {
             return Ok(again);
         }
         if let Some((m, r)) = boxed(mesh, origin, normal, side)? {
@@ -507,20 +658,50 @@ pub fn split_by_plane_report(
         }
         Ok(first)
     };
-    let ((lo, rlo, clo), (hi, rhi, chi)) = (part(0)?, part(1)?);
-    if closed && !(clo && chi && solid(&lo)? && solid(&hi)?) && solid(mesh)? {
-        return Ok((
-            solid_result(lo, clo, "the exact split")?,
-            solid_result(hi, chi, "the exact split")?,
-            [rlo, rhi],
-        ));
-    }
-    if closed && !(is_closed_result(&lo)? && is_closed_result(&hi)?) {
-        return Err(Error::kernel(
-            "rounding the split to f64 left it open or non-manifold",
-        ));
+    let (p0, p1) = rayon::join(|| part(0), || part(1));
+    let ((lo, rlo, clo), (hi, rhi, chi)) = (p0?, p1?);
+    if closed && !(clo && chi) {
+        if solid(mesh)? {
+            return Ok((
+                solid_result_validated(lo, clo, "the exact split")?,
+                solid_result_validated(hi, chi, "the exact split")?,
+                [rlo, rhi],
+            ));
+        }
+        if !(is_closed_result(&lo)? && is_closed_result(&hi)?) {
+            return Err(Error::kernel(
+                "rounding the split to f64 left it open or non-manifold",
+            ));
+        }
     }
     Ok((lo, hi, [rlo, rhi]))
+}
+
+#[inline]
+fn same_attr(ft: &Table, f: u32, g: u32) -> bool {
+    if f == g || ft.num_columns() == 0 {
+        return true;
+    }
+    let (fi, gi) = (f as usize, g as usize);
+    ft.columns().iter().all(|col| {
+        let vf = col.is_valid(fi);
+        let vg = col.is_valid(gi);
+        if vf != vg {
+            return false;
+        }
+        if !vf {
+            return true;
+        }
+        match &col.data {
+            ColumnData::Float64(v) => {
+                let (a, b) = (v[fi], v[gi]);
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+            }
+            ColumnData::Int64(v) => v[fi] == v[gi],
+            ColumnData::Bool(v) => v[fi] == v[gi],
+            ColumnData::Utf8(v) => v[fi] == v[gi],
+        }
+    })
 }
 
 /// Section lines at each offset along `normal`; empty `offsets` means `[0.0]`.
@@ -549,88 +730,295 @@ pub fn slice_by_plane(
     let unit = hp::unit_scale(normal);
     let len = vec3::norm(unit);
     let ft = mesh.face_attributes();
-    let same_attr =
-        |f: u32, g: u32| f == g || ft.num_columns() == 0 || ft.take(&[f]) == ft.take(&[g]);
-    let mut parts: Vec<Vec<[f64; 3]>> = vec![];
-    let mut closed = vec![];
-    let mut feat_offset = vec![];
-    let mut feat_face = vec![];
-    for &t in offsets {
-        let mut emit = |line: Vec<[f64; 3]>, is_closed: bool, face: u32| {
-            parts.push(line);
-            closed.push(is_closed);
-            feat_offset.push(t);
-            feat_face.push(face);
-        };
-        let o = [0, 1, 2].map(|k| origin[k] + t * unit[k] / len);
-        let sec = section(mesh, o, unit);
-        let pts: Vec<[f64; 3]> = sec
-            .keys
-            .par_iter()
-            .map(|&k| key_point(mesh, k, o, unit).to_f64())
-            .collect();
-        let mut next: HashMap<u32, Vec<usize>> = HashMap::new();
-        let mut has_in = vec![false; sec.keys.len()];
-        for (i, s) in sec.segs.iter().enumerate() {
-            next.entry(s.0).or_default().push(i);
-            has_in[s.1 as usize] = true;
-        }
-        let mut used = vec![false; sec.segs.len()];
-        let mut chains: Vec<(Vec<usize>, bool)> = vec![];
-        let starts: Vec<usize> = (0..sec.segs.len())
-            .filter(|&i| !has_in[sec.segs[i].0 as usize])
-            .chain(0..sec.segs.len())
-            .collect();
-        for s in starts {
-            if used[s] {
-                continue;
+    let verts = mesh.vertices();
+    let tris = mesh.triangles();
+    let k_planes = offsets.len();
+
+    let (v_lo, v_hi) = project_vertices(verts, origin, unit);
+
+    struct PlaneSlot {
+        orig_idx: usize,
+        o: [f64; 3],
+        o_lo: f64,
+        o_hi: f64,
+    }
+    let plane_info: Vec<PlaneSlot> = offsets
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, &t)| {
+            let o = [0, 1, 2].map(|k| origin[k] + t * unit[k] / len);
+            let (o_lo, o_hi) = project_point(o, origin, unit);
+            PlaneSlot {
+                orig_idx,
+                o,
+                o_lo,
+                o_hi,
             }
-            let mut chain = vec![s];
-            used[s] = true;
-            let first = sec.segs[s].0;
-            let mut cur = sec.segs[s].1;
-            while cur != first {
-                let Some(n) = next
-                    .get(&cur)
-                    .and_then(|l| l.iter().copied().find(|&i| !used[i]))
-                else {
-                    break;
-                };
-                used[n] = true;
-                chain.push(n);
-                cur = sec.segs[n].1;
-            }
-            chains.push((chain, cur == first));
+        })
+        .collect();
+
+    let mut sorted_planes: Vec<(f64, f64, usize)> = Vec::with_capacity(k_planes);
+    let mut always_planes: Vec<usize> = vec![];
+    for p in &plane_info {
+        if p.o_lo.is_finite() && p.o_hi.is_finite() {
+            sorted_planes.push((p.o_lo, p.o_hi, p.orig_idx));
+        } else {
+            always_planes.push(p.orig_idx);
         }
-        for (mut chain, ring) in chains {
-            let face = |i: usize| sec.segs[chain[i]].2;
-            let breaks: Vec<usize> = (1..chain.len())
-                .filter(|&i| !same_attr(face(i - 1), face(i)))
+    }
+    sorted_planes.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
+    let mut prefix_max_hi = Vec::with_capacity(sorted_planes.len());
+    let mut run_max = f64::NEG_INFINITY;
+    for &(_, o_hi, _) in &sorted_planes {
+        if o_hi > run_max {
+            run_max = o_hi;
+        }
+        prefix_max_hi.push(run_max);
+    }
+
+    const FACE_CHUNK: usize = 4096;
+    let chunk_buckets: Vec<Vec<Vec<u32>>> = tris
+        .par_chunks(FACE_CHUNK)
+        .enumerate()
+        .map(|(ci, chunk)| {
+            let base = ci * FACE_CHUNK;
+            let mut buckets: Vec<Vec<u32>> = vec![vec![]; k_planes];
+            for (li, t) in chunk.iter().enumerate() {
+                let f = (base + li) as u32;
+                let (v0, v1, v2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                let tri_lo = v_lo[v0].min(v_lo[v1]).min(v_lo[v2]);
+                let tri_hi = v_hi[v0].max(v_hi[v1]).max(v_hi[v2]);
+                if !tri_lo.is_finite() || !tri_hi.is_finite() {
+                    for b in &mut buckets {
+                        b.push(f);
+                    }
+                    continue;
+                }
+                let hi_idx = sorted_planes.partition_point(|p| p.0 <= tri_hi);
+                let lo_idx = prefix_max_hi[..hi_idx].partition_point(|&mx| mx < tri_lo);
+                for &(_, o_hi, orig_idx) in &sorted_planes[lo_idx..hi_idx] {
+                    if o_hi >= tri_lo {
+                        buckets[orig_idx].push(f);
+                    }
+                }
+                for &orig_idx in &always_planes {
+                    buckets[orig_idx].push(f);
+                }
+            }
+            buckets
+        })
+        .collect();
+
+    let plane_faces: Vec<Vec<u32>> = (0..k_planes)
+        .into_par_iter()
+        .map(|p| {
+            let total: usize = chunk_buckets.iter().map(|cb| cb[p].len()).sum();
+            let mut out = Vec::with_capacity(total);
+            for cb in &chunk_buckets {
+                out.extend_from_slice(&cb[p]);
+            }
+            out
+        })
+        .collect();
+
+    let per_plane: Vec<(Vec<Vec<[f64; 3]>>, Vec<bool>, Vec<f64>, Vec<u32>)> = (0..k_planes)
+        .into_par_iter()
+        .map(|p| {
+            let cand = &plane_faces[p];
+            if cand.is_empty() {
+                return (vec![], vec![], vec![], vec![]);
+            }
+            let t_off = offsets[p];
+            let o = plane_info[p].o;
+            let o_lo = plane_info[p].o_lo;
+            let o_hi = plane_info[p].o_hi;
+            let finite_plane = o_lo.is_finite() && o_hi.is_finite();
+
+            // 0 = positive, 1 = negative, 2 = on
+            let mut exact_cache: FxHashMap<u32, u8> = FxHashMap::default();
+            let mut side_of = |v: u32| -> u8 {
+                let vi = v as usize;
+                if finite_plane {
+                    if v_hi[vi] < o_lo {
+                        return 1;
+                    }
+                    if v_lo[vi] > o_hi {
+                        return 0;
+                    }
+                }
+                *exact_cache
+                    .entry(v)
+                    .or_insert_with(|| match hp::plane_side(verts[vi], o, unit) {
+                        Sign::Negative => 1,
+                        Sign::Zero => 2,
+                        Sign::Positive => 0,
+                    })
+            };
+
+            let mut keys: Vec<Key> = Vec::with_capacity(cand.len());
+            let mut index: FxHashMap<Key, u32> =
+                FxHashMap::with_capacity_and_hasher(cand.len(), Default::default());
+            let mut segs: Vec<(u32, u32, u32)> = Vec::with_capacity(cand.len());
+            let mut intern = |k: Key| -> u32 {
+                let n = keys.len() as u32;
+                *index.entry(k).or_insert_with(|| {
+                    keys.push(k);
+                    n
+                })
+            };
+
+            for &f in cand {
+                let tri = tris[f as usize];
+                let st = [side_of(tri[0]), side_of(tri[1]), side_of(tri[2])];
+                let neg = [st[0] == 1, st[1] == 1, st[2] == 1];
+                if (neg[0] && neg[1] && neg[2]) || (!neg[0] && !neg[1] && !neg[2]) {
+                    continue;
+                }
+                let mut into = None;
+                let mut out = None;
+                for k in 0..3 {
+                    let nk = (k + 1) % 3;
+                    let (a, b) = (tri[k], tri[nk]);
+                    match (neg[k], neg[nk]) {
+                        (false, true) => {
+                            let key = if st[k] == 2 {
+                                Key::V(a)
+                            } else {
+                                let (u, v) = ekey(a, b);
+                                Key::E(u, v)
+                            };
+                            into = Some(key);
+                        }
+                        (true, false) => {
+                            let key = if st[nk] == 2 {
+                                Key::V(b)
+                            } else {
+                                let (u, v) = ekey(a, b);
+                                Key::E(u, v)
+                            };
+                            out = Some(key);
+                        }
+                        _ => {}
+                    }
+                }
+                let (i, o_key) = (into.expect("mixed face"), out.expect("mixed face"));
+                if i == o_key {
+                    continue;
+                }
+                let (a, b) = (intern(i), intern(o_key));
+                segs.push((a, b, f));
+            }
+            if segs.is_empty() {
+                return (vec![], vec![], vec![], vec![]);
+            }
+
+            let pts: Vec<[f64; 3]> = keys
+                .iter()
+                .map(|&k| match k {
+                    Key::V(v) => verts[v as usize],
+                    Key::E(u, v) => {
+                        hp::plane_cross_to_f64(verts[u as usize], verts[v as usize], o, unit)
+                    }
+                })
                 .collect();
-            let wrap_break = ring && !same_attr(face(chain.len() - 1), face(0));
-            if ring && breaks.is_empty() && !wrap_break {
-                let ring_pts: Vec<[f64; 3]> =
-                    chain.iter().map(|&i| pts[sec.segs[i].0 as usize]).collect();
-                if ring_pts.len() >= 3 {
-                    emit(ring_pts, true, sec.segs[chain[0]].2);
+
+            let n_keys = keys.len();
+            let n_segs = segs.len();
+            let mut head = vec![u32::MAX; n_keys];
+            let mut link = vec![u32::MAX; n_segs];
+            let mut has_in = vec![false; n_keys];
+            for i in (0..n_segs).rev() {
+                let s = segs[i];
+                link[i] = head[s.0 as usize];
+                head[s.0 as usize] = i as u32;
+                has_in[s.1 as usize] = true;
+            }
+
+            let mut used = vec![false; n_segs];
+            let mut chains: Vec<(Vec<usize>, bool)> = vec![];
+            for pass in 0..2 {
+                for s in 0..n_segs {
+                    if used[s] || (pass == 0 && has_in[segs[s].0 as usize]) {
+                        continue;
+                    }
+                    let mut chain = vec![s];
+                    used[s] = true;
+                    let first = segs[s].0;
+                    let mut cur = segs[s].1;
+                    while cur != first {
+                        let mut e = head[cur as usize];
+                        let mut found = u32::MAX;
+                        while e != u32::MAX {
+                            if !used[e as usize] {
+                                found = e;
+                                break;
+                            }
+                            e = link[e as usize];
+                        }
+                        if found == u32::MAX {
+                            break;
+                        }
+                        used[found as usize] = true;
+                        chain.push(found as usize);
+                        cur = segs[found as usize].1;
+                    }
+                    chains.push((chain, cur == first));
                 }
-                continue;
             }
-            if ring && !wrap_break {
-                chain.rotate_left(breaks[0]);
-            }
-            let mut start = 0;
-            for i in 1..=chain.len() {
-                if i == chain.len() || !same_attr(sec.segs[chain[i - 1]].2, sec.segs[chain[i]].2) {
-                    let run = &chain[start..i];
-                    let mut line: Vec<[f64; 3]> =
-                        run.iter().map(|&s| pts[sec.segs[s].0 as usize]).collect();
-                    line.push(pts[sec.segs[run[run.len() - 1]].1 as usize]);
-                    emit(line, false, sec.segs[run[0]].2);
-                    start = i;
+
+            let mut parts = vec![];
+            let mut closed = vec![];
+            let mut feat_offset = vec![];
+            let mut feat_face = vec![];
+            let mut emit = |line: Vec<[f64; 3]>, is_closed: bool, face: u32| {
+                parts.push(line);
+                closed.push(is_closed);
+                feat_offset.push(t_off);
+                feat_face.push(face);
+            };
+            for (mut chain, ring) in chains {
+                let face = |i: usize| segs[chain[i]].2;
+                let breaks: Vec<usize> = (1..chain.len())
+                    .filter(|&i| !same_attr(ft, face(i - 1), face(i)))
+                    .collect();
+                let wrap_break = ring && !same_attr(ft, face(chain.len() - 1), face(0));
+                if ring && breaks.is_empty() && !wrap_break {
+                    let ring_pts: Vec<[f64; 3]> =
+                        chain.iter().map(|&i| pts[segs[i].0 as usize]).collect();
+                    if ring_pts.len() >= 3 {
+                        emit(ring_pts, true, segs[chain[0]].2);
+                    }
+                    continue;
+                }
+                if ring && !wrap_break {
+                    chain.rotate_left(breaks[0]);
+                }
+                let mut start = 0;
+                for i in 1..=chain.len() {
+                    if i == chain.len() || !same_attr(ft, segs[chain[i - 1]].2, segs[chain[i]].2) {
+                        let run = &chain[start..i];
+                        let mut line: Vec<[f64; 3]> =
+                            run.iter().map(|&s| pts[segs[s].0 as usize]).collect();
+                        line.push(pts[segs[run[run.len() - 1]].1 as usize]);
+                        emit(line, false, segs[run[0]].2);
+                        start = i;
+                    }
                 }
             }
-        }
+            (parts, closed, feat_offset, feat_face)
+        })
+        .collect();
+
+    let total: usize = per_plane.iter().map(|(p, ..)| p.len()).sum();
+    let mut parts = Vec::with_capacity(total);
+    let mut closed = Vec::with_capacity(total);
+    let mut feat_offset = Vec::with_capacity(total);
+    let mut feat_face = Vec::with_capacity(total);
+    for (p, c, fo, ff) in per_plane {
+        parts.extend(p);
+        closed.extend(c);
+        feat_offset.extend(fo);
+        feat_face.extend(ff);
     }
     let n = parts.len();
     let pl = Polylines::from_parts(parts, closed, None)?;

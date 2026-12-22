@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use wireframes_core::exact::{Expansion, quotient_estimate};
@@ -52,25 +53,32 @@ fn plan_box(t: &[P2; 3]) -> Aabb {
     Aabb::from_points(&t.map(p3))
 }
 
-fn check_height_field(m: &Mesh, name: &str) -> Result<Vec<bool>> {
+fn check_height_field(m: &Mesh, name: &str) -> Result<(Vec<bool>, Vec<[P2; 3]>, Bvh)> {
     let tris: Vec<[P2; 3]> = (0..m.n_faces() as u32)
+        .into_par_iter()
         .map(|f| plan(m.corners(f)))
         .collect();
-    let flat: Vec<bool> = tris.iter().map(|t| plan_sign(*t) == Sign::Zero).collect();
-    let boxes: Vec<Aabb> = tris.iter().map(plan_box).collect();
-    let mut pairs = vec![];
-    Bvh::new(&boxes).self_pairs(|i, j| pairs.push((i, j)));
-    let bad = pairs.par_iter().find_first(|&&(i, j)| {
-        !flat[i as usize]
+    let (flat, boxes): (Vec<bool>, Vec<Aabb>) = rayon::join(
+        || {
+            tris.par_iter()
+                .map(|t| plan_sign(*t) == Sign::Zero)
+                .collect()
+        },
+        || tris.par_iter().map(plan_box).collect(),
+    );
+    let bvh = Bvh::from_owned(boxes);
+    let bad = bvh.par_self_pairs(|i, j| {
+        (!flat[i as usize]
             && !flat[j as usize]
-            && interiors_overlap(tris[i as usize], tris[j as usize])
+            && interiors_overlap(tris[i as usize], tris[j as usize]))
+        .then_some((i, j))
     });
-    if let Some((i, j)) = bad {
+    if let Some(&(i, j)) = bad.first() {
         return Err(Error::invalid(format!(
             "{name} is not a height field: faces {i} and {j} overlap in plan"
         )));
     }
-    Ok(flat)
+    Ok((flat, tris, bvh))
 }
 
 struct Plan2<'a>(&'a [P2]);
@@ -136,78 +144,137 @@ struct Vert {
     line: (P2, P2),
 }
 
+const POLY_CAP: usize = 16;
+
+/// Stack-allocated convex polygon buffer (a triangle clipped by two triangles
+/// has at most 9 vertices, so `POLY_CAP = 16` never spills to the heap).
+#[derive(Clone)]
+struct Poly {
+    len: usize,
+    buf: [Option<Vert>; POLY_CAP],
+}
+
+impl Poly {
+    #[inline]
+    fn new() -> Self {
+        const NONE: Option<Vert> = None;
+        Poly {
+            len: 0,
+            buf: [NONE; POLY_CAP],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, v: Vert) {
+        debug_assert!(self.len < POLY_CAP);
+        self.buf[self.len] = Some(v);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.len > 0 {
+            self.len -= 1;
+            self.buf[self.len] = None;
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> &Vert {
+        self.buf[i].as_ref().expect("in bounds")
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut Vert> {
+        if self.len == 0 {
+            None
+        } else {
+            self.buf[self.len - 1].as_mut()
+        }
+    }
+}
+
 fn p3(p: P2) -> [f64; 3] {
     [p[0], p[1], 0.0]
 }
 
 /// Clips a counter-clockwise convex polygon to the closed left side of `a -> b`.
-fn clip(poly: Vec<Vert>, a: P2, b: P2) -> Vec<Vert> {
+fn clip(poly: &Poly, a: P2, b: P2) -> Poly {
     let n = poly.len();
     if n == 0 {
-        return poly;
+        return Poly::new();
     }
     let (ea, eb) = (Pt::E(p3(a)), Pt::E(p3(b)));
-    let side: Vec<Sign> = poly
-        .iter()
-        .map(|v| hp::orient2d(&ea, &eb, &v.p, 2))
-        .collect();
-    let mut out: Vec<Vert> = vec![];
+    let mut side = [Sign::Zero; POLY_CAP];
+    for i in 0..n {
+        side[i] = hp::orient2d(&ea, &eb, &poly.get(i).p, 2);
+    }
+    let mut out = Poly::new();
     for i in 0..n {
         let j = (i + 1) % n;
+        let vi = poly.get(i);
         if side[i] != Sign::Negative {
             let line = if side[i] == Sign::Zero && side[j] == Sign::Negative {
                 (a, b)
             } else {
-                poly[i].line
+                vi.line
             };
             out.push(Vert {
-                p: poly[i].p.clone(),
+                p: vi.p.clone(),
                 line,
             });
         }
         if side[i].times(side[j]) == Sign::Negative {
-            let (p, q) = poly[i].line;
+            let (p, q) = vi.line;
             out.push(Vert {
                 p: Pt::cross2d(p3(p), p3(q), p3(a), p3(b), 2),
                 line: if side[i] == Sign::Positive {
                     (a, b)
                 } else {
-                    poly[i].line
+                    vi.line
                 },
             });
         }
     }
-    let mut merged: Vec<Vert> = vec![];
-    for v in out {
+    let mut merged = Poly::new();
+    for i in 0..out.len() {
+        let v = out.buf[i].take().expect("present");
         match merged.last_mut() {
             Some(last) if hp::cmp_lex(&last.p, &v.p) == Ordering::Equal => last.line = v.line,
             _ => merged.push(v),
         }
     }
     while merged.len() > 1
-        && hp::cmp_lex(&merged[0].p, &merged[merged.len() - 1].p) == Ordering::Equal
+        && hp::cmp_lex(&merged.get(0).p, &merged.get(merged.len() - 1).p) == Ordering::Equal
     {
         merged.pop();
     }
     merged
 }
 
-fn clip_by_tri(mut poly: Vec<Vert>, t: [P2; 3]) -> Vec<Vert> {
+fn clip_by_tri(mut poly: Poly, t: [P2; 3]) -> Poly {
     let t = ccw(t);
     for e in 0..3 {
-        poly = clip(poly, t[e], t[(e + 1) % 3]);
+        poly = clip(&poly, t[e], t[(e + 1) % 3]);
     }
     poly
 }
 
-fn tri_poly(t: [P2; 3]) -> Vec<Vert> {
+fn tri_poly(t: [P2; 3]) -> Poly {
     let t = ccw(t);
-    (0..3)
-        .map(|k| Vert {
+    let mut poly = Poly::new();
+    for k in 0..3 {
+        poly.push(Vert {
             p: Pt::E(p3(t[k])),
             line: (t[k], t[(k + 1) % 3]),
-        })
-        .collect()
+        });
+    }
+    poly
 }
 
 /// Plan area and integral of `d` over a polygon given by f64 vertices and
@@ -271,66 +338,66 @@ fn crossing(di: f64, dj: f64) -> f64 {
 
 /// `[cut, fill, cut_area, fill_area, area]` over one plan cell.
 fn cell(
-    poly: &[Vert],
+    poly: &Poly,
     base: &Plane,
     design: &Plane,
     bc: [[f64; 3]; 3],
     dc: [[f64; 3]; 3],
     o: [f64; 3],
 ) -> [f64; 5] {
-    if poly.len() < 3 {
+    let n = poly.len();
+    if n < 3 {
         return [0.0; 5];
     }
     let local = |c: [[f64; 3]; 3]| c.map(|p| vec3::sub(p, o));
     let (bl, dl) = (local(bc), local(dc));
-    let raw_xy: Vec<P2> = poly
-        .iter()
-        .map(|v| {
-            let q = v.p.to_f64();
-            [q[0], q[1]]
-        })
-        .collect();
-    let xy: Vec<P2> = raw_xy.iter().map(|q| [q[0] - o[0], q[1] - o[1]]).collect();
-    let s: Vec<Sign> = poly
-        .iter()
-        .map(|v| hp::height_diff_sign(&v.p, design, base))
-        .collect();
-    let d: Vec<f64> = xy
-        .iter()
-        .zip(&raw_xy)
-        .zip(&s)
-        .map(|((&p, &q), &sg)| {
-            let v = z_at(dl, p, dc, q, o[2]) - z_at(bl, p, bc, q, o[2]);
-            match sg {
-                Sign::Zero => 0.0,
-                Sign::Positive => v.max(0.0),
-                Sign::Negative => v.min(0.0),
-            }
-        })
-        .collect();
-    let (total, _) = integrate(&xy, &d);
+    let mut xy = [[0.0; 2]; POLY_CAP];
+    let mut s = [Sign::Zero; POLY_CAP];
+    let mut d = [0.0; POLY_CAP];
+    for i in 0..n {
+        let v = poly.get(i);
+        let q = v.p.to_f64();
+        let raw = [q[0], q[1]];
+        let loc = [raw[0] - o[0], raw[1] - o[1]];
+        let sg = hp::height_diff_sign(&v.p, design, base);
+        let diff = z_at(dl, loc, dc, raw, o[2]) - z_at(bl, loc, bc, raw, o[2]);
+        xy[i] = loc;
+        s[i] = sg;
+        d[i] = match sg {
+            Sign::Zero => 0.0,
+            Sign::Positive => diff.max(0.0),
+            Sign::Negative => diff.min(0.0),
+        };
+    }
+    let (total, _) = integrate(&xy[..n], &d[..n]);
     let mut out = [0.0, 0.0, 0.0, 0.0, total];
     for (want, slot) in [(Sign::Positive, 1usize), (Sign::Negative, 0usize)] {
-        let mut pxy = vec![];
-        let mut pd = vec![];
-        let n = xy.len();
+        let mut pxy = [[0.0; 2]; POLY_CAP];
+        let mut pd = [0.0; POLY_CAP];
+        let mut pn = 0usize;
+        let mut has_want = false;
         for i in 0..n {
             let j = (i + 1) % n;
+            if s[i] == want {
+                has_want = true;
+            }
             if s[i] == want || s[i] == Sign::Zero {
-                pxy.push(xy[i]);
-                pd.push(d[i]);
+                pxy[pn] = xy[i];
+                pd[pn] = d[i];
+                pn += 1;
             }
             if s[i].times(s[j]) == Sign::Negative {
                 let t = crossing(d[i], d[j]);
-                pxy.push([
+                pxy[pn] = [
                     xy[i][0] + t * (xy[j][0] - xy[i][0]),
                     xy[i][1] + t * (xy[j][1] - xy[i][1]),
-                ]);
-                pd.push(0.0);
+                ];
+                pd[pn] = 0.0;
+                pn += 1;
             }
         }
-        let (a, v) = integrate(&pxy, &pd);
-        if s.contains(&want) {
+        if has_want {
+            let (a, v) = integrate(&pxy[..pn], &pd[..pn]);
             out[slot] = v.abs();
             out[slot + 2] = a;
         }
@@ -367,29 +434,46 @@ pub fn cut_fill(base: &Mesh, design: &Mesh, boundary: Option<&Polylines>) -> Res
     if let Some(b) = boundary {
         units::check_same("boundary", (&crs, &unit), (&b.crs, &b.length_unit))?;
     }
-    let base_flat = check_height_field(base, "base")?;
-    let design_flat = check_height_field(design, "design")?;
+    let (base_res, design_res) = rayon::join(
+        || check_height_field(base, "base"),
+        || check_height_field(design, "design"),
+    );
+    let (base_flat, btris, _bbvh) = base_res?;
+    let (design_flat, dtris, dbvh) = design_res?;
     let clip_tris = boundary.map(boundary_triangles).transpose()?;
     let o = base.bounds().map_or([0.0; 3], |b| b.min);
-    let dtris: Vec<[P2; 3]> = (0..design.n_faces() as u32)
-        .map(|f| plan(design.corners(f)))
-        .collect();
-    let dbvh = Bvh::new(&dtris.iter().map(plan_box).collect::<Vec<_>>());
     let cbvh = clip_tris
         .as_ref()
-        .map(|c| Bvh::new(&c.iter().map(plan_box).collect::<Vec<_>>()));
+        .map(|c| Bvh::from_owned(c.iter().map(plan_box).collect()));
+    let dplanes: Vec<OnceLock<Box<Plane>>> =
+        (0..design.n_faces()).map(|_| OnceLock::new()).collect();
     let per_face: Vec<[f64; 5]> = (0..base.n_faces())
         .into_par_iter()
         .map(|f| {
             if base_flat[f] {
                 return [0.0; 5];
             }
-            let bc = base.corners(f as u32);
-            let bt = plan(bc);
-            let bp = Plane::new(bc);
+            let bt = btris[f];
+            let bbox = plan_box(&bt);
             let mut cand = vec![];
-            dbvh.query(&plan_box(&bt), |g| cand.push(g));
+            dbvh.query(&bbox, |g| cand.push(g));
+            if cand.is_empty() {
+                return [0.0; 5];
+            }
+            let cs = if let Some(cb) = &cbvh {
+                let mut cs = vec![];
+                cb.query(&bbox, |k| cs.push(k));
+                if cs.is_empty() {
+                    return [0.0; 5];
+                }
+                cs.sort_unstable();
+                Some(cs)
+            } else {
+                None
+            };
             cand.sort_unstable();
+            let bc = base.corners(f as u32);
+            let mut bp: Option<Plane> = None;
             let mut parts = vec![];
             for g in cand {
                 if design_flat[g as usize] || !interiors_overlap(bt, dtris[g as usize]) {
@@ -397,18 +481,19 @@ pub fn cut_fill(base: &Mesh, design: &Mesh, boundary: Option<&Polylines>) -> Res
                 }
                 let dc = design.corners(g);
                 let poly = clip_by_tri(tri_poly(bt), dtris[g as usize]);
-                let dp = Plane::new(dc);
-                match (&clip_tris, &cbvh) {
-                    (Some(ct), Some(cb)) => {
-                        let mut cs = vec![];
-                        cb.query(&plan_box(&bt), |k| cs.push(k));
-                        cs.sort_unstable();
-                        for k in cs {
+                if poly.len() < 3 {
+                    continue;
+                }
+                let bp_ref = bp.get_or_insert_with(|| Plane::new(bc));
+                let dp = dplanes[g as usize].get_or_init(|| Box::new(Plane::new(dc)));
+                match (&clip_tris, &cs) {
+                    (Some(ct), Some(cs)) => {
+                        for &k in cs {
                             let q = clip_by_tri(poly.clone(), ct[k as usize]);
-                            parts.push(cell(&q, &bp, &dp, bc, dc, o));
+                            parts.push(cell(&q, bp_ref, dp, bc, dc, o));
                         }
                     }
-                    _ => parts.push(cell(&poly, &bp, &dp, bc, dc, o)),
+                    _ => parts.push(cell(&poly, bp_ref, dp, bc, dc, o)),
                 }
             }
             neumaier(parts.into_iter())
