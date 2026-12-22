@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use wireframes_core::{Error, Mesh, Result};
 
 use crate::geom::{add, scale};
@@ -9,13 +10,24 @@ pub fn offset(mesh: &Mesh, distance: f64) -> Result<Mesh> {
         )));
     }
     let normals = wireframes_ops::vertex_normals(mesh);
-    let v: Vec<[f64; 3]> = mesh
-        .vertices()
-        .iter()
-        .zip(&normals)
-        .map(|(&p, &n)| add(p, scale(n, distance)))
-        .collect();
-    let out = mesh.clone().with_vertices(v)?;
+    let src = mesh.vertices();
+    let v: Vec<[f64; 3]> = if src.len() >= 1024 {
+        src.par_iter()
+            .zip(normals.par_iter())
+            .map(|(&p, &n)| add(p, scale(n, distance)))
+            .collect()
+    } else {
+        src.iter()
+            .zip(&normals)
+            .map(|(&p, &n)| add(p, scale(n, distance)))
+            .collect()
+    };
+    let out = Mesh::new(v, mesh.triangles().to_vec())?
+        .with_attributes(
+            mesh.vertex_attributes().clone(),
+            mesh.face_attributes().clone(),
+        )?
+        .with_meta_from(mesh);
     let report = out.validate(0.0)?;
     let s = &report.summary;
     if s.degenerate_faces > 0

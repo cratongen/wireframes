@@ -1,23 +1,81 @@
-use std::collections::HashSet;
-
+use rayon::prelude::*;
 use wireframes_boolean::slice_by_plane;
-use wireframes_core::tolerance::key3;
+use wireframes_core::tolerance::{canonical, key3};
 use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
+use crate::geom::{FxBuildHasher, FxHashSet};
+
+#[inline]
 fn segment(a: [f64; 3], b: [f64; 3]) -> [[u64; 3]; 2] {
     let (a, b) = (key3(a), key3(b));
     if a < b { [a, b] } else { [b, a] }
 }
 
-/// The segments of each part, the closing one included for rings.
-fn segments(lines: &Polylines, p: usize) -> Vec<[[f64; 3]; 2]> {
+/// Iterator over segments of part `p`, including the closing segment for rings.
+#[inline]
+fn part_segments(
+    lines: &Polylines,
+    p: usize,
+) -> impl DoubleEndedIterator<Item = [[f64; 3]; 2]> + ExactSizeIterator + '_ {
     let v = lines.part(p);
     let n = if lines.closed()[p] {
         v.len()
     } else {
-        v.len() - 1
+        v.len().saturating_sub(1)
     };
-    (0..n).map(|i| [v[i], v[(i + 1) % v.len()]]).collect()
+    (0..n).map(move |i| [v[i], v[(i + 1) % v.len()]])
+}
+
+fn contour_level(surface: &Mesh, level: f64, has_vertex_on_level: bool) -> Result<Vec<Polylines>> {
+    let up = slice_by_plane(surface, [0.0; 3], [0.0, 0.0, 1.0], &[level])?;
+    if !has_vertex_on_level {
+        return Ok(vec![up]);
+    }
+    let down = slice_by_plane(surface, [0.0; 3], [0.0, 0.0, -1.0], &[-level])?;
+    let total_segs: usize = (0..up.n_parts()).map(|p| part_segments(&up, p).len()).sum();
+    let mut seen: FxHashSet<[[u64; 3]; 2]> =
+        FxHashSet::with_capacity_and_hasher(total_segs, FxBuildHasher::default());
+    for p in 0..up.n_parts() {
+        for [a, b] in part_segments(&up, p) {
+            seen.insert(segment(a, b));
+        }
+    }
+    let (mut parts, mut closed, mut rows) = (vec![], vec![], vec![]);
+    for f in 0..down.len() {
+        for p in down.feature_parts(f) {
+            let segs = part_segments(&down, p);
+            if segs.len() == 0 {
+                continue;
+            }
+            if part_segments(&down, p).all(|[a, b]| !seen.contains(&segment(a, b))) {
+                let is_closed = down.closed()[p];
+                let mut line = Vec::with_capacity(segs.len() + usize::from(!is_closed));
+                let mut last_end = [0.0; 3];
+                for [a, b] in segs.rev() {
+                    line.push(b);
+                    last_end = a;
+                }
+                if !is_closed {
+                    line.push(last_end);
+                }
+                parts.push(line);
+                closed.push(is_closed);
+                rows.push(f as u32);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(1 + usize::from(!parts.is_empty()));
+    out.push(up);
+    if !parts.is_empty() {
+        let n = rows.len();
+        let attrs = down
+            .attributes()
+            .take(&rows)
+            .without_column("offset")
+            .with_column("offset", Column::f64(vec![level; n]))?;
+        out.push(Polylines::from_parts(parts, closed, None)?.with_attributes(attrs)?);
+    }
+    Ok(out)
 }
 
 /// Lines at each level: `slice_by_plane` with normal `+z` (a vertex on the level
@@ -38,45 +96,34 @@ pub fn contours(surface: &Mesh, levels: &[f64]) -> Result<Polylines> {
     } else {
         levels
     };
-    let mut out: Vec<Polylines> = vec![];
-    for &level in levels {
-        let up = slice_by_plane(surface, [0.0; 3], [0.0, 0.0, 1.0], &[level])?;
-        let down = slice_by_plane(surface, [0.0; 3], [0.0, 0.0, -1.0], &[-level])?;
-        let seen: HashSet<[[u64; 3]; 2]> = (0..up.n_parts())
-            .flat_map(|p| segments(&up, p))
-            .map(|[a, b]| segment(a, b))
+    let out: Vec<Polylines> = if levels.len() == 1 {
+        let level = levels[0];
+        let has_on = level.is_finite() && surface.vertices().iter().any(|p| p[2] == level);
+        contour_level(surface, level, has_on)?
+    } else {
+        let mut zs: Vec<f64> = surface.vertices().iter().map(|p| canonical(p[2])).collect();
+        if zs.len() >= 16384 {
+            zs.par_sort_unstable_by(f64::total_cmp);
+        } else {
+            zs.sort_unstable_by(f64::total_cmp);
+        }
+        zs.dedup();
+        let per_level: Vec<Result<Vec<Polylines>>> = levels
+            .par_iter()
+            .map(|&level| {
+                let has_on = level.is_finite()
+                    && zs
+                        .binary_search_by(|z| z.total_cmp(&canonical(level)))
+                        .is_ok();
+                contour_level(surface, level, has_on)
+            })
             .collect();
-        let (mut parts, mut closed, mut rows) = (vec![], vec![], vec![]);
-        for f in 0..down.len() {
-            for p in down.feature_parts(f) {
-                let segs: Vec<[[f64; 3]; 2]> = segments(&down, p)
-                    .into_iter()
-                    .rev()
-                    .map(|[a, b]| [b, a])
-                    .collect();
-                let Some(last) = segs.last() else { continue };
-                if segs.iter().all(|s| !seen.contains(&segment(s[0], s[1]))) {
-                    let mut line: Vec<[f64; 3]> = segs.iter().map(|s| s[0]).collect();
-                    if !down.closed()[p] {
-                        line.push(last[1]);
-                    }
-                    parts.push(line);
-                    closed.push(down.closed()[p]);
-                    rows.push(f as u32);
-                }
-            }
+        let mut flat = Vec::with_capacity(levels.len());
+        for res in per_level {
+            flat.extend(res?);
         }
-        out.push(up);
-        if !parts.is_empty() {
-            let n = rows.len();
-            let attrs = down
-                .attributes()
-                .take(&rows)
-                .without_column("offset")
-                .with_column("offset", Column::f64(vec![level; n]))?;
-            out.push(Polylines::from_parts(parts, closed, None)?.with_attributes(attrs)?);
-        }
-    }
+        flat
+    };
     let lines = Polylines::concat(&out.iter().collect::<Vec<_>>())?;
     let attrs = lines.attributes();
     let elevation = attrs

@@ -329,7 +329,44 @@ fn remesh_thin_slab_keeps_its_corners_within_edge_length() {
 #[test]
 fn results_do_not_depend_on_thread_count() {
     let solid = sphere(2);
-    let top = pit_surface(12, 3);
+    let big_solid = sphere(4);
+    let top = pit_surface(30, 3);
+    let pts = random_points(11, 2000, [0.0; 3], [100.0, 100.0, 10.0]);
+    let boundary = Polylines::from_parts(
+        vec![vec![
+            [10.0, 10.0, 0.0],
+            [90.0, 10.0, 0.0],
+            [90.0, 90.0, 0.0],
+            [10.0, 90.0, 0.0],
+        ]],
+        vec![true],
+        None,
+    )
+    .unwrap();
+    let loft_sections = Polylines::from_parts(
+        (0..4)
+            .map(|k| regular_ring(12, 3.0 + k as f64 * 0.2, k as f64 * 2.0))
+            .collect(),
+        vec![true; 4],
+        None,
+    )
+    .unwrap();
+    let multi_poly = Polylines::from_parts(
+        (0..4)
+            .map(|k| {
+                let ox = k as f64 * 10.0;
+                vec![
+                    [ox, 0.0, 0.0],
+                    [ox + 5.0, 0.0, 0.0],
+                    [ox + 5.0, 5.0, 0.0],
+                    [ox, 5.0, 0.0],
+                ]
+            })
+            .collect(),
+        vec![true; 4],
+        None,
+    )
+    .unwrap();
     let run = |n: usize| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -339,15 +376,28 @@ fn results_do_not_depend_on_thread_count() {
                 (
                     remesh(&solid, 0.3, 3).unwrap(),
                     decimate(
-                        &solid,
+                        &big_solid,
                         &DecimateOptions {
-                            target_faces: Some(solid.n_faces() / 3),
+                            target_faces: Some(big_solid.n_faces() / 2),
                             ..Default::default()
                         },
                     )
                     .unwrap(),
-                    offset(&solid, 0.05).unwrap(),
+                    offset(&big_solid, 0.05).unwrap(),
                     close_to_elevation(&top, 0.0).unwrap(),
+                    smooth_taubin(&big_solid, 5, 0.5, -0.53, true).unwrap(),
+                    dtm(
+                        &pts,
+                        &DtmOptions {
+                            boundary: Some(&boundary),
+                            max_edge: Some(15.0),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                    contours(&top, &[95.0, 98.0, 100.0, 102.0]).unwrap(),
+                    loft(&loft_sections, &LoftOptions::default()).unwrap(),
+                    triangulate_polygons(&multi_poly).unwrap(),
                 )
             })
     };

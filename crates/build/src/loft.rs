@@ -1,7 +1,8 @@
+use rayon::prelude::*;
 use wireframes_core::tolerance::{canonical, check_finite};
 use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
-use crate::geom::{add, centroid, cross, dot, face_normal, newell, norm, normalize, scale, sub};
+use crate::geom::{add, centroid, cross, dot, face_normal, norm, normalize, scale, sub};
 use crate::polygon::triangulate_region;
 
 #[derive(Clone, Debug)]
@@ -48,10 +49,35 @@ fn safe_normalize(a: [f64; 3]) -> [f64; 3] {
 
 fn scaled_newell(ring: &[[f64; 3]]) -> [f64; 3] {
     let o = ring[0];
-    let d: Vec<[f64; 3]> = ring.iter().map(|&p| sub(p, o)).collect();
-    let s = pow2_scale(&d);
-    let ds: Vec<[f64; 3]> = d.iter().map(|&p| scale(p, s)).collect();
-    newell(&ds)
+    let m = ring.iter().fold(0.0f64, |acc, &p| {
+        let d = sub(p, o);
+        acc.max(d[0].abs()).max(d[1].abs()).max(d[2].abs())
+    });
+    let s = pow2_scale_max(m);
+    let len = ring.len();
+    let mut n = [0.0; 3];
+    for i in 0..len {
+        let a = scale(sub(ring[i], o), s);
+        let b = scale(sub(ring[(i + 1) % len], o), s);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
+}
+
+fn scaled_newell_with(ring: &[[f64; 3]], s: f64) -> [f64; 3] {
+    let o = scale(ring[0], s);
+    let len = ring.len();
+    let mut n = [0.0; 3];
+    for i in 0..len {
+        let a = sub(scale(ring[i], s), o);
+        let b = sub(scale(ring[(i + 1) % len], s), o);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    n
 }
 
 fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
@@ -61,13 +87,25 @@ fn tri_area(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 /// Area centroid of a planar ring, or its vertex average when the ring has no area.
 fn ring_centre(ring: &[[f64; 3]]) -> [f64; 3] {
     let c = centroid(ring);
-    let d: Vec<[f64; 3]> = ring.iter().map(|&p| sub(p, c)).collect();
-    let s = pow2_scale(&d);
-    let ds: Vec<[f64; 3]> = d.iter().map(|&p| scale(p, s)).collect();
-    let n = newell(&ds);
+    let m = ring.iter().fold(0.0f64, |acc, &p| {
+        let d = sub(p, c);
+        acc.max(d[0].abs()).max(d[1].abs()).max(d[2].abs())
+    });
+    let s = pow2_scale_max(m);
+    let len = ring.len();
+    let ds0 = scale(sub(ring[0], c), s);
+    let mut n = [0.0; 3];
+    for i in 0..len {
+        let a = sub(scale(sub(ring[i], c), s), ds0);
+        let b = sub(scale(sub(ring[(i + 1) % len], c), s), ds0);
+        n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
     let (mut sum, mut w) = ([0.0; 3], 0.0);
-    for (i, &p) in ds.iter().enumerate() {
-        let q = ds[(i + 1) % ds.len()];
+    for i in 0..len {
+        let p = scale(sub(ring[i], c), s);
+        let q = scale(sub(ring[(i + 1) % len], c), s);
         let a = dot(cross(p, q), n);
         sum = add(sum, scale(add(p, q), a / 3.0));
         w += a;
@@ -91,27 +129,43 @@ fn overlay(ring: &[[f64; 3]], centre: [f64; 3], axis: [f64; 3]) -> Vec<[f64; 3]>
         .collect()
 }
 
-/// Start of the lexicographically smallest rotation of a ring, so the result does
-/// not depend on where the ring was digitized from.
+#[inline]
+fn cmp_canonical_pt(a: &[f64; 3], b: &[f64; 3]) -> std::cmp::Ordering {
+    canonical(a[0])
+        .total_cmp(&canonical(b[0]))
+        .then_with(|| canonical(a[1]).total_cmp(&canonical(b[1])))
+        .then_with(|| canonical(a[2]).total_cmp(&canonical(b[2])))
+}
+
+/// Start of the lexicographically smallest rotation of a ring in O(N) time and
+/// O(1) space (two-pointer minimal rotation), so the result does not depend on
+/// where the ring was digitized from.
 fn canonical_start(ring: &[[f64; 3]]) -> usize {
     let n = ring.len();
-    let key = |p: &[f64; 3]| p.map(canonical);
-    let cmp = |a: &[f64; 3], b: &[f64; 3]| {
-        let (a, b) = (key(a), key(b));
-        a[0].total_cmp(&b[0])
-            .then(a[1].total_cmp(&b[1]))
-            .then(a[2].total_cmp(&b[2]))
-    };
-    (1..n).fold(0, |best, s| {
-        let order = (0..n)
-            .map(|i| cmp(&ring[(s + i) % n], &ring[(best + i) % n]))
-            .find(|o| o.is_ne());
-        if order == Some(std::cmp::Ordering::Less) {
-            s
-        } else {
-            best
+    if n <= 1 {
+        return 0;
+    }
+    let (mut i, mut j, mut k) = (0usize, 1usize, 0usize);
+    while i < n && j < n && k < n {
+        match cmp_canonical_pt(&ring[(i + k) % n], &ring[(j + k) % n]) {
+            std::cmp::Ordering::Equal => k += 1,
+            std::cmp::Ordering::Greater => {
+                i += k + 1;
+                if i == j {
+                    i += 1;
+                }
+                k = 0;
+            }
+            std::cmp::Ordering::Less => {
+                j += k + 1;
+                if i == j {
+                    j += 1;
+                }
+                k = 0;
+            }
         }
-    })
+    }
+    i.min(j)
 }
 
 /// Band between rings `a` and `b` (overlay coordinates), both starting at their
@@ -273,21 +327,18 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
         );
         verts.extend(r[..n].iter().copied());
     }
-    let mut tris = vec![];
-    let mut section = vec![];
-    for s in 0..k - 1 {
+    let build_band = |s: usize| -> Vec<[u32; 3]> {
         let axis = safe_normalize(sub(centres[s + 1], centres[s]));
         let mut a = overlay(&rings[s], centres[s], axis);
         let mut b = overlay(&rings[s + 1], centres[s + 1], axis);
         let sa = pow2_scale(&a);
         let sb = pow2_scale(&b);
-        let a_scaled: Vec<[f64; 3]> = a.iter().map(|&p| scale(p, sa)).collect();
-        let b_scaled: Vec<[f64; 3]> = b.iter().map(|&p| scale(p, sb)).collect();
-        let (area_a, area_b) = (norm(newell(&a_scaled)), norm(newell(&b_scaled)));
+        let area_a = norm(scaled_newell_with(&a, sa));
+        let area_b = norm(scaled_newell_with(&b, sb));
         if area_a > 0.0 && area_b > 0.0 {
             let k = (area_a / area_b).sqrt();
-            a = a_scaled;
-            b = b_scaled.into_iter().map(|p| scale(p, k)).collect();
+            a.iter_mut().for_each(|p| *p = scale(*p, sa));
+            b.iter_mut().for_each(|p| *p = scale(scale(*p, sb), k));
         } else {
             let sab = pow2_scale_pair(&a, &b);
             a.iter_mut().for_each(|p| *p = scale(*p, sab));
@@ -304,9 +355,9 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
             }
         }
         let (m, n) = (a.len(), b.len());
-        let ra: Vec<[f64; 3]> = (0..m).map(|i| a[(i + bi) % m]).collect();
-        let rb: Vec<[f64; 3]> = (0..n).map(|j| b[(j + bj) % n]).collect();
-        let band: Vec<[u32; 3]> = link(&ra, &rb)
+        a.rotate_left(bi);
+        b.rotate_left(bj);
+        link(&a, &b)
             .into_iter()
             .map(|t| {
                 t.map(|(on_b, i)| {
@@ -317,7 +368,17 @@ pub fn loft(sections: &Polylines, opts: &LoftOptions) -> Result<Mesh> {
                     }
                 })
             })
-            .collect();
+            .collect()
+    };
+    let bands: Vec<Vec<[u32; 3]>> = if k > 2 {
+        (0..k - 1).into_par_iter().map(build_band).collect()
+    } else {
+        (0..k - 1).map(build_band).collect()
+    };
+    let total_band_tris: usize = bands.iter().map(Vec::len).sum();
+    let mut tris = Vec::with_capacity(total_band_tris);
+    let mut section = Vec::with_capacity(total_band_tris);
+    for (s, band) in bands.into_iter().enumerate() {
         section.extend(std::iter::repeat_n(s as i64, band.len()));
         tris.extend(band);
     }
@@ -601,5 +662,37 @@ mod tests {
             loft(&p, &LoftOptions::default()),
             Err(Error::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn canonical_start_matches_bruteforce() {
+        let brute = |ring: &[[f64; 3]]| -> usize {
+            let n = ring.len();
+            (1..n).fold(0, |best, s| {
+                let ord = (0..n)
+                    .map(|i| cmp_canonical_pt(&ring[(s + i) % n], &ring[(best + i) % n]))
+                    .find(|o| o.is_ne());
+                if ord == Some(std::cmp::Ordering::Less) {
+                    s
+                } else {
+                    best
+                }
+            })
+        };
+        let a = [0.0, 0.0, 0.0];
+        let b = [1.0, 0.0, 0.0];
+        let c = [2.0, 0.0, 0.0];
+        for r in [
+            vec![a],
+            vec![a, a, a],
+            vec![b, a, b, a],
+            vec![a, b, a, b],
+            vec![c, b, a, c, b, a],
+            vec![a, b, a, a, b, a],
+            vec![b, a, a, b, a, a],
+            vec![[-0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        ] {
+            assert_eq!(canonical_start(&r), brute(&r), "ring={r:?}");
+        }
     }
 }

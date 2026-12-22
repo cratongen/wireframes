@@ -1,7 +1,7 @@
+use rayon::prelude::*;
 use wireframes_core::predicates::orient2d;
 use wireframes_core::{EdgeMap, Error, HalfEdges, Mesh, Result};
 
-use crate::extrude::boundary_half_edges;
 use crate::geom::{flip_tris, triangulate_rings};
 
 pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
@@ -12,19 +12,36 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
         return Err(Error::invalid("surface must have faces"));
     }
     let v = surface.vertices();
-    let mut up = None;
-    for (f, t) in surface.triangles().iter().enumerate() {
-        let c = t.map(|i| [v[i as usize][0], v[i as usize][1]]);
-        let o = orient2d(c[0], c[1], c[2]);
-        let s = o > 0.0;
-        if o == 0.0 || up.is_some_and(|u| u != s) {
-            return Err(Error::invalid(format!(
-                "surface must be a height field: face {f} is vertical or folds back in plan"
-            )));
-        }
-        up = Some(s);
+    let tris_in = surface.triangles();
+    let first_o = {
+        let c = tris_in[0].map(|i| [v[i as usize][0], v[i as usize][1]]);
+        orient2d(c[0], c[1], c[2])
+    };
+    if first_o == 0.0 {
+        return Err(Error::invalid(
+            "surface must be a height field: face 0 is vertical or folds back in plan",
+        ));
     }
-    let up = up.unwrap_or(true);
+    let up = first_o > 0.0;
+    let bad_face = if tris_in.len() >= 1024 {
+        tris_in[1..].par_iter().position_first(|t| {
+            let c = t.map(|i| [v[i as usize][0], v[i as usize][1]]);
+            let o = orient2d(c[0], c[1], c[2]);
+            o == 0.0 || (o > 0.0) != up
+        })
+    } else {
+        tris_in[1..].iter().position(|t| {
+            let c = t.map(|i| [v[i as usize][0], v[i as usize][1]]);
+            let o = orient2d(c[0], c[1], c[2]);
+            o == 0.0 || (o > 0.0) != up
+        })
+    };
+    if let Some(idx) = bad_face {
+        let f = idx + 1;
+        return Err(Error::invalid(format!(
+            "surface must be a height field: face {f} is vertical or folds back in plan"
+        )));
+    }
     HalfEdges::new(surface)?;
     let loops = EdgeMap::new(surface, None).boundary_loops(surface);
     if loops.len() != 1 {
@@ -40,42 +57,52 @@ pub fn close_to_elevation(surface: &Mesh, z: f64) -> Result<Mesh> {
     }
     let ring = &loops[0].0;
     let above = v[ring[0] as usize][2] > z;
-    let used: Vec<u32> = surface.triangles().iter().flatten().copied().collect();
-    if let Some(&bad) = used
+    if let Some(bad) = tris_in
         .iter()
-        .find(|&&i| (v[i as usize][2] > z) != above || v[i as usize][2] == z)
+        .flatten()
+        .copied()
+        .find(|&i| (v[i as usize][2] > z) != above || v[i as usize][2] == z)
     {
         return Err(Error::invalid(format!(
             "surface must lie entirely above or entirely below z = {z}: vertex {bad} is at {}",
             v[bad as usize][2]
         )));
     }
-    let mut tris: Vec<[u32; 3]> = surface.triangles().to_vec();
-    if up != above {
+    let flipped = up != above;
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(tris_in.len() + 3 * ring.len());
+    tris.extend_from_slice(tris_in);
+    if flipped {
         flip_tris(&mut tris);
     }
-    let mut verts = v.to_vec();
+    let mut verts = Vec::with_capacity(v.len() + ring.len());
+    verts.extend_from_slice(v);
     let mut base_of = vec![u32::MAX; v.len()];
-    let mut base_ring = vec![];
+    let mut base_ring = Vec::with_capacity(ring.len());
     for &i in ring {
         base_of[i as usize] = verts.len() as u32;
         let p = v[i as usize];
         verts.push([p[0], p[1], z]);
         base_ring.push([p[0], p[1], z]);
     }
-    let rim = boundary_half_edges(&tris);
-    for &[a, b] in &rim {
+    let rn = ring.len();
+    for k in 0..rn {
+        let (u, w) = (ring[k], ring[(k + 1) % rn]);
+        let [a, b] = if flipped { [w, u] } else { [u, w] };
         let (a0, b0) = (base_of[a as usize], base_of[b as usize]);
         tris.push([b, a, a0]);
         tris.push([b, a0, b0]);
     }
-    let (base_v, mut base_t) = triangulate_rings(&[base_ring.clone()], 2)?;
+    let (base_v, mut base_t) = triangulate_rings(std::slice::from_ref(&base_ring), 2)?;
     if base_v.len() != base_ring.len() {
         return Err(Error::invalid(
             "surface boundary must not cross itself in plan",
         ));
     }
-    let [a, b] = rim[0];
+    let [a, b] = if flipped {
+        [ring[1], ring[0]]
+    } else {
+        [ring[0], ring[1]]
+    };
     let want = [base_of[b as usize], base_of[a as usize]];
     let local = |i: u32| base_of[ring[i as usize] as usize];
     let has = base_t

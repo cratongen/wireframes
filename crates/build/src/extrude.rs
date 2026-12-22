@@ -1,14 +1,13 @@
-use std::collections::HashMap;
-
 use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Error, Mesh, Polylines, Result};
 
-use crate::geom::{add, dist, dot, ekey, flip_tris, newell};
+use crate::geom::{FxBuildHasher, FxHashMap, add, dist, dot, ekey, flip_tris, newell};
 use crate::polygon::map_regions;
 
 /// Directed edges used by exactly one triangle of `tris`.
 pub(crate) fn boundary_half_edges(tris: &[[u32; 3]]) -> Vec<[u32; 2]> {
-    let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut count: FxHashMap<(u32, u32), u32> =
+        FxHashMap::with_capacity_and_hasher(tris.len() * 3 / 2 + 8, FxBuildHasher::default());
     for t in tris {
         for e in 0..3 {
             *count.entry(ekey(t[e], t[(e + 1) % 3])).or_default() += 1;

@@ -1,12 +1,12 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
+use rayon::prelude::*;
 use wireframes_core::predicates::{Sign, collinear3, side_of_plane};
 use wireframes_core::tolerance::{self, check_finite};
-use wireframes_core::vec3::det3;
 use wireframes_core::{Error, HalfEdges, Mesh, Result};
 
-use crate::edit::EditMesh;
+use crate::edit::{EditMesh, SmallFaces, SmallVerts};
 use crate::geom::{
     add, check_distinct_corners, cross, dot, ekey, face_normal, normalize, scale, sub,
 };
@@ -20,6 +20,7 @@ pub struct DecimateOptions {
 
 type Quadric = [f64; 10];
 
+#[inline]
 fn plane_quadric(n: [f64; 3], p: [f64; 3]) -> Quadric {
     let d = -dot(n, p);
     let [a, b, c] = n;
@@ -37,12 +38,14 @@ fn plane_quadric(n: [f64; 3], p: [f64; 3]) -> Quadric {
     ]
 }
 
+#[inline]
 fn qadd(a: &mut Quadric, b: &Quadric) {
     for k in 0..10 {
         a[k] += b[k];
     }
 }
 
+#[inline]
 fn qeval(q: &Quadric, p: [f64; 3]) -> f64 {
     let [x, y, z] = p;
     let v = q[0] * x * x
@@ -58,23 +61,45 @@ fn qeval(q: &Quadric, p: [f64; 3]) -> f64 {
     v.max(0.0)
 }
 
+#[inline]
 fn qsolve(q: &Quadric) -> Option<[f64; 3]> {
-    let m = [[q[0], q[1], q[2]], [q[1], q[4], q[5]], [q[2], q[5], q[7]]];
-    let r = [-q[3], -q[6], -q[8]];
-    let det = det3(m);
-    let s = m.iter().flatten().fold(0.0f64, |s, x| s.max(x.abs()));
+    let (a, b, c, d, e, f) = (q[0], q[1], q[2], q[4], q[5], q[7]);
+    let c00 = d * f - e * e;
+    let c01 = c * e - b * f;
+    let c02 = b * e - c * d;
+    let det = a * c00 + b * c01 + c * c02;
+    let s = a
+        .abs()
+        .max(b.abs())
+        .max(c.abs())
+        .max(d.abs())
+        .max(e.abs())
+        .max(f.abs());
     if det.is_nan() || det.abs() <= 1e-10 * s * s * s {
         return None;
     }
-    let mut x = [0.0; 3];
-    for k in 0..3 {
-        let mut mk = m;
-        for row in 0..3 {
-            mk[row][k] = r[row];
-        }
-        x[k] = det3(mk) / det;
-    }
-    x.iter().all(|c| c.is_finite()).then_some(x)
+    let c11 = a * f - c * c;
+    let c12 = b * c - a * e;
+    let c22 = a * d - b * b;
+    let (r0, r1, r2) = (-q[3], -q[6], -q[8]);
+    let x = [
+        (c00 * r0 + c01 * r1 + c02 * r2) / det,
+        (c01 * r0 + c11 * r1 + c12 * r2) / det,
+        (c02 * r0 + c12 * r1 + c22 * r2) / det,
+    ];
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+#[inline]
+fn in_fast_range(p: [f64; 3]) -> bool {
+    p[0].abs().max(p[1].abs()).max(p[2].abs()) <= 1e9
+}
+
+#[inline]
+fn max_edge2(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let e1 = sub(a, p);
+    let e2 = sub(b, p);
+    dot(e1, e1).max(dot(e2, e2))
 }
 
 struct State {
@@ -92,25 +117,26 @@ struct Collapse {
 }
 
 impl State {
-    fn cost(&self, a: u32, b: u32, p: [f64; 3]) -> f64 {
-        let mut q = self.q[a as usize];
-        qadd(&mut q, &self.q[b as usize]);
-        qeval(&q, sub(p, self.origin))
-    }
-
     fn plan(&self, a: u32, b: u32, preserve: bool) -> Option<Collapse> {
         let (pa, pb) = (self.mesh.pos[a as usize], self.mesh.pos[b as usize]);
+        let mut q = self.q[a as usize];
+        qadd(&mut q, &self.q[b as usize]);
+        let origin = self.origin;
         let at = |keep: u32, gone: u32, target: [f64; 3]| Collapse {
             keep,
             gone,
             target,
-            cost: self.cost(a, b, target),
+            cost: qeval(&q, sub(target, origin)),
         };
-        if preserve {
-            let (ba, bb) = (
-                self.mesh.boundary_neighbours(a),
-                self.mesh.boundary_neighbours(b),
-            );
+        if preserve && (self.mesh.is_boundary[a as usize] || self.mesh.is_boundary[b as usize]) {
+            let mut ba = SmallVerts::new();
+            let mut bb = SmallVerts::new();
+            if self.mesh.is_boundary[a as usize] {
+                self.mesh.boundary_neighbours_into(a, &mut ba);
+            }
+            if self.mesh.is_boundary[b as usize] {
+                self.mesh.boundary_neighbours_into(b, &mut bb);
+            }
             match (ba.is_empty(), bb.is_empty()) {
                 (false, true) => return Some(at(a, b, pa)),
                 (true, false) => return Some(at(b, a, pb)),
@@ -128,7 +154,7 @@ impl State {
                             })
                     };
                     let mut best: Option<Collapse> = None;
-                    for (keep, gone, nb, p) in [(a, b, &bb, pa), (b, a, &ba, pb)] {
+                    for (keep, gone, nb, p) in [(a, b, &*bb, pa), (b, a, &*ba, pb)] {
                         if on_line(gone, nb, keep) {
                             let c = at(keep, gone, p);
                             if best.as_ref().is_none_or(|x| c.cost < x.cost) {
@@ -141,8 +167,6 @@ impl State {
                 (true, true) => {}
             }
         }
-        let mut q = self.q[a as usize];
-        qadd(&mut q, &self.q[b as usize]);
         let mut best = at(a, b, pa);
         let other = at(b, a, pb);
         if other.cost < best.cost {
@@ -151,7 +175,7 @@ impl State {
         let d = sub(pa, pb);
         let slack = 1e-12 * (q[0] + q[4] + q[7]) * dot(d, d);
         if let Some(x) = qsolve(&q) {
-            let opt = at(a, b, add(x, self.origin));
+            let opt = at(a, b, add(x, origin));
             return Some(if best.cost <= opt.cost + slack {
                 best
             } else {
@@ -166,13 +190,32 @@ impl State {
         })
     }
 
-    fn allowed(&self, c: &Collapse) -> bool {
+    #[inline]
+    fn make_entry(&self, a: u32, b: u32, preserve: bool) -> Option<Entry> {
+        let (a, b) = ekey(a, b);
+        let c = self.plan(a, b, preserve)?;
+        Some(Entry {
+            cost: c.cost.to_bits(),
+            a,
+            b,
+            sa: self.stamp[a as usize],
+            sb: self.stamp[b as usize],
+            keep: c.keep,
+            gone: c.gone,
+            target: c.target,
+        })
+    }
+
+    fn allowed(&self, c: &Collapse) -> Option<SmallFaces> {
         let (u, v) = (c.keep, c.gone);
         let shared = self.mesh.edge_faces(u, v);
         if shared.is_empty() || shared.len() > 2 || !self.mesh.link_ok(u, v, &shared) {
-            return false;
+            return None;
         }
+        let target_in_range = in_fast_range(c.target);
         for x in [u, v] {
+            let moved = self.mesh.pos[x as usize];
+            let moved_in_range = target_in_range && in_fast_range(moved);
             for f in self.mesh.faces_of(x) {
                 if shared.contains(&f) {
                     continue;
@@ -181,26 +224,45 @@ impl State {
                 let k = t.iter().position(|&w| w == x).unwrap();
                 let a = self.mesh.pos[t[(k + 1) % 3] as usize];
                 let b = self.mesh.pos[t[(k + 2) % 3] as usize];
-                let moved = self.mesh.pos[x as usize];
-                if collinear3(c.target, a, b) {
-                    return false;
+                let n_before = face_normal([moved, a, b]);
+                let n_after = face_normal([c.target, a, b]);
+                if moved_in_range && in_fast_range(a) && in_fast_range(b) {
+                    let nb2 = dot(n_before, n_before);
+                    let na2 = dot(n_after, n_after);
+                    let d_old = max_edge2(moved, a, b);
+                    let d_new = max_edge2(c.target, a, b);
+                    if nb2 > 1e-20 * d_old * d_old
+                        && nb2 > 1e-140
+                        && na2 > 1e-20 * d_new * d_new
+                        && na2 > 1e-140
+                    {
+                        let d = dot(n_before, n_after);
+                        if d * d > 1e-4 * nb2 * na2 {
+                            if d > 0.0 {
+                                continue;
+                            }
+                            return None;
+                        }
+                    }
                 }
-                let n = normalize(face_normal([moved, a, b]));
+                if collinear3(c.target, a, b) {
+                    return None;
+                }
+                let n = normalize(n_before);
                 let aux = add(a, n);
                 let before = side_of_plane(moved, a, b, aux);
                 let after = side_of_plane(c.target, a, b, aux);
                 if before == Sign::Zero || before != after {
-                    return false;
+                    return None;
                 }
             }
         }
-        true
+        Some(shared)
     }
 
-    fn apply(&mut self, c: &Collapse) -> usize {
+    fn apply(&mut self, c: &Collapse, shared: &[u32]) -> usize {
         let (u, v) = (c.keep, c.gone);
-        let shared = self.mesh.edge_faces(u, v);
-        self.mesh.collapse(u, v, c.target, &shared);
+        self.mesh.collapse(u, v, c.target, shared);
         let qv = self.q[v as usize];
         qadd(&mut self.q[u as usize], &qv);
         self.stamp[u as usize] += 1;
@@ -208,13 +270,45 @@ impl State {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Entry {
     cost: u64,
     a: u32,
     b: u32,
     sa: u32,
     sb: u32,
+    keep: u32,
+    gone: u32,
+    target: [f64; 3],
+}
+
+impl Entry {
+    #[inline]
+    fn key(&self) -> (u64, u32, u32, u32, u32) {
+        (self.cost, self.a, self.b, self.sa, self.sb)
+    }
+}
+
+impl PartialEq for Entry {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Entry {}
+
+impl PartialOrd for Entry {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Entry {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
 }
 
 pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
@@ -251,25 +345,23 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
             }
         }
     }
-    let mut heap = BinaryHeap::new();
-    let push = |st: &State, heap: &mut BinaryHeap<Reverse<Entry>>, a: u32, b: u32| {
-        let (a, b) = ekey(a, b);
-        if let Some(c) = st.plan(a, b, opts.preserve_boundary) {
-            heap.push(Reverse(Entry {
-                cost: c.cost.to_bits(),
-                a,
-                b,
-                sa: st.stamp[a as usize],
-                sb: st.stamp[b as usize],
-            }));
-        }
+    let edges = st.mesh.edges();
+    let entries: Vec<Reverse<Entry>> = if edges.len() >= 1024 {
+        edges
+            .par_iter()
+            .filter_map(|&(a, b)| st.make_entry(a, b, opts.preserve_boundary).map(Reverse))
+            .collect()
+    } else {
+        edges
+            .iter()
+            .filter_map(|&(a, b)| st.make_entry(a, b, opts.preserve_boundary).map(Reverse))
+            .collect()
     };
-    for (a, b) in st.mesh.edges() {
-        push(&st, &mut heap, a, b);
-    }
+    let mut heap = BinaryHeap::from(entries);
     let mut faces_left = mesh.n_faces();
     let target = opts.target_faces.unwrap_or(0);
     let limit = max_error.map(|e| e * e);
+    let mut nb = SmallVerts::new();
     while faces_left > target {
         let Some(Reverse(e)) = heap.pop() else { break };
         if !st.mesh.alive[e.a as usize]
@@ -282,15 +374,30 @@ pub fn decimate(mesh: &Mesh, opts: &DecimateOptions) -> Result<Mesh> {
         if limit.is_some_and(|l| f64::from_bits(e.cost) > l) {
             break;
         }
-        let Some(c) = st.plan(e.a, e.b, opts.preserve_boundary) else {
+        let c = if opts.preserve_boundary
+            && (st.mesh.is_boundary[e.a as usize] || st.mesh.is_boundary[e.b as usize])
+        {
+            let Some(c) = st.plan(e.a, e.b, true) else {
+                continue;
+            };
+            c
+        } else {
+            Collapse {
+                keep: e.keep,
+                gone: e.gone,
+                target: e.target,
+                cost: f64::from_bits(e.cost),
+            }
+        };
+        let Some(shared) = st.allowed(&c) else {
             continue;
         };
-        if !st.allowed(&c) {
-            continue;
-        }
-        faces_left -= st.apply(&c);
-        for w in st.mesh.neighbours(c.keep) {
-            push(&st, &mut heap, c.keep, w);
+        faces_left -= st.apply(&c, &shared);
+        st.mesh.neighbours_into(c.keep, &mut nb);
+        for &w in &*nb {
+            if let Some(entry) = st.make_entry(c.keep, w, opts.preserve_boundary) {
+                heap.push(Reverse(entry));
+            }
         }
     }
     let (verts, tris, kept, live) = st.mesh.compact(false);

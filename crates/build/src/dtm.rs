@@ -1,9 +1,8 @@
-use std::collections::HashMap;
-
+use rayon::prelude::*;
 use wireframes_core::tolerance::{self, check_finite, key2};
 use wireframes_core::{Error, Mesh, Polylines, Result};
 
-use crate::geom::{Cdt, ekey, even_odd};
+use crate::geom::{Cdt, FxBuildHasher, FxHashMap, RingIndex};
 
 #[derive(Clone, Debug, Default)]
 pub struct DtmOptions<'a> {
@@ -29,75 +28,170 @@ impl std::fmt::Display for Src {
     }
 }
 
+struct DupConflict {
+    kept_id: u32,
+    pos: [f64; 3],
+    second: Src,
+}
+
 /// Merges plan positions closer than `spacing` into the earliest. At
 /// `spacing = 0` only exact 3D duplicates merge: two heights at one plan
 /// position are an error, never a silent choice.
 struct Merger {
     spacing: f64,
+    spacing2_lo: f64,
+    spacing2_hi: f64,
     origin: [f64; 2],
     kept: Vec<[f64; 3]>,
-    /// Where each kept point came from, for error messages.
-    source: Vec<Src>,
-    grid: HashMap<[u64; 2], Vec<u32>>,
+    /// Cell head index into `next` (for `spacing > 0`) or direct kept index (for `spacing == 0`).
+    head: FxHashMap<[u64; 2], u32>,
+    /// Intrusive singly-linked list per cell for `spacing > 0` (`u32::MAX` terminates).
+    next: Vec<u32>,
 }
 
 impl Merger {
-    /// Cell coordinates stay `f64` so a spacing tiny against the coordinates
-    /// cannot overflow; neighbour cells that round onto the same value are
-    /// visited once.
-    fn cell(&self, p: [f64; 3]) -> [f64; 2] {
-        if self.spacing > 0.0 {
-            [0, 1].map(|k| ((p[k] - self.origin[k]) / self.spacing).floor())
+    fn new(spacing: f64, origin: [f64; 2], cap: usize) -> Merger {
+        let (spacing2_lo, spacing2_hi) = if (1e-150..=1e150).contains(&spacing) {
+            let s2 = spacing * spacing;
+            (s2 * (1.0 - 1e-12), s2 * (1.0 + 1e-12))
         } else {
-            [p[0], p[1]]
+            (0.0, f64::INFINITY)
+        };
+        Merger {
+            spacing,
+            spacing2_lo,
+            spacing2_hi,
+            origin,
+            kept: Vec::with_capacity(cap),
+            head: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+            next: if spacing > 0.0 {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
         }
     }
 
-    fn add(&mut self, p: [f64; 3], source: Src) -> Result<u32> {
-        let [cx, cy] = self.cell(p);
-        let steps: &[f64] = if self.spacing > 0.0 {
-            &[-1.0, 0.0, 1.0]
-        } else {
-            &[0.0]
-        };
-        let mut cells: Vec<[u64; 2]> = steps
-            .iter()
-            .flat_map(|&dx| steps.iter().map(move |&dy| key2([cx + dx, cy + dy])))
-            .collect();
-        cells.sort_unstable();
-        cells.dedup();
+    #[inline]
+    fn within_spacing(&self, dx: f64, dy: f64) -> bool {
+        if dx == 0.0 && dy == 0.0 {
+            return true;
+        }
+        if dx.abs() >= self.spacing || dy.abs() >= self.spacing {
+            return false;
+        }
+        let d2 = dx * dx + dy * dy;
+        if d2 < self.spacing2_lo {
+            return true;
+        }
+        if d2 > self.spacing2_hi {
+            return false;
+        }
+        dx.hypot(dy) < self.spacing
+    }
+
+    fn add(&mut self, p: [f64; 3], source: Src) -> std::result::Result<u32, DupConflict> {
+        if self.spacing == 0.0 {
+            let key = key2([p[0], p[1]]);
+            if let Some(&i) = self.head.get(&key) {
+                let q = self.kept[i as usize];
+                if p[2] != q[2] {
+                    return Err(DupConflict {
+                        kept_id: i,
+                        pos: p,
+                        second: source,
+                    });
+                }
+                return Ok(i);
+            }
+            let i = self.kept.len() as u32;
+            self.kept.push(p);
+            self.head.insert(key, i);
+            return Ok(i);
+        }
+
+        // Cell coordinates stay f64 so a spacing tiny against coordinates cannot overflow.
+        let cx = ((p[0] - self.origin[0]) / self.spacing).floor();
+        let cy = ((p[1] - self.origin[1]) / self.spacing).floor();
+        let mut cells = [[0u64; 2]; 9];
+        let mut n_cells = 0usize;
+        for dx in [-1.0, 0.0, 1.0] {
+            for dy in [-1.0, 0.0, 1.0] {
+                let key = key2([cx + dx, cy + dy]);
+                if !cells[..n_cells].contains(&key) {
+                    cells[n_cells] = key;
+                    n_cells += 1;
+                }
+            }
+        }
         let mut found: Option<u32> = None;
-        for &i in cells.iter().flat_map(|c| self.grid.get(c)).flatten() {
-            let q = self.kept[i as usize];
-            let dx = p[0] - q[0];
-            let dy = p[1] - q[1];
-            let hit = if self.spacing > 0.0 {
-                (dx == 0.0 && dy == 0.0) || dx.hypot(dy) < self.spacing
-            } else {
-                dx == 0.0 && dy == 0.0
-            };
-            if hit && found.is_none_or(|f| i < f) {
-                found = Some(i);
+        for key in &cells[..n_cells] {
+            if let Some(&h) = self.head.get(key) {
+                let mut i = h;
+                while i != u32::MAX {
+                    let q = self.kept[i as usize];
+                    let dx = p[0] - q[0];
+                    let dy = p[1] - q[1];
+                    if self.within_spacing(dx, dy) && found.is_none_or(|f| i < f) {
+                        found = Some(i);
+                    }
+                    i = self.next[i as usize];
+                }
             }
         }
         if let Some(i) = found {
-            let q = self.kept[i as usize];
-            if self.spacing == 0.0 && p[2] != q[2] {
-                return Err(Error::invalid(format!(
-                    "{} and {} share the plan position ({}, {}) with different z ({} and {}): \
-                     a dtm holds one height per position; remove one, or pass min_spacing > 0 \
-                     to keep the earlier",
-                    self.source[i as usize], source, p[0], p[1], q[2], p[2]
-                )));
-            }
             return Ok(i);
         }
         let i = self.kept.len() as u32;
         self.kept.push(p);
-        self.source.push(source);
-        self.grid.entry(key2([cx, cy])).or_default().push(i);
+        let center_key = key2([cx, cy]);
+        let prev = self.head.insert(center_key, i).unwrap_or(u32::MAX);
+        self.next.push(prev);
         Ok(i)
     }
+}
+
+fn find_first_src(points: &[[f64; 3]], opts: &DtmOptions, xy_key: [u64; 2]) -> Src {
+    for (i, &p) in points.iter().enumerate() {
+        if key2([p[0], p[1]]) == xy_key {
+            return Src("points", None, i);
+        }
+    }
+    if let Some(b) = opts.breaklines {
+        for part in 0..b.n_parts() {
+            for (k, &p) in b.part(part).iter().enumerate() {
+                if key2([p[0], p[1]]) == xy_key {
+                    return Src("breaklines", Some(part), k);
+                }
+            }
+        }
+    }
+    if let Some(b) = opts.boundary {
+        for part in 0..b.n_parts() {
+            for (k, &p) in b.part(part).iter().enumerate() {
+                if key2([p[0], p[1]]) == xy_key {
+                    return Src("boundary", Some(part), k);
+                }
+            }
+        }
+    }
+    unreachable!("kept point must originate from inputs")
+}
+
+fn format_dup_conflict(
+    points: &[[f64; 3]],
+    opts: &DtmOptions,
+    kept: &[[f64; 3]],
+    c: DupConflict,
+) -> Error {
+    let q = kept[c.kept_id as usize];
+    let first = find_first_src(points, opts, key2([c.pos[0], c.pos[1]]));
+    Error::invalid(format!(
+        "{} and {} share the plan position ({}, {}) with different z ({} and {}): \
+         a dtm holds one height per position; remove one, or pass min_spacing > 0 \
+         to keep the earlier",
+        first, c.second, c.pos[0], c.pos[1], q[2], c.pos[2]
+    ))
 }
 
 pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
@@ -111,31 +205,32 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
             check_finite(pl.vertices(), what)?;
         }
     }
-    let mut merger = Merger {
+    let total_cap = points.len()
+        + opts.breaklines.map_or(0, |pl| pl.vertices().len())
+        + opts.boundary.map_or(0, |pl| pl.vertices().len());
+    let mut merger = Merger::new(
         spacing,
-        origin: points.first().map_or([0.0; 2], |p| [p[0], p[1]]),
-        kept: vec![],
-        source: vec![],
-        grid: HashMap::new(),
-    };
+        points.first().map_or([0.0; 2], |p| [p[0], p[1]]),
+        total_cap,
+    );
     for (i, &p) in points.iter().enumerate() {
-        merger.add(p, Src("points", None, i))?;
+        if let Err(c) = merger.add(p, Src("points", None, i)) {
+            return Err(format_dup_conflict(points, opts, &merger.kept, c));
+        }
     }
     let n_points = merger.kept.len();
     let mut strings: Vec<(Vec<u32>, bool)> = vec![];
-    let mut add_part =
-        |what: &'static str, part: usize, pts: &[[f64; 3]], closed: bool| -> Result<()> {
-            let ids = pts
-                .iter()
-                .enumerate()
-                .map(|(k, &p)| merger.add(p, Src(what, Some(part), k)))
-                .collect::<Result<_>>()?;
-            strings.push((ids, closed));
-            Ok(())
-        };
     if let Some(b) = opts.breaklines {
         for part in 0..b.n_parts() {
-            add_part("breaklines", part, b.part(part), b.closed()[part])?;
+            let pts = b.part(part);
+            let mut ids = Vec::with_capacity(pts.len());
+            for (k, &p) in pts.iter().enumerate() {
+                match merger.add(p, Src("breaklines", Some(part), k)) {
+                    Ok(id) => ids.push(id),
+                    Err(c) => return Err(format_dup_conflict(points, opts, &merger.kept, c)),
+                }
+            }
+            strings.push((ids, b.closed()[part]));
         }
     }
     let mut rings2: Vec<Vec<[f64; 2]>> = vec![];
@@ -148,7 +243,14 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
             }
             let ring = b.part(part);
             rings2.push(ring.iter().map(|p| [p[0], p[1]]).collect());
-            add_part("boundary", part, ring, true)?;
+            let mut ids = Vec::with_capacity(ring.len());
+            for (k, &p) in ring.iter().enumerate() {
+                match merger.add(p, Src("boundary", Some(part), k)) {
+                    Ok(id) => ids.push(id),
+                    Err(c) => return Err(format_dup_conflict(points, opts, &merger.kept, c)),
+                }
+            }
+            strings.push((ids, true));
         }
     }
     let mut cdt = Cdt::new(merger.kept)?;
@@ -170,16 +272,19 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
     }
     let verts = cdt.verts;
     let mut keep: Vec<bool> = if opts.boundary.is_some() {
-        tris.iter()
-            .map(|t| {
-                let c = t.map(|v| verts[v as usize]);
-                let m = [
-                    (c[0][0] + c[1][0] + c[2][0]) / 3.0,
-                    (c[0][1] + c[1][1] + c[2][1]) / 3.0,
-                ];
-                even_odd(&rings2, m)
-            })
-            .collect()
+        let ring_index = RingIndex::new(&rings2);
+        let inside = |t: &[u32; 3]| {
+            let c0 = verts[t[0] as usize];
+            let c1 = verts[t[1] as usize];
+            let c2 = verts[t[2] as usize];
+            let m = [(c0[0] + c1[0] + c2[0]) / 3.0, (c0[1] + c1[1] + c2[1]) / 3.0];
+            ring_index.contains(m)
+        };
+        if tris.len() >= 1024 {
+            tris.par_iter().map(inside).collect()
+        } else {
+            tris.iter().map(inside).collect()
+        }
     } else {
         vec![true; tris.len()]
     };
@@ -194,49 +299,116 @@ pub fn dtm(points: &[[f64; 3]], opts: &DtmOptions) -> Result<Mesh> {
     Mesh::new(verts, tris.collect())
 }
 
-fn plan_len(verts: &[[f64; 3]], a: u32, b: u32) -> f64 {
-    let (p, q) = (verts[a as usize], verts[b as usize]);
-    (p[0] - q[0]).hypot(p[1] - q[1])
+#[inline]
+fn is_long_edge(
+    verts: &[[f64; 3]],
+    a: u32,
+    b: u32,
+    max_edge: f64,
+    max_edge2_lo: f64,
+    max_edge2_hi: f64,
+) -> bool {
+    let p = verts[a as usize];
+    let q = verts[b as usize];
+    let dx = p[0] - q[0];
+    let dy = p[1] - q[1];
+    if dx.abs() > max_edge || dy.abs() > max_edge {
+        return true;
+    }
+    let d2 = dx * dx + dy * dy;
+    if d2 > max_edge2_hi {
+        return true;
+    }
+    if d2 < max_edge2_lo {
+        return false;
+    }
+    dx.hypot(dy) > max_edge
 }
 
 fn peel_long_edges(verts: &[[f64; 3]], tris: &[[u32; 3]], keep: &mut [bool], max_edge: f64) {
-    let mut edge_faces: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let (max_edge2_lo, max_edge2_hi) = if (1e-150..=1e150).contains(&max_edge) {
+        let m2 = max_edge * max_edge;
+        (m2 * (1.0 - 1e-12), m2 * (1.0 + 1e-12))
+    } else {
+        (0.0, f64::INFINITY)
+    };
+    let n_faces = tris.len();
+    let mut half: Vec<(u64, u32)> = Vec::with_capacity(n_faces * 3);
     for (f, t) in tris.iter().enumerate() {
-        if keep[f] {
-            for e in 0..3 {
-                edge_faces
-                    .entry(ekey(t[e], t[(e + 1) % 3]))
-                    .or_default()
-                    .push(f as u32);
+        if !keep[f] {
+            continue;
+        }
+        let f_hi = (f as u32) << 2;
+        let [v0, v1, v2] = *t;
+        half.push((((v0.min(v1) as u64) << 32) | (v0.max(v1) as u64), f_hi));
+        half.push((((v1.min(v2) as u64) << 32) | (v1.max(v2) as u64), f_hi | 1));
+        half.push((((v2.min(v0) as u64) << 32) | (v2.max(v0) as u64), f_hi | 2));
+    }
+    if half.len() >= 16384 {
+        half.par_sort_unstable_by_key(|&(k, _)| k);
+    } else {
+        half.sort_unstable_by_key(|&(k, _)| k);
+    }
+    let mut opp = vec![u32::MAX; n_faces * 3];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < half.len() {
+        let k = half[i].0;
+        let mut j = i + 1;
+        while j < half.len() && half[j].0 == k {
+            j += 1;
+        }
+        if j - i == 2 {
+            let fe0 = half[i].1;
+            let fe1 = half[i + 1].1;
+            let f0 = fe0 >> 2;
+            let f1 = fe1 >> 2;
+            opp[3 * f0 as usize + (fe0 & 3) as usize] = f1;
+            opp[3 * f1 as usize + (fe1 & 3) as usize] = f0;
+        } else if j - i == 1 {
+            let fe = half[i].1;
+            let f = fe >> 2;
+            let e = (fe & 3) as usize;
+            let t = tris[f as usize];
+            if is_long_edge(
+                verts,
+                t[e],
+                t[(e + 1) % 3],
+                max_edge,
+                max_edge2_lo,
+                max_edge2_hi,
+            ) {
+                stack.push(f);
             }
         }
+        i = j;
     }
-    let exposed = |f: u32, keep: &[bool], edge_faces: &HashMap<(u32, u32), Vec<u32>>| {
-        let t = tris[f as usize];
-        (0..3).any(|e| {
-            let (a, b) = (t[e], t[(e + 1) % 3]);
-            let alive = edge_faces[&ekey(a, b)]
-                .iter()
-                .filter(|&&g| keep[g as usize])
-                .count();
-            alive == 1 && plan_len(verts, a, b) > max_edge
-        })
-    };
-    let mut stack: Vec<u32> = (0..tris.len() as u32)
-        .rev()
-        .filter(|&f| keep[f as usize])
-        .collect();
     while let Some(f) = stack.pop() {
-        if !keep[f as usize] || !exposed(f, keep, &edge_faces) {
+        if !keep[f as usize] {
+            continue;
+        }
+        let t = tris[f as usize];
+        let base = 3 * f as usize;
+        let exposed = (0..3).any(|e| {
+            let g = opp[base + e];
+            (g == u32::MAX || !keep[g as usize])
+                && is_long_edge(
+                    verts,
+                    t[e],
+                    t[(e + 1) % 3],
+                    max_edge,
+                    max_edge2_lo,
+                    max_edge2_hi,
+                )
+        });
+        if !exposed {
             continue;
         }
         keep[f as usize] = false;
-        let t = tris[f as usize];
         for e in 0..3 {
-            for &g in &edge_faces[&ekey(t[e], t[(e + 1) % 3])] {
-                if keep[g as usize] {
-                    stack.push(g);
-                }
+            let g = opp[base + e];
+            if g != u32::MAX && keep[g as usize] {
+                stack.push(g);
             }
         }
     }
@@ -245,8 +417,9 @@ fn peel_long_edges(verts: &[[f64; 3]], tris: &[[u32; 3]], keep: &mut [bool], max
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::ekey;
     use proptest::prelude::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use wireframes_core::fixtures::random_points;
     use wireframes_core::predicates::{incircle, orient2d};
 

@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use wireframes_core::tolerance::check_finite;
 use wireframes_core::{Column, Error, Mesh, Polylines, Result};
 
@@ -31,6 +32,8 @@ pub(crate) fn triangulate_region(
     Ok((verts, tris))
 }
 
+type FeatureRegion = Option<(usize, Vec<[f64; 3]>, Vec<[u32; 3]>)>;
+
 /// Triangulates each feature with closed rings, passing each region to `emit`
 /// to build a mesh tagged with `"feature"` and `polygons`' spatial metadata.
 pub(crate) fn map_regions(
@@ -44,19 +47,29 @@ pub(crate) fn map_regions(
     ) -> Result<()>,
 ) -> Result<Mesh> {
     check_finite(polygons.vertices(), "polygons")?;
-    let mut verts = vec![];
-    let mut tris = vec![];
-    let mut feature = vec![];
-    for f in 0..polygons.len() {
+    let n_features = polygons.len();
+    let build_one = |f: usize| -> Result<FeatureRegion> {
         let rings: Vec<Vec<[f64; 3]>> = polygons
             .rings(f)
             .into_iter()
             .map(|p| polygons.part(p).to_vec())
             .collect();
         if rings.is_empty() {
-            continue;
+            return Ok(None);
         }
         let (v, t) = triangulate_region(&rings)?;
+        Ok(Some((f, v, t)))
+    };
+    let results: Vec<Result<FeatureRegion>> = if n_features > 1 {
+        (0..n_features).into_par_iter().map(build_one).collect()
+    } else {
+        (0..n_features).map(build_one).collect()
+    };
+    let mut verts = vec![];
+    let mut tris = vec![];
+    let mut feature = vec![];
+    for res in results {
+        let Some((f, v, t)) = res? else { continue };
         let start = tris.len();
         emit(f, v, t, &mut verts, &mut tris)?;
         feature.extend(std::iter::repeat_n(f as i64, tris.len() - start));
