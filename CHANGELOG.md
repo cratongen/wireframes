@@ -4,6 +4,12 @@ All notable changes to wireframes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.0] - 2026-12-23
+
+First `0.1.0` release on PyPI, graduating from the `0.1.0a2` pre-release with exact adaptive-precision
+3D solids, surfaces and strings, full format I/O (including Gmsh `.msh` and Medit `.mesh`), exact booleans,
+spatial queries, `__minetypes__` protocol interop, and the portable agent plugin.
+
 ## [0.1.0a2] - 2026-12-22
 
 ### Added

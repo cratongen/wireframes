@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="https://github.com/cratongen/wireframes/actions/workflows/release.yml"><img src="https://github.com/cratongen/wireframes/actions/workflows/release.yml/badge.svg" alt="Release"></a>
-  <a href="https://pypi.org/project/wireframes/"><img src="https://img.shields.io/pypi/v/wireframes?include_prereleases" alt="PyPI"></a>
+  <a href="https://pypi.org/project/wireframes/"><img src="https://img.shields.io/pypi/v/wireframes" alt="PyPI"></a>
   <a href="https://github.com/cratongen/wireframes/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
 </p>
 
@@ -28,12 +28,12 @@ It supports `.obj`, `.ply`, `.off`, `.stl`, `.dxf`, `.vtk`, `.vtu`, `.vtp`, `.ms
 ## Install
 
 ```sh
-pip install --pre wireframes
+pip install wireframes
 ```
 
 Published on PyPI and imported as `import wireframes as wf`. Wheels for Linux (x86_64 and aarch64), macOS
 (Intel and Apple silicon), and Windows (x64), Python ≥ 3.11. `numpy` is the only required dependency; add
-`pip install --pre "wireframes[plot]"` for Matplotlib plotting (`wf.plot`).
+`pip install "wireframes[plot]"` for Matplotlib plotting (`wf.plot`).
 
 ## Agent plugin
 

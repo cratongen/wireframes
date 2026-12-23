@@ -3,11 +3,11 @@
 `wireframes` reads, writes, plots, measures and combines 3D solids, surfaces and strings for mining, geology and
 petroleum. A Rust core does the geometry with exact predicates; you call it from Python as `import wireframes as wf`.
 
-The pre-release `0.1.0a2` is on PyPI. pip installs a pre-release only when you ask for one:
+`0.1.0` is on PyPI:
 
 ```sh
-pip install --pre wireframes           # numpy is the only required dependency
-pip install --pre "wireframes[plot]"   # adds matplotlib, for wf.plot
+pip install wireframes                 # numpy is the only required dependency
+pip install "wireframes[plot]"         # adds matplotlib, for wf.plot
 ```
 
 PyPI has wheels for Linux x86_64 and aarch64 (glibc 2.28 or newer), macOS (Intel and Apple silicon) and
