@@ -29,7 +29,7 @@ assert (orebody.locate(orebody.coords) == 0).all()
 ```
 
 ```text
-(array([-1,  1], dtype=int8), array([ 451, 1549]))
+(array([-1,  1], dtype=int8), array([ 450, 1550]))
 ```
 
 `contains` answers the same question as a boolean, with `boundary` choosing what a point on the surface counts
@@ -89,15 +89,15 @@ for name, trace in zip(holes.attributes["hole"], holes.parts, strict=True):
 DH001: inside from 116.45 m to 139.91 m (23.46 m)
 DH002: inside from 120.71 m to 157.47 m (36.75 m)
 DH003: inside from 115.09 m to 157.29 m (42.20 m)
-DH004: inside from 117.41 m to 166.11 m (48.70 m)
-DH005: inside from 108.54 m to 156.66 m (48.12 m)
-DH006: inside from 106.81 m to 148.11 m (41.31 m)
-DH007: inside from 102.35 m to 155.82 m (53.46 m)
+DH004: inside from 117.41 m to 165.92 m (48.51 m)
+DH005: inside from 108.49 m to 156.66 m (48.17 m)
+DH006: inside from 105.48 m to 148.11 m (42.63 m)
+DH007: inside from 103.35 m to 155.82 m (52.46 m)
 DH008: inside from 105.10 m to 150.50 m (45.40 m)
 DH009: inside from 110.70 m to 155.33 m (44.63 m)
 DH010: inside from 112.40 m to 158.20 m (45.79 m)
 DH011: inside from 110.90 m to 149.83 m (38.93 m)
-DH012: inside from 113.94 m to 140.05 m (26.11 m)
+DH012: inside from 113.94 m to 140.45 m (26.51 m)
 ```
 
 ## Block fractions
@@ -119,8 +119,35 @@ assert abs(fraction.sum() * size.prod() - orebody.volume) <= 1e-8 * orebody.volu
 ```
 
 ```text
-4,290 blocks, 1,826 touch the solid, 880 full
+4,290 blocks, 1,824 touch the solid, 879 full
 sum of fraction x volume - solid volume = -2.33e-10 m3
+```
+
+You can also pass a `__minetypes__` `grid` or `block_model` object as the sole argument to `block_fraction`.
+`origin` is the minimum corner of cell `(0, 0, 0)`, and `rotation` takes `(azimuth, dip, rake)` in degrees.
+
+```python
+grid_spec = {
+    "protocol": 1,
+    "kind": "grid",
+    "columns": {},
+    "units": {},
+    "categories": {},
+    "crs": None,
+    "length_unit": None,
+    "origin": [0.0, 0.0, 0.0],
+    "size": [2.0, 2.0, 2.0],
+    "count": [1, 1, 1],
+    "rotation": [0.0, 0.0, 0.0],
+}
+unit_cube = wf.datasets.box([0, 0, 0], [2, 2, 2])
+proto_fraction = unit_cube.block_fraction(grid_spec)
+print("protocol grid fraction:", proto_fraction.tolist())
+assert proto_fraction.tolist() == [1.0]
+```
+
+```text
+protocol grid fraction: [1.0]
 ```
 
 The top panel shows the signed distance on a horizontal plane at 200 m, the bottom panel the block fractions

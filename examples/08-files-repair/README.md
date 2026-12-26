@@ -1,12 +1,12 @@
-# Files and repair: from another package's export to a valid solid
+# Messy exports to valid solids
 
-A resource geologist receives two wireframes from two other packages: an orebody from a consultant as a
-Datamine CSV pair, and a stope design from the planning team as a DXF. This example reads both files as those
-packages write them, inspects what `validate` reports, repairs each one with explicit options, reads the repair
-report line by line, converts between formats while keeping the attributes, and sets out the rules that decide
-whether a mesh is a valid solid, including solids whose parts touch.
+A resource geologist receives two wireframes from external packages: an orebody from a consultant as a Datamine
+CSV pair, and a stope design from the planning team as a DXF. This case study reads both files as those packages
+write them, inspects what `validate` reports, repairs each mesh with explicit options, reads the repair report
+line by line, converts between formats while keeping attributes, and verifies the rules for a valid solid,
+including solids whose parts touch.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m.
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
 Elevations are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), areas in square
 metres (m2) and volumes in cubic metres (m3). Figures use coordinates relative to the deposit origin
 (`wf.datasets.ORIGIN`).
@@ -45,8 +45,8 @@ assert truth.is_solid
 
 ```text
 Mesh(216 vertices, 428 triangles, columns ["section"], crs None, length_unit m)
-true volume 1,326,818.613 m3, solid: True
-rounding to the millimetre changed the volume by +2.370 m3
+true volume 1,326,277.021 m3, solid: True
+rounding to the millimetre changed the volume by +1.522 m3
 ```
 
 ## 2. The Datamine pair as the consultant wrote it
@@ -205,7 +205,7 @@ print(
 RepairReport(vertex_merged=48, vertex_split=0, vertex_removed=0, face_removed=6, face_flipped=422, face_added=1, holes_left=0)
 columns of actions: ['action', 'vertex', 'face', 'other', 'reason']
 removed faces and why: [(427, 'duplicate_face'), (428, 'duplicate_face'), (429, 'duplicate_face'), (430, 'duplicate_face'), (431, 'degenerate_face'), (432, 'degenerate_face')]
-after: solid True, holes left 0, volume 1,326,818.613 m3
+after: solid True, holes left 0, volume 1,326,277.021 m3
 ```
 
 The counts of the report must balance against the input, and the repaired volume must equal the true volume:
@@ -245,7 +245,7 @@ assert len(lens_fixed.repair(fill_holes="min_area")[1]) == 0
 vertices 264 - merged 48 = 216 = output 216
 faces 433 - removed 6 + added 1 = 428 = output 428
 flipped 422 = kept 427 - already outward 5
-repaired - true volume = +4.7e-10 m3
+repaired - true volume = +0.0e+00 m3
 ```
 
 Face columns follow their faces through `face_map`. The added face has no source in the file, so `repair`
@@ -405,7 +405,7 @@ assert abs(ore_in.volume + waste_in.volume - stopes_fixed.volume) <= 1e-9 * stop
 ```
 
 ```text
-ore in stopes 56,702.8 m3 + waste in stopes 5,797.2 m3
+ore in stopes 56,730.8 m3 + waste in stopes 5,769.2 m3
   - stopes 62,500.0 m3 = +0.0e+00 m3
 ```
 
@@ -533,7 +533,7 @@ orebody  lens_out.dxf       layer                           0.0e+00             
 orebody  lens_out.vtu       SECTION                         0.0e+00             0.0e+00
 orebody  lens_out.ply       SECTION                         0.0e+00             0.0e+00
 orebody  lens_out.obj       -                               0.0e+00             0.0e+00
-orebody  lens_out.stl       -                               2.5e-01            -1.6e+02
+orebody  lens_out.stl       -                               2.5e-01            -1.1e+02
   warning: binary stl stores coordinates as float32, so 216 of 216 vertices moved by up to 2.500e-1 and the mesh may no longer be valid; write ascii=True, or translate to a local origin first
 stopes   stopes_out_tr.csv  layer, color                    0.0e+00             0.0e+00
 stopes   stopes_out.dxf     layer, color                    0.0e+00             0.0e+00
@@ -755,7 +755,7 @@ else:
 ```
 
 ```text
-FileError: cut.dxf:918: file ends without the 0/EOF group; it is truncated
+FileError: C:\Users\GUSTAV~1\AppData\Local\Temp\tmp1tszfcxq\cut.dxf:906: 3DFACE has no group 21
 ```
 
 **A Datamine pair out of step.** If the point file lacks a point id that the triangle file uses, the reader
@@ -776,7 +776,7 @@ else:
 ```
 
 ```text
-FileError: step_tr.csv:3: _tr.csv uses PID 83, missing from _pt.csv
+FileError: C:\Users\GUSTAV~1\AppData\Local\Temp\tmp1tszfcxq\step_tr.csv:3: _tr.csv uses PID 83, missing from _pt.csv
 ```
 
 **A unit that disagrees with the file.** The DXF written in section 6 declares metres in its header. Reading it
@@ -793,7 +793,7 @@ else:
 ```
 
 ```text
-InvalidInput: lens.dxf: length_unit "ft" disagrees with the file unit "m"
+InvalidInput: C:\Users\GUSTAV~1\AppData\Local\Temp\tmp1tszfcxq\lens.dxf: length_unit "ft" disagrees with the file unit "m"
 ```
 
 Full script: [`example_08.py`](example_08.py), run by `mise run examples`.

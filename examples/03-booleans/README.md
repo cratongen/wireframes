@@ -31,10 +31,10 @@ for name, part in parts.items():
 ```
 
 ```text
-a | b:  2,466,061.4 m3,   404 triangles
-a & b:    454,617.9 m3,   148 triangles
-a - b:    866,061.4 m3,   384 triangles
-a ^ b:  2,011,443.5 m3,   552 triangles
+a | b:  2,466,356.1 m3,   404 triangles
+a & b:    453,634.2 m3,   148 triangles
+a - b:    866,356.1 m3,   384 triangles
+a ^ b:  2,012,721.9 m3,   552 triangles
 ```
 
 The volumes obey the inclusion-exclusion identities to rounding. These are the checks the test suite runs on
@@ -137,8 +137,8 @@ assert below.is_solid and above.is_solid
 ```
 
 ```text
-below 661,471 + above 659,208 - orebody = +7.10e-08 m3
-west 784,702 + east 535,978 - orebody = -1.36e-07 m3
+below 661,780 + above 658,211 - orebody = +9.22e-08 m3
+west 783,690 + east 536,300 - orebody = -6.71e-08 m3
 ```
 
 ## Cut and fill

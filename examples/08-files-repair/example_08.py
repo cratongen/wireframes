@@ -1,13 +1,13 @@
 """
-# Files and repair: from another package's export to a valid solid
+# Messy exports to valid solids
 
-A resource geologist receives two wireframes from two other packages: an orebody from a consultant as a
-Datamine CSV pair, and a stope design from the planning team as a DXF. This example reads both files as those
-packages write them, inspects what `validate` reports, repairs each one with explicit options, reads the repair
-report line by line, converts between formats while keeping the attributes, and sets out the rules that decide
-whether a mesh is a valid solid, including solids whose parts touch.
+A resource geologist receives two wireframes from external packages: an orebody from a consultant as a Datamine
+CSV pair, and a stope design from the planning team as a DXF. This case study reads both files as those packages
+write them, inspects what `validate` reports, repairs each mesh with explicit options, reads the repair report
+line by line, converts between formats while keeping attributes, and verifies the rules for a valid solid,
+including solids whose parts touch.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m.
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
 Elevations are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), areas in square
 metres (m2) and volumes in cubic metres (m3). Figures use coordinates relative to the deposit origin
 (`wf.datasets.ORIGIN`).

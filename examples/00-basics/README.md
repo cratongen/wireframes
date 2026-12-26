@@ -178,6 +178,34 @@ polars: (3, 3) (12, 4) (4, 8)
 pyarrow: 3 12 4
 ```
 
+## The mining protocol
+
+`Mesh`, `Polylines`, `PointSet` and `Table` implement `__minetypes__` (protocol version 1) for zero-copy
+exchange with sibling libraries. `coords` and `triangles` return read-only NumPy views, while columns with
+validity masks copy into NaN or `-1` codes. `from_minetypes` copies a protocol dict back into a container.
+
+```python
+unit_box = wf.datasets.box([0, 0, 0], [1, 1, 1])
+spec = unit_box.__minetypes__()
+print(spec["kind"], spec["triangles"].dtype.name, spec["triangles"].flags.writeable)
+assert spec["protocol"] == 1
+assert np.shares_memory(spec["coords"], unit_box.__minetypes__()["coords"])
+assert wf.Mesh.from_minetypes(spec).volume == 1.0
+print("masked float column:", wf.Table({"au": [1.2, None]}).__minetypes__()["columns"]["au"].tolist())
+
+single_vertex = wf.Polylines([[[0.0, 0.0, 0.0]]])
+try:
+    single_vertex.__minetypes__()
+except wf.InvalidInput as error:
+    print(f"single-vertex polyline refused: {error}")
+```
+
+```text
+mesh uint32 False
+masked float column: [1.2, nan]
+single-vertex polyline refused: part 0 has 1 vertex; open parts need at least 2. A single point belongs in a PointSet
+```
+
 ## Errors
 
 Every error the library raises derives from `wf.WireframesError`. An unknown column raises `wf.MissingColumn`,

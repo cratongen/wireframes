@@ -1,13 +1,13 @@
-# Open pit: topography, pit stages, bench tonnes and a survey
+# Open pit topography to reconciliation
 
-This example follows one open-pit workflow from survey data to a reconciliation, with every number checked by an
-independent route. It builds a topographic surface from contours and a breakline, closes a pit design into a
-solid and clips it by the topography, splits the pit into mining stages by boolean difference, reports volumes and
-tonnes per bench, and compares an end-of-stage survey with the design.
+This case study follows one open-pit workflow from survey data to a reconciliation, checking every number by an
+independent route. You build a topographic surface from contours and a breakline, close a pit design into a
+solid, clip it by the topography, split the pit into mining stages by boolean difference, report volumes and
+tonnes per bench, and compare an end-of-stage survey with the design.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m. Lengths are
-in metres (m), areas in square metres (m2), volumes in cubic metres (m3), densities in tonnes per cubic metre
-(t/m3) and masses in tonnes (t), with kt for 1 000 t and Mt for 1 000 000 t.
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
+Lengths are in metres (m), areas in square metres (m2), volumes in cubic metres (m3), densities in tonnes per
+cubic metre (t/m3) and masses in tonnes (t), with kt for 1 000 t and Mt for 1 000 000 t.
 
 ```python
 import matplotlib.pyplot as plt
@@ -230,7 +230,7 @@ for k, (shell, pit) in enumerate(zip(shells, pits, strict=True), start=1):
 ```text
 stage 1: clipped pit 3,548,144.0 m3, cut 3,548,144.0 m3, difference -1.3e-08 m3
 stage 2: clipped pit 4,221,639.7 m3, cut 4,221,639.7 m3, difference -6.5e-09 m3
-stage 3: clipped pit 4,973,279.4 m3, cut 4,973,279.4 m3, difference +8.5e-08 m3
+stage 3: clipped pit 4,973,279.4 m3, cut 4,973,279.4 m3, difference +8.4e-08 m3
 ```
 
 Each stage's own volume is the difference between consecutive closed shells, clipped by the topography.
@@ -439,14 +439,14 @@ assert abs(volume_col.sum() - final_cut) <= 1e-9 * final_cut
   320-330         1,016.2            0.0           81.4            0.0            5.7            0.0   1,103.3
   310-320           827.9          578.1          267.5            0.0          289.8            0.0   1,963.3
   300-310            27.5        1,405.3           79.3          200.5          187.2          119.4   2,019.2
-  290-300             0.0        1,209.5           -0.0          257.9            0.0          312.1   1,779.5
-  280-290             0.0          997.1           -0.0          212.6            0.0          257.3   1,467.0
-  270-280             0.0          805.2           -0.0          171.7            0.0          207.8   1,184.7
-  260-270             0.0          633.8           -0.0          135.1            0.0          163.5     932.5
-  250-260             0.0          482.9           -0.0          103.0            0.0          124.6     710.5
-  240-250             0.0          352.5           -0.0           75.2            0.0           90.9     518.6
-  230-240             0.0          242.6           -0.0           51.7            0.0           62.6     356.9
-  220-230             0.0          153.1           -0.0           32.7            0.0           39.5     225.3
+  290-300             0.0        1,209.5            0.0          257.9            0.0          312.1   1,779.5
+  280-290             0.0          997.1            0.0          212.6            0.0          257.3   1,467.0
+  270-280             0.0          805.2            0.0          171.7            0.0          207.8   1,184.7
+  260-270             0.0          633.8            0.0          135.1            0.0          163.5     932.5
+  250-260             0.0          482.9            0.0          103.0            0.0          124.6     710.5
+  240-250             0.0          352.5            0.0           75.2            0.0           90.9     518.6
+  230-240             0.0          242.6            0.0           51.7            0.0           62.6     356.9
+  220-230             0.0          153.1            0.0           32.7            0.0           39.5     225.3
 kt per bench and stage
 stage 1: benches  3,548,144.0 m3, solid  3,548,144.0 m3,  8.875 Mt
 stage 2: benches    673,495.6 m3, solid    673,495.6 m3,  1.669 Mt
@@ -544,7 +544,7 @@ mined         3,544,003 m3 cut,        2 m3 fill
 designed      3,548,144 m3 cut; stage 1 pit 3,548,144 m3
 overbreak        22,511 m3 over 34,181 m2
 underbreak       26,655 m3 over 35,770 m2
-net balance -3.9e-10 m3 against 3,548,144 m3 designed
+net balance -8.5e-10 m3 against 3,548,144 m3 designed
 ```
 
 The small fill of the mined overlay is survey noise near the crest, where a few pickups land above the ground.
@@ -652,7 +652,7 @@ print(
 ```text
 solid: True, 673,495.6 m3 against stage 2 at 673,495.6 m3
 457 points inserted, 177 edges flipped, 0 vertices moved; volume within 5.0e-06 m3 of the exact result
-36 rounded vertices, 0 merged, 0 collapsed, 0 shells removed, 0 faces cancelled; largest move 4.7e-10 m within 3.7e-09 m; 23696 steps of at most 817338460569128
+36 rounded vertices, 0 merged, 0 collapsed, 0 shells removed, 0 faces cancelled; largest move 4.7e-10 m within 3.7e-09 m; 23688 steps of at most 817338460569128
 ```
 
 Full script: [`example_06.py`](example_06.py), run by `mise run examples`.

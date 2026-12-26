@@ -1,14 +1,14 @@
 """
-# Open pit: topography, pit stages, bench tonnes and a survey
+# Open pit topography to reconciliation
 
-This example follows one open-pit workflow from survey data to a reconciliation, with every number checked by an
-independent route. It builds a topographic surface from contours and a breakline, closes a pit design into a
-solid and clips it by the topography, splits the pit into mining stages by boolean difference, reports volumes and
-tonnes per bench, and compares an end-of-stage survey with the design.
+This case study follows one open-pit workflow from survey data to a reconciliation, checking every number by an
+independent route. You build a topographic surface from contours and a breakline, close a pit design into a
+solid, clip it by the topography, split the pit into mining stages by boolean difference, report volumes and
+tonnes per bench, and compare an end-of-stage survey with the design.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m. Lengths are
-in metres (m), areas in square metres (m2), volumes in cubic metres (m3), densities in tonnes per cubic metre
-(t/m3) and masses in tonnes (t), with kt for 1 000 t and Mt for 1 000 000 t.
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
+Lengths are in metres (m), areas in square metres (m2), volumes in cubic metres (m3), densities in tonnes per
+cubic metre (t/m3) and masses in tonnes (t), with kt for 1 000 t and Mt for 1 000 000 t.
 """
 
 # %% [hidden]

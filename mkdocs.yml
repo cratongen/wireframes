@@ -1,19 +1,84 @@
 site_name: wireframes
-site_description: Read, write, plot, measure and combine solids, surfaces and strings for mining, geology and petroleum.
+site_description: Read, write, plot, measure and combine 3D solids, surfaces and strings for mining, geology and petroleum.
+site_url: https://cratongen.github.io/wireframes/
+repo_url: https://github.com/cratongen/wireframes
+repo_name: cratongen/wireframes
+edit_uri: ""
+copyright: Copyright 2026 the wireframes authors. MIT.
+
 docs_dir: docs
 exclude_docs: |
   design/
   hooks.py
+  griffe_runtime_docs.py
+  __pycache__/
+
 theme:
   name: material
+  logo: brand/mark-black.svg
+  favicon: brand/mark-black.svg
+  icon:
+    repo: fontawesome/brands/github
   features:
+    - navigation.tabs
     - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
     - content.code.copy
+    - content.tabs.link
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+
+extra_css:
+  - stylesheets/wireframes.css
+
 hooks:
   - docs/hooks.py
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            allow_inspection: false
+            extensions:
+              - docs/griffe_runtime_docs.py:RuntimeDocstrings
+            docstring_style: numpy
+            show_root_heading: true
+            show_root_full_path: false
+            show_source: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            heading_level: 2
+            filters: ["!^_"]
+            inherited_members: false
+            show_symbol_type_heading: true
+            docstring_options:
+              warn_unknown_params: false
+              warn_missing_types: false
+
 markdown_extensions:
   - admonition
   - attr_list
+  - md_in_html
+  - tables
   - pymdownx.details
   - pymdownx.highlight
   - pymdownx.superfences
@@ -22,17 +87,18 @@ markdown_extensions:
       check_paths: true
   - toc:
       permalink: true
+
 nav:
   - Home: index.md
+  - Install: install.md
   - Guide:
-      - Containers and tables: guide/containers.md
+      - Containers, tables and protocol: guide/containers.md
       - Files: guide/files.md
       - Measure, validate and repair: guide/measure-repair.md
       - Booleans and cutting: guide/booleans.md
       - Queries: guide/queries.md
-      - Construction: guide/construction.md
-      - Plotting: guide/plotting.md
-  - Performance: performance.md
+      - Construction and plotting: guide/construction.md
+      - Benchmarks: guide/benchmarks.md
   - Examples:
       - Meshes, strings, points and tables: examples/00-basics/README.md
       - Reading and writing files: examples/01-files/README.md
@@ -40,7 +106,13 @@ nav:
       - Booleans, clipping and cut and fill: examples/03-booleans/README.md
       - Points, rays, drillholes and blocks: examples/04-queries/README.md
       - Building surfaces and solids: examples/05-construct/README.md
-      - "Open pit: topography to reconciliation": examples/06-open-pit/README.md
-      - "Underground: orebody to tonnage report": examples/07-underground/README.md
-      - "Files and repair: exports to valid solids": examples/08-files-repair/README.md
-      - "The mining protocol": examples/09-protocol/README.md
+  - Case studies:
+      - Open pit topography to reconciliation: examples/06-open-pit/README.md
+      - Underground orebody to tonnage report: examples/07-underground/README.md
+      - Messy exports to valid solids: examples/08-files-repair/README.md
+  - API:
+      - Containers and tables: api/containers.md
+      - Files: api/files.md
+      - Booleans and cutting: api/booleans.md
+      - Construction: api/construction.md
+      - Datasets, plotting and errors: api/extras.md

@@ -1,0 +1,40 @@
+/* wireframes Material theme adjustments: monochrome header mark per scheme and readable figures in dark mode. */
+
+[data-md-color-scheme="default"] {
+  --wf-logo: url("../brand/mark-black.svg");
+  --md-primary-fg-color: #ffffff;
+  --md-primary-fg-color--light: #f5f5f5;
+  --md-primary-fg-color--dark: #e5e5e5;
+  --md-primary-bg-color: #111111;
+  --md-primary-bg-color--light: #525252;
+  --md-accent-fg-color: #0072b2;
+}
+
+[data-md-color-scheme="slate"] {
+  --wf-logo: url("../brand/mark-white.svg");
+  --md-primary-fg-color: #141414;
+  --md-primary-fg-color--light: #1f1f1f;
+  --md-primary-fg-color--dark: #000000;
+  --md-primary-bg-color: #f5f5f5;
+  --md-primary-bg-color--light: #a3a3a3;
+  --md-accent-fg-color: #56b4e9;
+}
+
+.md-header__button.md-logo img {
+  content: var(--wf-logo);
+}
+
+.md-header,
+.md-tabs {
+  box-shadow: none;
+}
+
+.md-tabs {
+  border-bottom: 1px solid var(--md-default-fg-color--lightest);
+}
+
+[data-md-color-scheme="slate"] .md-typeset img[src$=".png"] {
+  background: #ffffff;
+  padding: 8px;
+  border-radius: 4px;
+}

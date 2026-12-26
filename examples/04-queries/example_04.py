@@ -99,6 +99,29 @@ print(f"sum of fraction x volume - solid volume = {fraction.sum() * size.prod() 
 assert abs(fraction.sum() * size.prod() - orebody.volume) <= 1e-8 * orebody.volume
 
 # %% [markdown]
+# You can also pass a `__minetypes__` `grid` or `block_model` object as the sole argument to `block_fraction`.
+# `origin` is the minimum corner of cell `(0, 0, 0)`, and `rotation` takes `(azimuth, dip, rake)` in degrees.
+
+# %%
+grid_spec = {
+    "protocol": 1,
+    "kind": "grid",
+    "columns": {},
+    "units": {},
+    "categories": {},
+    "crs": None,
+    "length_unit": None,
+    "origin": [0.0, 0.0, 0.0],
+    "size": [2.0, 2.0, 2.0],
+    "count": [1, 1, 1],
+    "rotation": [0.0, 0.0, 0.0],
+}
+unit_cube = wf.datasets.box([0, 0, 0], [2, 2, 2])
+proto_fraction = unit_cube.block_fraction(grid_spec)
+print("protocol grid fraction:", proto_fraction.tolist())
+assert proto_fraction.tolist() == [1.0]
+
+# %% [markdown]
 # The top panel shows the signed distance on a horizontal plane at 200 m, the bottom panel the block fractions
 # of the 200 m bench with the drillhole intercepts.
 

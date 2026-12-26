@@ -137,12 +137,12 @@ assert kept.is_solid and abs(kept.volume / orebody.volume - 1) < 1e-12
 ```
 
 ```text
-decimate       150 triangles, volume    1,306,765 m3, closed: True
-smooth         428 triangles, volume    1,316,878 m3, closed: True
-smooth, kept   428 triangles, volume    1,320,679 m3, closed: True
-remesh        1200 triangles, volume    1,302,774 m3, closed: True
-offset 2 m     428 triangles, volume    1,509,352 m3, closed: True
-smooth changes the volume by -0.29 percent
+decimate       150 triangles, volume    1,304,389 m3, closed: True
+smooth         428 triangles, volume    1,316,672 m3, closed: True
+smooth, kept   428 triangles, volume    1,319,990 m3, closed: True
+remesh        1194 triangles, volume    1,304,922 m3, closed: True
+offset 2 m     428 triangles, volume    1,508,830 m3, closed: True
+smooth changes the volume by -0.25 percent
 ```
 
 ```python

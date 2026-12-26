@@ -29,9 +29,9 @@ assert abs(slabs.sum() - orebody.volume) <= 1e-9 * orebody.volume
 ```
 
 ```text
-volume 1,320,679 m3, area 101,093 m2
-centroid [ -1.57   0.89 199.52]
-slabs sum to the volume within 4.66e-10 m3
+volume 1,319,990 m3, area 101,092 m2
+centroid [ -1.51   0.94 199.51]
+slabs sum to the volume within 0.00e+00 m3
 ```
 
 ## A triangle soup from another package
@@ -76,7 +76,7 @@ assert len(fixed.repair()[1]) == 0
 ```text
 RepairReport(vertex_merged=1068, vertex_split=0, vertex_removed=0, face_removed=6, face_flipped=112, face_added=0, holes_left=0)
 ['vertex_merged' 'vertex_merged' 'vertex_merged'] ...
-repaired volume 1,320,679 m3, solid: True
+repaired volume 1,319,990 m3, solid: True
 ```
 
 ## Holes
@@ -106,8 +106,8 @@ save(fig, "measure_repair")
 ```
 
 ```text
-5 boundary edges
-{'vertex_merged': 0, 'vertex_split': 0, 'vertex_removed': 0, 'face_removed': 0, 'face_flipped': 0, 'face_added': 3} volume change -3009.6 m3
+6 boundary edges
+{'vertex_merged': 0, 'vertex_split': 0, 'vertex_removed': 0, 'face_removed': 0, 'face_flipped': 0, 'face_added': 4} volume change -3023.5 m3
 ```
 
 ![measure repair](measure_repair.png)
@@ -195,7 +195,7 @@ assert abs(sum(p.volume for p in pieces) - two.volume) <= 1e-9 * two.volume
 ```
 
 ```text
-ft 46,639,348 ft3
+ft 46,615,017 ft3
 2 components [428 428]
 ```
 

@@ -1,14 +1,14 @@
-# Underground: orebody, fault, stopes, drillholes and a tonnage report
+# Underground orebody to tonnage report
 
-This example follows an underground workflow from a geological interpretation to a tonnage report, and checks each
-number by a second route. It lofts an orebody from section strings, splits it along a fault, unites a block of
-stopes and subtracts the development, intersects desurveyed drillholes with the orebody, reports tonnes and metal
-from exact block fractions, and draws sections through the result.
+This case study follows an underground workflow from a geological interpretation to a tonnage report, checking
+every number by a second route. You loft an orebody from section strings, split it along a fault, unite a block
+of stopes, subtract the development, intersect desurveyed drillholes with the orebody, report tonnes and metal
+from exact block fractions, and draw sections through the result.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m. Elevations
-are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), volumes in cubic metres (m3),
-densities in tonnes per cubic metre (t/m3), masses in tonnes (t, kt for 1 000 t), gold grades in grams per tonne
-(g/t) and gold metal in kilograms (kg).
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
+Elevations are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), volumes in cubic
+metres (m3), densities in tonnes per cubic metre (t/m3), masses in tonnes (t, kt for 1 000 t), gold grades in
+grams per tonne (g/t) and gold metal in kilograms (kg).
 
 ```python
 import matplotlib.pyplot as plt
@@ -71,7 +71,7 @@ assert {tuple(p) for p in sections.coords} <= {tuple(p) for p in orebody.coords}
 
 ```text
 Mesh(449 vertices, 894 triangles, columns ["section"], crs None, length_unit m)
-orebody volume 421,681 m3, solid: True
+orebody volume 421,765 m3, solid: True
 ```
 
 The left panel overlays every string on one cross-section, looking east and coloured by easting, so the dip and
@@ -142,9 +142,9 @@ assert abs(footwall.volume + hangingwall.volume - orebody.volume) <= 1e-9 * oreb
 
 ```text
 fault normal of the first face: [ 0.878 -0.033  0.478]
-footwall   :    283,527 m3, solid: True, centroid easting -41.2 m
-hangingwall:    138,154 m3, solid: True, centroid easting +84.6 m
-footwall + hangingwall - orebody = -3.8e-08 m3
+footwall   :    283,586 m3, solid: True, centroid easting -41.2 m
+hangingwall:    138,179 m3, solid: True, centroid easting +84.6 m
+footwall + hangingwall - orebody = -5.5e-08 m3
 ```
 
 ## 3. Stopes and development
@@ -188,7 +188,7 @@ ore share of each candidate stope, west to east
    50 m RL: 0.04 0.16 0.28 0.38 0.45 0.49 0.50 0.47 0.40 0.30 0.17 0.04
    80 m RL: 0.54 0.71 0.81 0.87 0.89 0.89 0.88 0.86 0.83 0.78 0.69 0.55
   110 m RL: 0.31 0.52 0.63 0.70 0.74 0.78 0.81 0.81 0.78 0.70 0.54 0.30
-27 of 36 candidate stopes reach 40 percent ore
+26 of 36 candidate stopes reach 40 percent ore
 ```
 
 Neighbouring stopes on one level share a whole face. Their union merges the shared faces, so each level becomes
@@ -206,8 +206,8 @@ assert abs(stopes.volume - sum(s.volume for _, _, s in kept)) <= 1e-9 * stopes.v
 ```
 
 ```text
-Mesh(120 vertices, 228 triangles, columns [], crs None, length_unit m)
-stopes: 438,750 m3 in 3 shells, solid: True
+Mesh(116 vertices, 220 triangles, columns [], crs None, length_unit m)
+stopes: 422,500 m3 in 3 shells, solid: True
 ```
 
 *Development* is the network of tunnels that gives access to the stopes. On each level a *footwall drive* runs
@@ -269,10 +269,10 @@ assert development.is_solid
 ```
 
 ```text
-   50 m RL: drive   7,459 m3, 5 crosscuts  3,147 m3, overlap   252 m3, joined  10,354 m3
+   50 m RL: drive   7,459 m3, 4 crosscuts  2,518 m3, overlap   202 m3, joined   9,775 m3
    80 m RL: drive   7,459 m3, 12 crosscuts  7,553 m3, overlap   605 m3, joined  14,407 m3
   110 m RL: drive   7,459 m3, 10 crosscuts  6,294 m3, overlap   504 m3, joined  13,249 m3
-development: 38,011 m3, solid: True
+development: 37,432 m3, solid: True
 ```
 
 The crosscuts end inside the stopes, so part of each stope is already mined as development. The stope tonnes
@@ -296,8 +296,8 @@ assert abs(stoped.volume + development.volume - mined.volume) <= 1e-9 * mined.vo
 ```
 
 ```text
-stoped 431,386.1 m3 + development inside stopes 7,363.9 m3 = 438,750.0 m3
-stoped 431,386.1 m3 + development 38,011.1 m3 = excavation 469,397.2 m3
+stoped 415,408.9 m3 + development inside stopes 7,091.1 m3 = 422,500.0 m3
+stoped 415,408.9 m3 + development 37,432.1 m3 = excavation 452,841.0 m3
 ```
 
 Each fault block of the orebody now splits three ways: ore in development, ore in stopes, and ore left in place
@@ -322,8 +322,8 @@ for name, block in blocks.items():
 ```
 
 ```text
-footwall   : development    2,079 m3, stoped   201,982 m3, in place    79,465 m3, sum - block -9.8e-08 m3
-hangingwall: development    1,028 m3, stoped    97,493 m3, in place    39,634 m3, sum - block +1.2e-07 m3
+footwall   : development    2,079 m3, stoped   200,495 m3, in place    81,012 m3, sum - block -3.0e-07 m3
+hangingwall: development    1,026 m3, stoped    92,484 m3, in place    44,669 m3, sum - block +2.5e-09 m3
 ```
 
 ```python
@@ -428,12 +428,12 @@ assert len(intercepts) == len(holes)
 
 ```text
 hole   from (m)   to (m)  length (m)  true (m)  footwall (m)  hangingwall (m)  fault at (m)
-UG01     291.37   305.99       14.63     13.09         14.63             0.00             -
-UG02     292.14   316.12       23.98     21.27         23.98             0.00             -
-UG03     290.82   316.87       26.05     23.00         26.05             0.00        107.47
-UG04     287.34   313.49       26.15     23.42         21.69             4.46        291.80
-UG05     285.83   310.33       24.50     22.17          0.00            24.50        354.54
-UG06     293.52   308.51       14.98     13.26          0.00            14.98             -
+UG01     291.37   306.03       14.66     13.12         14.66             0.00             -
+UG02     292.14   316.13       23.99     21.28         23.99             0.00             -
+UG03     290.83   316.99       26.16     23.10         26.16             0.00        107.47
+UG04     287.27   313.49       26.22     23.49         21.69             4.53        291.80
+UG05     285.85   310.37       24.52     22.19          0.00            24.52        354.54
+UG06     293.60   308.51       14.90     13.19          0.00            14.90             -
 ```
 
 ## 5. Block model fractions and the tonnage report
@@ -475,12 +475,12 @@ print(
 
 ```text
 5,400 blocks of 250 m3, grade 1.03 to 5.06 g/t
-2,472 blocks hold ore, 975 are all ore
+2,472 blocks hold ore, 976 are all ore
 ```
 
-The fractions balance block by block, not only in total: in every block the footwall and hangingwall fractions
-add up to the orebody fraction, and the development, stoped and in-place fractions add up to their fault block's
-fraction. The largest misfit over all blocks is printed below and asserted to stay below 1e-9.
+The fractions balance inside every block as well as in total. In each block, the footwall and hangingwall
+fractions add up to the orebody fraction, and the development, stoped and in-place fractions add up to their
+fault block fraction. The largest misfit over all blocks is printed below and asserted to stay below 1e-9.
 
 ```python
 misfit = np.abs(fraction["footwall"] + fraction["hangingwall"] - fraction["orebody"]).max()
@@ -492,7 +492,7 @@ assert misfit <= 1e-9
 ```
 
 ```text
-largest misfit over all blocks: 4.9e-11
+largest misfit over all blocks: 5.1e-11
 ```
 
 Tonnes are fraction times block volume times density, and metal is tonnes times grade. Waste mined inside the
@@ -556,18 +556,18 @@ assert abs(stoped_volume + dilution - stoped.volume) <= 1e-9 * stoped.volume
 
 ```text
 domain       part          volume (m3)  tonnes (kt)  grade (g/t)  gold (kg)
-footwall     development         2,079          5.8         2.88       16.7
-footwall     stoped            201,982        565.6         2.91    1,644.4
-footwall     in place           79,465        222.5         2.86      636.6
-hangingwall  development         1,028          2.9         4.37       12.6
-hangingwall  stoped             97,493        273.0         4.32    1,178.0
-hangingwall  in place           39,634        111.0         4.03      446.7
-orebody      total             421,681      1,180.7         3.33    3,935.0
-dilution     stoped waste      131,911        356.2         0.00        0.0
-stope feed   ore + waste       431,386      1,194.7         2.36    2,822.4
-dilution is 31% of the stoped volume
-gold in the six parts - gold in the orebody = -2.2e-10 kg
-stoped ore + dilution - stoped = +1.5e-08 m3
+footwall     development         2,079          5.8         2.88       16.8
+footwall     stoped            200,495        561.4         2.90    1,629.6
+footwall     in place           81,012        226.8         2.87      651.8
+hangingwall  development         1,026          2.9         4.37       12.6
+hangingwall  stoped             92,484        259.0         4.34    1,124.5
+hangingwall  in place           44,669        125.1         4.00      500.5
+orebody      total             421,765      1,180.9         3.33    3,935.7
+dilution     stoped waste      122,430        330.6         0.00        0.0
+stope feed   ore + waste       415,409      1,150.9         2.39    2,754.1
+dilution is 29% of the stoped volume
+gold in the six parts - gold in the orebody = -3.1e-09 kg
+stoped ore + dilution - stoped = -5.8e-11 m3
 ```
 
 The dilution is high, 31 percent of the stoped volume, because the stope walls are vertical while the lens dips

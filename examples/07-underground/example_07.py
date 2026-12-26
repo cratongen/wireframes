@@ -1,15 +1,15 @@
 """
-# Underground: orebody, fault, stopes, drillholes and a tonnage report
+# Underground orebody to tonnage report
 
-This example follows an underground workflow from a geological interpretation to a tonnage report, and checks each
-number by a second route. It lofts an orebody from section strings, splits it along a fault, unites a block of
-stopes and subtracts the development, intersects desurveyed drillholes with the orebody, reports tonnes and metal
-from exact block fractions, and draws sections through the result.
+This case study follows an underground workflow from a geological interpretation to a tonnage report, checking
+every number by a second route. You loft an orebody from section strings, split it along a fault, unite a block
+of stopes, subtract the development, intersect desurveyed drillholes with the orebody, report tonnes and metal
+from exact block fractions, and draw sections through the result.
 
-All data are seeded and synthetic, at UTM scale: easting near 700 000 m and northing near 7 500 000 m. Elevations
-are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), volumes in cubic metres (m3),
-densities in tonnes per cubic metre (t/m3), masses in tonnes (t, kt for 1 000 t), gold grades in grams per tonne
-(g/t) and gold metal in kilograms (kg).
+All data are seeded and synthetic at UTM scale, with easting near 700 000 m and northing near 7 500 000 m.
+Elevations are reduced levels (RL) in metres above the mine datum. Lengths are in metres (m), volumes in cubic
+metres (m3), densities in tonnes per cubic metre (t/m3), masses in tonnes (t, kt for 1 000 t), gold grades in
+grams per tonne (g/t) and gold metal in kilograms (kg).
 """
 
 # %% [hidden]
@@ -418,9 +418,9 @@ print(
 )
 
 # %% [markdown]
-# The fractions balance block by block, not only in total: in every block the footwall and hangingwall fractions
-# add up to the orebody fraction, and the development, stoped and in-place fractions add up to their fault block's
-# fraction. The largest misfit over all blocks is printed below and asserted to stay below 1e-9.
+# The fractions balance inside every block as well as in total. In each block, the footwall and hangingwall
+# fractions add up to the orebody fraction, and the development, stoped and in-place fractions add up to their
+# fault block fraction. The largest misfit over all blocks is printed below and asserted to stay below 1e-9.
 
 # %%
 misfit = np.abs(fraction["footwall"] + fraction["hangingwall"] - fraction["orebody"]).max()

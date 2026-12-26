@@ -44,16 +44,16 @@ for name in [
 ```
 
 ```text
-lens.obj       15,265 bytes  largest shift 0.0e+00 m  columns []
+lens.obj       15,268 bytes  largest shift 0.0e+00 m  columns []
 lens.ply       12,676 bytes  largest shift 0.0e+00 m  columns ['section']
-lens.off       14,836 bytes  largest shift 0.0e+00 m  columns []
+lens.off       14,839 bytes  largest shift 0.0e+00 m  columns []
 lens.stl       21,484 bytes  largest shift 2.5e-01 m  columns []
-lens.dxf      103,278 bytes  largest shift 0.0e+00 m  columns ['layer']
+lens.dxf      103,260 bytes  largest shift 0.0e+00 m  columns ['layer']
 lens.vtk       22,520 bytes  largest shift 0.0e+00 m  columns ['section']
 lens.vtu       23,682 bytes  largest shift 0.0e+00 m  columns ['section']
 lens.msh       26,112 bytes  largest shift 0.0e+00 m  columns ['section']
-lens.mesh      15,335 bytes  largest shift 0.0e+00 m  columns []
-lens_tr.csv     7,030 bytes  largest shift 0.0e+00 m  columns ['section']
+lens.mesh      15,338 bytes  largest shift 0.0e+00 m  columns []
+lens_tr.csv     7,033 bytes  largest shift 0.0e+00 m  columns ['section']
 ```
 
 ## Strings, points and labels

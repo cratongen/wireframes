@@ -1,17 +1,19 @@
-# Construction
+# Construction and plotting
+
+## Building surfaces and solids
 
 | Call | Builds |
 |---|---|
-| `wf.dtm(points, breaklines=None, boundary=None, min_spacing=0.0, max_edge=None)` | surface by constrained Delaunay in plan |
-| `wf.triangulate(polygons)` | each feature's rings triangulated in their best-fit plane, holes by even-odd |
-| `wf.extrude(polygons, vector)` | solid swept by closed rings |
-| `wf.loft(sections, cap_ends=True)` | solid linking one ring per feature to the next |
-| `surface.close_to_elevation(z)` | solid between a height-field surface and a flat floor |
-| `mesh.contours(levels)` | contour lines with an `elevation` column |
-| `mesh.decimate(target_faces=None, max_error=None)` | fewer triangles by quadric edge collapse |
-| `mesh.smooth(iterations=10, lambda_=0.5, mu=-0.53, preserve_volume=False)` | Taubin smoothing, boundary fixed; `preserve_volume=True` keeps a solid's volume |
-| `mesh.remesh(edge_length, iterations=5)` | isotropic remeshing |
-| `mesh.offset(distance)` | vertices moved along their normals, outward when positive |
+| `wf.dtm(points, breaklines=None, boundary=None, min_spacing=0.0, max_edge=None)` | Height-field surface by constrained Delaunay triangulation in plan |
+| `wf.triangulate(polygons)` | Flat mesh per feature in its best-fit plane, holes by even-odd rule |
+| `wf.extrude(polygons, vector)` | Solid swept by closed rings along `vector` |
+| `wf.loft(sections, cap_ends=True)` | Solid linking one ring per section feature to the next |
+| `surface.close_to_elevation(z)` | Solid between a height-field surface and a flat plane at `z` |
+| `mesh.contours(levels)` | Contour lines with an `elevation` column |
+| `mesh.decimate(target_faces=None, max_error=None)` | Coarser mesh by quadric edge collapse |
+| `mesh.smooth(iterations=10, lambda_=0.5, mu=-0.53, preserve_volume=False)` | Taubin smoothing with boundary fixed; `preserve_volume=True` preserves solid volume |
+| `mesh.remesh(edge_length, iterations=5)` | Isotropically remeshed copy |
+| `mesh.offset(distance)` | Vertices moved along angle-weighted normals, outward when positive |
 
 ```python
 import wireframes as wf
@@ -19,47 +21,82 @@ import wireframes as wf
 base = [[0, 0, 0], [20, 0, 0], [20, 10, 0], [0, 10, 0]]
 top = [[5, 2.5, 10], [15, 2.5, 10], [15, 7.5, 10], [5, 7.5, 10]]
 prism = wf.extrude(wf.Polylines([base], closed=True), [0, 0, 5])
-prism.volume  # 1000.0: ring area times height
+assert prism.volume == 1000.0
+
 frustum = wf.loft(wf.Polylines([base, top], closed=True, features=[0, 1]))
-frustum.volume  # 1166.67: h / 3 * (A1 + A2 + sqrt(A1 * A2))
 ground = wf.datasets.topography()
-fill = ground.close_to_elevation(200)  # solid between the ground and 200 m
+fill = ground.close_to_elevation(200)
 lines = ground.contours([280, 300, 320])
 ```
 
-`dtm` keeps breaklines and boundary rings as edges, drops points closer than `min_spacing` in plan to an earlier
-one, and winds faces upward. Where two breaklines cross, the new vertex takes its elevation from the one inserted
-first, in feature order, so put contours with exact elevations before strings that interpolate. With the default
-`min_spacing=0`, two points at one plan position with different elevations raise `wf.InvalidInput` naming both.
-It keeps the `crs` and `length_unit` of a `PointSet` or `Mesh` you pass it.
+### DTM and breaklines
 
-`loft` orients the rings, aligns their start vertices, and picks each band's triangles by dynamic programming to
-minimise their area with both rings centred and seen along the band axis, so long bands and sections cut obliquely
-across the axis link vertex to vertex instead of in fans. It takes one closed ring per section, except that the first and last sections may be an open line or a single point
-where a vein pinches out. Branching is not supported yet: a section with two or more rings raises
-`wf.InvalidInput` naming the section, so loft each branch on its own and unite the solids. The loft keeps every
-string vertex as a vertex of the solid, so the solid passes through the interpretation on each section.
+`wf.dtm` preserves breaklines and boundary rings as triangle edges, drops points closer than `min_spacing` in
+plan to an earlier point, and winds triangles upward. Where two breaklines cross in plan, the new vertex takes its
+elevation from the breakline inserted first in feature order, so place exact contour strings ahead of interpolated
+strings. With the default `min_spacing=0.0`, two points at the same plan coordinates with different elevations
+raise `wf.InvalidInput` naming both points. Passing a `PointSet` or `Mesh` preserves its `crs` and `length_unit`.
 
-`extrude` sweeps each closed ring along a straight vector. The volume of the prism is the ring's area in its own
-plane times the component of the vector along the ring normal; note that `Polylines.area()` is the plan area,
-which is zero for a ring in a vertical plane such as a drive profile. `extrude` has no path sweep: build a drive
-along a curved centreline by lofting rings placed along it. `offset` refuses a result that intersects itself.
-It moves vertices by `distance`, not faces: at a box corner each face moves by `distance / sqrt(3)`, so it is not
-a skin of constant thickness. `loft` links one ring per section; a section with two or more rings, as where a
-lens splits, raises `InvalidInput`, so loft each branch on its own and unite the pieces.
+### Lofting, extruding and mesh editing
 
-Every solid builder validates its output. The checks the test suite runs on them:
+`wf.loft` orients rings, aligns starting vertices, and selects each band's triangulation by dynamic programming to
+minimise triangle area along the band axis. Every input string vertex remains a vertex of the output solid, so the
+solid honours section interpretations exactly. Each section holds one closed ring, except that the first or last
+section may be an open line or a single point where a vein pinches out. Multi-ring branching sections raise
+`wf.InvalidInput`; loft each branch separately and combine them with `wf.union`.
 
-- the volume of an extrusion equals ring area times height, and a drive profile swept along strike gives profile
-  area times length ([example 07](../examples/07-underground/README.md));
-- a loft of two squares gives the box or frustum volume;
-- the volume of `close_to_elevation(z)` equals the fill of `cut_fill` against a flat plane at `z`;
-- a pit design closed above the ground and clipped by the topography has the volume of the design's cut against
-  the topography ([example 06](../examples/06-open-pit/README.md));
-- contours of a plane are straight lines on that plane.
+`wf.extrude` sweeps closed rings along a straight vector. Volume equals the ring's area in its own plane times the
+vector component along the ring normal. Note that `Polylines.area()` returns plan area, which is zero for a
+vertical drive profile. Build curved drives by lofting profile rings along a centreline.
 
-## Example
+`offset(distance)` moves vertices along their angle-weighted normals and refuses self-intersecting outputs. At a
+box corner, each face shifts by `distance / sqrt(3)`, so `offset` does not create a constant-thickness shell.
+
+Every solid builder validates its output and keeps these geometric invariants:
+
+- Extrusion volume equals ring plane area times sweep height.
+- Lofting two squares matches the exact frustum volume `h / 3 * (A1 + A2 + sqrt(A1 * A2))`.
+- `close_to_elevation(z)` volume matches `wf.cut_fill` against a flat plane at `z`.
+- A pit shell closed above topography and clipped by topography matches the shell's `cut_fill` cut volume.
+- Contours of a tilted plane are straight lines on that plane.
+
+## Plotting with Matplotlib
+
+`wf.plot` draws static Matplotlib figures and requires the `wireframes[plot]` extra. Importing `wireframes` alone
+never imports Matplotlib. Every plotting function takes one container or a list of containers, accepts an optional
+`ax`, and returns `(fig, ax)`.
+
+| Function | Draws |
+|---|---|
+| `wf.plot.plan(data, values=None, edges=False, label=False)` | Meshes coloured by column or elevation, polylines as lines and points as markers |
+| `wf.plot.section(data, origin, normal, thickness=None, values=None)` | Mesh section lines, plus polylines and points within `thickness / 2` of the plane |
+| `wf.plot.surface3d(data, values=None, problems=None, azim=-60, elev=30)` | Shaded 3D triangles, lines and points |
+
+`values` accepts a face or vertex column name or an array matching the face or vertex count. Text values colour by
+category on faces or points. In `section`, `values` names a mesh face column copied onto the sliced lines. A
+vertical section plots distance along the section against elevation; inclined planes use an in-plane basis.
+
+Pass `problems=mesh.validate()` to `wf.plot.surface3d` to draw boundary and non-manifold edges in red and other
+problem faces in orange.
+
+```python
+topography = wf.datasets.topography()
+orebody = wf.datasets.orebody()
+holes = wf.datasets.drillholes()
+origin = orebody.centroid
+outline = orebody.slice_by_plane(origin, [0, 0, 1])
+holed = orebody.filter_faces(orebody.face_centroids[:, 2] < origin[2] + 40)
+
+fig, ax = wf.plot.plan([topography, outline, holes], edges=True)
+fig, ax = wf.plot.section([orebody, holes], origin, [1, 0, 0], thickness=40)
+fig, ax = wf.plot.surface3d(holed, problems=holed.validate())
+```
+
+## Examples and case studies
 
 ![A DTM with a breakline, and edited meshes in section](../examples/05-construct/construct.png)
 
-The full example, with the output of each step: [example 05](../examples/05-construct/README.md).
+See [Building surfaces and solids](../examples/05-construct/README.md) for the standalone example,
+[Open pit topography to reconciliation](../examples/06-open-pit/README.md) for contour DTMs and pit shells, and
+[Underground orebody to tonnage report](../examples/07-underground/README.md) for lofted section strings and
+extruded mine development.

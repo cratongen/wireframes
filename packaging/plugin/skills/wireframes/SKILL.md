@@ -5,9 +5,9 @@ description: How to write correct code with wireframes (`import wireframes as wf
 
 # wireframes
 
-wireframes is imported as `wf`. It is not on PyPI. From a checkout of
-https://github.com/cratongen/wireframes, install it with `mise run py:build`. Python >= 3.11. numpy is the
-only required dependency. `wf.plot` needs matplotlib.
+wireframes is imported as `wf`. Install it from PyPI with `pip install wireframes` (or `pip install "wireframes[plot]"`
+for Matplotlib views), or build from a checkout of https://github.com/cratongen/wireframes with `mise run py:build`.
+Python >= 3.11. numpy is the only required dependency. `wf.plot` needs matplotlib.
 
 ```python
 import wireframes as wf
@@ -28,9 +28,9 @@ python -c "import wireframes, pathlib; print(wireframes.__version__, pathlib.Pat
 - `python -c "import wireframes as wf; help(wf.Mesh.block_fraction)"` prints the NumPy-style docstring, with
   every argument and its default.
 - `wf.__all__` lists every public name. `dir(wf.datasets)` and `dir(wf.plot)` list the datasets and the plots.
-- The docs at https://cratongen.github.io/wireframes/ are the guide: containers, files, measure and repair,
-  booleans, queries, construction, plotting, and the performance page. In a checkout the same pages are under
-  `docs/`.
+- The docs at https://cratongen.github.io/wireframes/ cover containers, files, measure and repair,
+  booleans, queries, construction and plotting, benchmarks, examples, case studies and the API reference. In a
+  checkout the guide pages live under `docs/guide/`.
 
 If a name is not in `wf.__all__`, it does not exist. Say so and offer the closest one that does.
 
@@ -185,7 +185,8 @@ Pass `on="faces"` for one row per triangle.
 ## Write it fast
 
 Correct wireframes code still does the expensive work more than once when it loops in Python or rebuilds the
-mesh between calls. The performance page records the measured times. The paths below are what the code does.
+mesh between calls. The benchmarks guide (`docs/guide/benchmarks.md`) records the measured times. The paths below
+are what the code does.
 
 ### Validate once, then reuse the mesh
 
@@ -241,7 +242,7 @@ development = drive | wf.concat(crosscuts)
 ### Do not promise a speed
 
 Give the user a time or a speedup only after you ran the code and timed it. Otherwise say it was not
-measured. Numbers that are already on the performance page stay there, with the machine and the command.
+measured. Numbers that are already on the benchmarks guide stay there, with the machine and the command.
 
 ## Hand it to a sibling
 
