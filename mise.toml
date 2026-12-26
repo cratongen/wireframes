@@ -50,7 +50,11 @@ run = "uv run --no-sync mkdocs serve"
 
 [tasks.docs-build]
 depends = ["py:build"]
-run = "uv run --no-sync mkdocs build --strict"
+env = { WF_REQUIRE_SITE = "1" }
+run = [
+  "uv run --no-sync mkdocs build --strict",
+  "uv run --no-sync pytest -q -p no:cacheprovider python/tests/test_docs_theme.py",
+]
 
 [tasks.compat]
 description = "Install the release wheel with pip, uv, pixi and conda (micromamba) in fresh environments and import it"

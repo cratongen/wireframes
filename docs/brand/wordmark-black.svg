@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 48" role="img" aria-label="wireframes">
+  <title>wireframes</title>
+  <!-- Mark: an octahedron wireframe with front and back edges. -->
+  <path d="M6 24L28 19L42 24 M24 4L28 19L24 44" fill="none" stroke="#000" stroke-width="1.2" stroke-linejoin="round" opacity="0.32"/>
+  <path d="M24 4L42 24L24 44L6 24Z M6 24L20 29L42 24 M24 4L20 29L24 44" fill="none" stroke="#000" stroke-width="1.6" stroke-linejoin="round"/>
+  <circle cx="28" cy="19" r="1.5" fill="#000" opacity="0.32"/>
+  <circle cx="24" cy="4" r="1.8" fill="#000"/>
+  <circle cx="42" cy="24" r="1.8" fill="#000"/>
+  <circle cx="24" cy="44" r="1.8" fill="#000"/>
+  <circle cx="6" cy="24" r="1.8" fill="#000"/>
+  <circle cx="20" cy="29" r="1.8" fill="#000"/>
+  <!-- Letters: monoline strokes on a 20-unit x-height (y 10 to 30), drawn as paths so no font is needed. -->
+  <g transform="translate(56 8)" fill="none" stroke="#000" stroke-width="3.5" stroke-linejoin="round">
+    <path d="M0 10L5.5 30L11 14L16.5 30L22 10"/>
+    <path d="M30.5 10V30M30.5 1V5"/>
+    <path d="M39 30V10M39 19C39 13 43 10 49 10"/>
+    <path d="M57.5 20H73.5A8 10 0 1 0 71.63 26.43"/>
+    <path d="M85 30V6C85 2.5 87.5 0 91 0H93M81 12H92"/>
+    <path d="M100.5 30V10M100.5 19C100.5 13 104.5 10 110.5 10"/>
+    <path d="M135 20A8 10 0 1 1 119 20A8 10 0 1 1 135 20M135 10V30"/>
+    <path d="M143.5 30V10M143.5 17A6 7 0 0 1 155.5 17V30M155.5 17A6 7 0 0 1 167.5 17V30"/>
+    <path d="M176 20H192A8 10 0 1 0 190.13 26.43"/>
+    <path d="M214.56 12.5A7 5 0 1 0 208.5 20A7 5 0 1 1 202.44 27.5"/>
+  </g>
+</svg>

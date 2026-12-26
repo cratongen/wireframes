@@ -16,7 +16,9 @@ exclude_docs: |
 theme:
   name: material
   logo: brand/mark-black.svg
-  favicon: brand/mark-black.svg
+  favicon: brand/favicon.svg
+  # Fonts come from docs/brand/tokens.css (Geist and Geist Mono, served from docs/brand/fonts).
+  font: false
   icon:
     repo: fontawesome/brands/github
   features:
@@ -44,6 +46,7 @@ theme:
         name: Light mode
 
 extra_css:
+  - brand/tokens.css
   - stylesheets/wireframes.css
 
 hooks:

@@ -1,8 +1,25 @@
+---
+title: wireframes
+hide: [navigation, toc]
+---
+
 # wireframes
 
-You use `wireframes` to read, write, validate, repair, plot, measure, query and combine 3D solids, surfaces and
-strings for mining, geology and petroleum. A Rust core evaluates every topological predicate exactly. Call it from
-Python as `import wireframes as wf`.
+<div class="wf-hero" markdown>
+
+![wireframes](brand/wordmark-black.svg#only-light){ width="372" }
+![wireframes](brand/wordmark-white.svg#only-dark){ width="372" }
+
+<p class="wf-pitch">Read, write, validate, repair, plot, measure, query and combine 3D solids, surfaces and strings for mining, geology and petroleum.</p>
+
+[Install](install.md){ .md-button .md-button--primary }
+[Guide](guide/containers.md){ .md-button }
+[Case studies](examples/06-open-pit/README.md){ .md-button }
+[API](api/containers.md){ .md-button }
+
+</div>
+
+A Rust core evaluates every topological predicate exactly. Call it from Python as `import wireframes as wf`.
 
 ```sh
 pip install wireframes
