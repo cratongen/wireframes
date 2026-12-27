@@ -1,10 +1,10 @@
 {
   "name": "wireframes",
   "version": "0.1.0",
-  "description": "How to write correct wireframes code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
+  "description": "Fluent wireframes guide for 3D solids, surfaces, DTMs, polylines, mesh I/O, validation, repair, exact booleans, cut-and-fill, drillhole intercepts, exact block fractions, and __minetypes__ handoffs.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/wireframes/",
   "repository": "https://github.com/cratongen/wireframes",
   "license": "MIT",
-  "keywords": ["mesh", "geometry", "mining", "geology", "boolean"]
+  "keywords": ["mesh", "wireframes", "geometry", "mining", "geology", "boolean", "dtm", "dxf"]
 }

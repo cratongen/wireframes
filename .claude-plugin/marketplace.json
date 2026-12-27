@@ -1,12 +1,12 @@
 {
   "name": "wireframes",
-  "description": "Teaches coding agents the wireframes library for solids, surfaces and strings.",
+  "description": "Teaches coding agents the wireframes library for 3D solids, surfaces, DTMs, polylines, mesh booleans, and exact block fractions.",
   "owner": { "name": "Gustavo Pretto Scholze" },
   "plugins": [
     {
       "name": "wireframes",
       "source": "./packaging/plugin",
-      "description": "How to write correct wireframes code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package."
+      "description": "Fluent wireframes guide for 3D solids, surfaces, DTMs, polylines, mesh I/O, validation, repair, exact booleans, cut-and-fill, drillhole intercepts, exact block fractions, and __minetypes__ handoffs."
     }
   ]
 }

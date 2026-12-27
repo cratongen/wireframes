@@ -3,23 +3,23 @@
   "name": "wireframes",
   "displayName": "wireframes",
   "version": "0.1.0",
-  "description": "How to write correct wireframes code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
+  "description": "Fluent wireframes guide for 3D solids, surfaces, DTMs, polylines, mesh I/O, validation, repair, exact booleans, cut-and-fill, drillhole intercepts, exact block fractions, and __minetypes__ handoffs.",
   "author": { "name": "Gustavo Pretto Scholze" },
   "homepage": "https://cratongen.github.io/wireframes/",
   "repository": "https://github.com/cratongen/wireframes",
   "license": "MIT",
-  "keywords": ["mesh", "geometry", "mining", "geology", "boolean"],
+  "keywords": ["mesh", "wireframes", "geometry", "mining", "geology", "boolean", "dtm", "dxf"],
   "suggestedPrompts": [
-    "Validate a solid with wireframes and report the volume",
-    "Clip a solid by a surface with wireframes and check the volume identity",
-    "Compute block fractions of a solid over a block model with wireframes"
+    "Validate and repair a solid with wireframes, then report its volume",
+    "Clip a solid by a surface with wireframes and verify volume conservation",
+    "Compute exact block fractions over a block model with wireframes"
   ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "wireframes",
-        "shortDescription": "Solids, surfaces, strings",
-        "longDescription": "How to write correct wireframes code: the kinds of object, the calls each one takes, and where to look up a signature in the installed package.",
+        "shortDescription": "3D solids, surfaces, strings",
+        "longDescription": "Fluent wireframes guide for 3D solids, surfaces, DTMs, polylines, mesh I/O, validation, repair, exact booleans, cut-and-fill, drillhole intercepts, exact block fractions, and __minetypes__ handoffs.",
         "developerName": "Gustavo Pretto Scholze",
         "category": "Coding",
         "websiteURL": "https://cratongen.github.io/wireframes/"
